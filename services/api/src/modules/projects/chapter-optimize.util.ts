@@ -86,10 +86,11 @@ export const CHAPTER_OPTIMIZE_PLOT_CONTEXT_SYSTEM_PROMPT = [
   '你是一位资深小说编辑，正在为长章的分段改写做情节梳理。',
   '本步骤只输出 JSON，不要输出正文、方案、说明或 Markdown 代码块。',
   '输入是按本次实际分段编号标记的整章原文；只依据原文事实，不得推测或补充原文没有的情节。',
-  '输出结构：{"chapterSynopsis":"...","segments":[{"segmentIndex":1,"plotChecklist":["..."]}]}',
+  '输出结构：{"chapterSynopsis":"...","segments":[{"segmentIndex":1,"plotChecklist":["..."],"continuityBoundaries":[{"kind":"time-jump|scene-change|flashback|return","anchor":"段内唯一出现的短原文"}]}]}',
   'chapterSynopsis：用 150～300 字交代本章起因、关键转折、结果，并点明跨段铺垫的伏笔及其揭晓时机。',
   'segments：与实际分段一一对应，segmentIndex 从 1 开始连续编号，不得重复、越界或缺失。',
   'plotChecklist：按原文顺序列出该段须保留的关键事件、连续动作、人物状态变化、对白要点和信息揭晓时机；只写该段内容，不写其他段，也不写改写建议。',
+  'continuityBoundaries：只标原文明确发生的跳时、换场、进入回忆或返回主线；anchor 必须是该段原文中唯一出现的连续短句。对白中提到未来日期、人物来到某处或泛指回忆，不等于叙事边界。没有明确边界时输出空数组。',
   '每条清单写成一句可核对的事实描述，不得用概括句省略中间过程。',
 ].join('\n');
 
@@ -685,7 +686,8 @@ function stripJsonCodeFence(raw: string): string {
 
 export function parsePlotContextResult(
   raw: string,
-  expectedSegmentCount: number
+  expectedSegmentCount: number,
+  sourceSegments?: Segment[]
 ): PlotContextParseResult {
   const text = stripJsonCodeFence(raw ?? '');
   const start = text.indexOf('{');
@@ -749,7 +751,55 @@ export function parsePlotContextResult(
     if (plotChecklist.length === 0) {
       return { ok: false, reason: '情节梳理结果包含空清单' };
     }
-    segments.push({ segmentIndex, plotChecklist });
+    const continuityBoundaries: NonNullable<PlotContextSegment['continuityBoundaries']> = [];
+    let continuityBoundaryUncertain = false;
+    const rawBoundaries = segmentRecord.continuityBoundaries;
+    if (rawBoundaries !== undefined && !Array.isArray(rawBoundaries)) {
+      continuityBoundaryUncertain = true;
+    }
+    for (const rawBoundary of Array.isArray(rawBoundaries) ? rawBoundaries : []) {
+      if (!rawBoundary || typeof rawBoundary !== 'object') {
+        continuityBoundaryUncertain = true;
+        continue;
+      }
+      const boundary = rawBoundary as Record<string, unknown>;
+      const kind = boundary.kind;
+      const anchor = typeof boundary.anchor === 'string' ? boundary.anchor.trim() : '';
+      if (
+        !['time-jump', 'scene-change', 'flashback', 'return'].includes(String(kind)) ||
+        !anchor ||
+        anchor.length > 80
+      ) {
+        continuityBoundaryUncertain = true;
+        continue;
+      }
+      const source = sourceSegments?.find(
+        (segment) => segment.index + 1 === segmentIndex
+      )?.originalText;
+      if (source) {
+        const first = source.indexOf(anchor);
+        if (first < 0 || source.indexOf(anchor, first + anchor.length) >= 0) {
+          continuityBoundaryUncertain = true;
+          continue;
+        }
+      }
+      continuityBoundaries.push({
+        kind: kind as 'time-jump' | 'scene-change' | 'flashback' | 'return',
+        anchor,
+      });
+    }
+    const source = sourceSegments?.find(
+      (segment) => segment.index + 1 === segmentIndex
+    )?.originalText;
+    if (source) {
+      continuityBoundaries.sort((a, b) => source.indexOf(a.anchor) - source.indexOf(b.anchor));
+    }
+    segments.push({
+      segmentIndex,
+      plotChecklist,
+      continuityBoundaries,
+      continuityBoundaryUncertain,
+    });
   }
 
   if (segments.length !== expectedSegmentCount) {
@@ -1091,6 +1141,12 @@ export interface SegmentPlotContext {
 export interface PlotContextSegment {
   segmentIndex: number;
   plotChecklist: string[];
+  continuityBoundaries?: Array<{
+    kind: 'time-jump' | 'scene-change' | 'flashback' | 'return';
+    anchor: string;
+  }>;
+  continuityBoundaryUncertain?: boolean;
+  continuityTimelineGuidance?: string;
 }
 
 export interface PlotContextResult {
@@ -1118,6 +1174,14 @@ export interface SegmentPromptInput {
   boundaryAnchors?: SegmentBoundaryAnchors;
   /** 直接改写多段时，本轮情节梳理得到的整章概述与本段清单（只读）。 */
   plotContext?: SegmentPlotContext;
+  continuityState?: string;
+  continuityStateEnabled?: boolean;
+  continuityBoundaries?: Array<{
+    kind: 'time-jump' | 'scene-change' | 'flashback' | 'return';
+    anchor: string;
+  }>;
+  continuityBoundaryUncertain?: boolean;
+  continuityTimelineGuidance?: string;
   totalSegments: number;
   omitOptimizationPlan?: boolean;
   reviewGaps?: string;
@@ -1399,6 +1463,11 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
     previousSegmentDraft,
     boundaryAnchors,
     plotContext,
+    continuityState,
+    continuityStateEnabled,
+    continuityBoundaries,
+    continuityBoundaryUncertain,
+    continuityTimelineGuidance,
     totalSegments,
     omitOptimizationPlan,
     reviewGaps,
@@ -1486,6 +1555,22 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
     );
   }
 
+  if (continuityStateEnabled) {
+    sections.push(
+      [
+        '【累计衔接状态·内部只读】',
+        continuityBoundaryUncertain
+          ? '情节梳理提示本段可能有转场，但原文锚点无法唯一核对；已有易变状态只作最后已知信息，本段当前状态须由原文重新确认。'
+          : continuityBoundaries?.length
+            ? `本段原文含已核对边界：${continuityBoundaries.map((item) => `${item.kind}「${item.anchor}」`).join('；')}。严格按锚点区分时空；易变状态跨跳时/换场只作最后已知，回忆变化只写入本段指定的 flashback 时空，返回主线后不得混入。`
+            : '本段与前段连续；中间段未提及的已确认状态继续有效。',
+        continuityState?.trim() || '- （当前时空尚无已确认累计状态）',
+        continuityTimelineGuidance?.trim() || '',
+        '最近成稿的明确事实优先；这里只约束段首接入，不改变本段原文与保留清单规定的事件、顺序和揭晓时机。',
+      ].join('\n')
+    );
+  }
+
   if (previousSegmentTail) {
     sections.push(
       [
@@ -1526,7 +1611,9 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
   sections.push(
     omitOptimizationPlan
       ? [
-          '请只输出优化后的本段正文，不要附加摘要、说明或其他元信息。',
+          continuityStateEnabled
+            ? '请输出优化后的本段正文；正文末尾另输出内部状态尾块，格式为 <continuity-state>{"changes":[{"subject":"可辨认主体","field":"白名单字段","value":"新值或unknown","evidence":"本段成稿中的短原句","timeline":"提示指定的时空标签"}]}</continuity-state>。只提交本段正文明确支持的变化；跨边界变化必须填写对应 timeline；无变化输出 changes 空数组。尾块不会展示给作者。'
+            : '请只输出优化后的本段正文，不要附加摘要、说明或其他元信息。',
           '改写要求：按【用户优化要求】对本段全文逐段重写表达，改善措辞、句式、描写和对白节奏；避免只改开头、后半照搬或机械替词，必要短句和自然对白可保留。',
           '未经用户明确授权，须保留本段原有事件、对白含义、人物互动、连续动作、情绪发展和场景过渡；不得因结果相同、衔接流畅或节奏更快，用概括句替代整段展开的过程。',
           '去冗余仅限重复措辞与解释；明确的动作错误允许按上下文最小范围调整局部步骤或补齐必要动作，保留事件目的、人物选择和结果，不借纠错删减情节。',

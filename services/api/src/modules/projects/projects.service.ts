@@ -117,7 +117,12 @@ import { resolveUpstreamFailureMessage } from './orchestrator-error.util';
 import { createUtf8StreamDecoder } from '../../common/utf8-stream-decoder';
 import { previewChapterImport, parseNovelContent } from './chapter-import.util';
 import {
+  ContinuityStateStore,
+  ContinuityStateStreamFilter,
+} from './direct-rewrite-continuity-state';
+import {
   CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
+  CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT,
   CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
   CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
   buildPlotContextUserPrompt,
@@ -487,6 +492,12 @@ type WorkspacePgSyncScope =
 
 /** 单次情节梳理请求的超时；超时按失败处理并自动重试一次。 */
 const CHAPTER_OPTIMIZE_PLOT_CONTEXT_TIMEOUT_MS = 120_000;
+const DIRECT_REWRITE_CONTINUITY_SYSTEM_SUFFIX = [
+  '【多段直接改写内部输出协议】',
+  '仅在提示明确要求时，正文之后必须追加一个 <continuity-state> JSON 尾块。',
+  '「只输出正文」是对作者可见内容的约束；该尾块是服务端内部信封，不属于正文、说明或元信息，且不会展示或落入最终稿。',
+  '正文必须先完整输出，再输出尾块；尾块后不得再输出正文。',
+].join('\n');
 
 @Injectable()
 export class ProjectsService implements OnModuleInit {
@@ -3329,20 +3340,33 @@ export class ProjectsService implements OnModuleInit {
       }
       let previousTail: string | undefined;
       let previousDraft: string | undefined;
+      const continuityState =
+        !injectPlan && segments.length >= 2 ? new ContinuityStateStore() : undefined;
       for (let i = 0; i < segments.length; i++) {
         // 梳理成功与开始成稿之间可能刚好断开；不要在取消后启动正文调用
         if (signal?.aborted) {
           return;
         }
         const segment = segments[i]!;
+        const plotContextSegment = plotContext?.segments.find(
+          (item) => item.segmentIndex === i + 1
+        );
         const segmentPlotContext = plotContext
           ? {
               chapterSynopsis: plotContext.chapterSynopsis,
-              plotChecklist:
-                plotContext.segments.find((item) => item.segmentIndex === i + 1)?.plotChecklist ??
-                [],
+              plotChecklist: plotContextSegment?.plotChecklist ?? [],
             }
           : undefined;
+        const continuityBoundaries = plotContextSegment?.continuityBoundaries ?? [];
+        const continuityScope = continuityState?.beginSegment(
+          continuityBoundaries,
+          i + 1,
+          plotContextSegment?.continuityBoundaryUncertain
+        );
+        const firstBoundaryAtStart = Boolean(
+          continuityBoundaries[0] &&
+          segment.originalText.trimStart().startsWith(continuityBoundaries[0].anchor)
+        );
         callbacks.onStage?.({
           stage: 'draft_segment',
           segmentIndex: i + 1,
@@ -3361,9 +3385,33 @@ export class ProjectsService implements OnModuleInit {
           previousSegmentDraft: injectPlan ? undefined : previousDraft,
           boundaryAnchors: buildSegmentBoundaryAnchors(segment, segments),
           plotContext: segmentPlotContext,
+          continuityState:
+            continuityState?.format(
+              `${segment.originalText}\n${segmentPlotContext?.plotChecklist.join('\n') ?? ''}`,
+              continuityScope
+                ? firstBoundaryAtStart
+                  ? [continuityScope.endTimeline]
+                  : [continuityScope.startTimeline, continuityScope.endTimeline]
+                : ['main']
+            ) || undefined,
+          continuityStateEnabled: Boolean(continuityState),
+          continuityBoundaries,
+          continuityBoundaryUncertain: plotContextSegment?.continuityBoundaryUncertain,
+          continuityTimelineGuidance: continuityScope
+            ? [
+                `未跨边界或未写 timeline 的变化归入：${continuityScope.endTimeline}。`,
+                ...continuityScope.boundaryScopes.map(
+                  (scope) =>
+                    `锚点「${scope.anchor}」之前使用 timeline=${scope.beforeTimeline}，之后使用 timeline=${scope.afterTimeline}。`
+                ),
+              ].join('\n')
+            : undefined,
           totalSegments: segments.length,
           reviewGaps: reviewGaps || undefined,
         });
+        const continuitySystemPrompt = continuityState
+          ? `${this.taskPromptsService?.resolveTaskSystemPrompt(projectId, templateKey) || CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT}\n\n${DIRECT_REWRITE_CONTINUITY_SYSTEM_SUFFIX}`
+          : undefined;
         let hasStreamedContent = false;
         const draftResult = await this.generateOptimizeDraftSegment({
           projectId,
@@ -3395,6 +3443,8 @@ export class ProjectsService implements OnModuleInit {
           },
           onStage: (stage) => callbacks.onStage?.({ stage }),
           templateKey,
+          continuityStateMode: Boolean(continuityState),
+          systemPromptOverride: continuitySystemPrompt,
         });
         if (!draftResult.ok) {
           callbacks.onError(
@@ -3403,6 +3453,19 @@ export class ProjectsService implements OnModuleInit {
           return;
         }
         draftParts.push(draftResult.segmentText);
+        if (continuityState && continuityScope) {
+          const continuityMerge = continuityState.apply(
+            draftResult.continuityStateTail ?? '',
+            draftResult.segmentText,
+            continuityScope.allowedTimelines,
+            continuityScope.endTimeline,
+            continuityScope.boundaryScopes.length > 0
+          );
+          console.info(
+            `[chapter-optimize] trace_id=${traceId} segment=${i + 1} ` +
+              `continuity_tail=${continuityMerge.status} merged=${continuityMerge.mergedCount}`
+          );
+        }
         previousTail = extractSegmentTailText(draftResult.segmentText);
         previousDraft = draftResult.segmentText;
       }
@@ -5659,8 +5722,7 @@ export class ProjectsService implements OnModuleInit {
         const text = await this.callOrchestratorGeneratePlainText({
           projectId: input.projectId,
           prompt,
-          templateKey: CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
-          maxTokens: 4096,
+14096,
           context: {
             task: 'chapter.optimize.plot-context',
             chapterNo: input.chapter.chapterNo,
@@ -5676,7 +5738,7 @@ export class ProjectsService implements OnModuleInit {
           signal: attemptController.signal,
         });
 
-        const parsed = parsePlotContextResult(text, input.segments.length);
+        const parsed = parsePlotContextResult(text, input.segments.length, input.segments);
         if (parsed.ok) {
           console.info(
             `[chapter-optimize] trace_id=${input.traceId} plot-context ok ` +
@@ -5908,7 +5970,14 @@ export class ProjectsService implements OnModuleInit {
     onContent?: (text: string) => void;
     onStage?: (stage: ChapterOptimizeStage) => void;
     templateKey?: string;
-  }): Promise<{ ok: boolean; segmentText: string; errorMessage?: string }> {
+    continuityStateMode?: boolean;
+    systemPromptOverride?: string;
+  }): Promise<{
+    ok: boolean;
+    segmentText: string;
+    continuityStateTail?: string;
+    errorMessage?: string;
+  }> {
     let response;
     try {
       response = await axios.post(
@@ -5919,6 +5988,9 @@ export class ProjectsService implements OnModuleInit {
           useSSE: true,
           templateKey: input.templateKey ?? CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
           maxTokens: input.maxTokens,
+          ...(input.systemPromptOverride
+            ? { systemPromptOverride: input.systemPromptOverride }
+            : {}),
           context: {
             task:
               input.segmentTotal > 1
@@ -5951,13 +6023,23 @@ export class ProjectsService implements OnModuleInit {
     }
 
     try {
+      const continuityFilter = input.continuityStateMode
+        ? new ContinuityStateStreamFilter()
+        : undefined;
       const sseResult = await this.readOrchestratorGenerateSseStream(
         response.data as NodeJS.ReadableStream,
         {
-          onStreamContent: input.streamToClient ? (piece) => input.onContent?.(piece) : undefined,
+          onStreamContent: input.streamToClient
+            ? (piece) => {
+                const visible = continuityFilter ? continuityFilter.push(piece) : piece;
+                if (visible) input.onContent?.(visible);
+              }
+            : undefined,
           onStage: input.onStage,
         }
       );
+      const filterEnd = continuityFilter?.finish();
+      if (filterEnd?.prose) input.onContent?.(filterEnd.prose);
 
       if (sseResult.errorMessage) {
         return { ok: false, segmentText: '', errorMessage: sseResult.errorMessage };
@@ -5975,8 +6057,11 @@ export class ProjectsService implements OnModuleInit {
         return { ok: false, segmentText: '', errorMessage: '未收到有效响应' };
       }
 
-      const { segmentText } = parseSegmentOutput(rawOutput);
-      return { ok: true, segmentText };
+      const visibleRaw = input.continuityStateMode
+        ? rawOutput.split('<continuity-state>', 1)[0]!.trimEnd()
+        : rawOutput;
+      const { segmentText } = parseSegmentOutput(visibleRaw);
+      return { ok: true, segmentText, continuityStateTail: filterEnd?.tail };
     } catch (error) {
       return {
         ok: false,
