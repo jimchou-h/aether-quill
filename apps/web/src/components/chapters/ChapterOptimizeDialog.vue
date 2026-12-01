@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import {
   apiClient,
   formatChapterOptimizeStageLabel,
   type ChapterAiReviewFinding,
+  type ChapterAiReviewFixApplied,
   type ChapterAiReviewUnverifiedItem,
   type ChapterItem,
   type ChapterOptimizationPlanResult,
@@ -36,7 +37,11 @@ import { shouldRenderOptimizeDiff } from '../../utils/chapterOptimizeDiff';
 import {
   canUndoAiReviewFix,
   isAiReviewFindingLocatable,
+  isAiReviewKeepValid,
   isAiReviewResultCurrent,
+  shiftAiReviewKeeps,
+  splitKeptAiReviewFindings,
+  type AiReviewKeepRecord,
 } from '../../utils/chapterAiReview';
 import { createThrottledTextSink } from '../../utils/throttledTextSink';
 import { formatWritingOptimizePassLabel } from '../../utils/writingOptimizeMultiPass';
@@ -118,19 +123,23 @@ const aiReviewRan = shallowRef(false);
 const aiReviewStale = shallowRef(false);
 const aiReviewError = shallowRef('');
 const aiReviewFindings = shallowRef<ChapterAiReviewFinding[]>([]);
+const aiReviewSkipped = shallowRef<ChapterAiReviewFinding[]>([]);
 const aiReviewUnverified = shallowRef<ChapterAiReviewUnverifiedItem[]>([]);
 const aiReviewDraftSnapshot = shallowRef('');
 const aiReviewRulesVersion = shallowRef('');
+const aiReviewKeeps = shallowRef<AiReviewKeepRecord[]>([]);
 const aiReviewFixing = shallowRef(false);
 const aiReviewFixError = shallowRef('');
 const aiReviewFixInfo = shallowRef('');
 const aiReviewFixRecord = shallowRef<{
   beforeText: string;
   afterText: string;
-  appliedCount: number;
+  applied: ChapterAiReviewFixApplied[];
 } | null>(null);
 let aiReviewSeq = 0;
 let aiReviewFixSeq = 0;
+let aiReviewKeepSeq = 0;
+let aiReviewFixTransition = false;
 const draftComparePaneRef = shallowRef<{
   selectRange: (start: number, end: number) => boolean;
 } | null>(null);
@@ -330,14 +339,18 @@ function clearInterruptHandler() {
 function resetAiReview() {
   aiReviewSeq += 1;
   aiReviewFixSeq += 1;
+  aiReviewKeepSeq = 0;
+  aiReviewFixTransition = false;
   aiReviewRunning.value = false;
   aiReviewRan.value = false;
   aiReviewStale.value = false;
   aiReviewError.value = '';
   aiReviewFindings.value = [];
+  aiReviewSkipped.value = [];
   aiReviewUnverified.value = [];
   aiReviewDraftSnapshot.value = '';
   aiReviewRulesVersion.value = '';
+  aiReviewKeeps.value = [];
   aiReviewFixing.value = false;
   aiReviewFixError.value = '';
   aiReviewFixInfo.value = '';
@@ -345,7 +358,13 @@ function resetAiReview() {
 }
 
 async function runAiReview() {
-  if (!props.chapter || !draftText.value.trim() || generatingDraft.value || aiReviewRunning.value) {
+  if (
+    !props.chapter ||
+    !draftText.value.trim() ||
+    generatingDraft.value ||
+    aiReviewRunning.value ||
+    aiReviewFixing.value
+  ) {
     return;
   }
   const requestText = draftText.value;
@@ -374,7 +393,11 @@ async function runAiReview() {
       aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
       return;
     }
-    aiReviewFindings.value = result.findings;
+    const keeps = aiReviewKeeps.value.filter((keep) => isAiReviewKeepValid(keep, requestText));
+    const kept = splitKeptAiReviewFindings(result.findings, keeps);
+    aiReviewKeeps.value = keeps;
+    aiReviewFindings.value = kept.active;
+    aiReviewSkipped.value = kept.skipped;
     aiReviewUnverified.value = result.unverified;
     aiReviewDraftSnapshot.value = requestText;
     aiReviewRulesVersion.value = result.rulesVersion;
@@ -447,17 +470,25 @@ async function runAiReviewFix(findingIds: string[]) {
     }
 
     aiReviewFindings.value = [];
+    aiReviewSkipped.value = [];
     aiReviewUnverified.value = [];
     aiReviewRan.value = false;
     aiReviewStale.value = false;
     aiReviewDraftSnapshot.value = '';
+    aiReviewKeeps.value = shiftAiReviewKeeps(aiReviewKeeps.value, result.applied, 1).filter(
+      (keep) => isAiReviewKeepValid(keep, result.draftText)
+    );
     aiReviewFixRecord.value = {
       beforeText: requestText,
       afterText: result.draftText,
-      appliedCount: result.applied.length,
+      applied: result.applied,
     };
     aiReviewFixInfo.value = `已修复 ${result.applied.length} 处；可查看本轮差异或继续修改，保存请点「应用」。`;
+    aiReviewFixTransition = true;
     draftText.value = result.draftText;
+    void nextTick(() => {
+      aiReviewFixTransition = false;
+    });
   } catch (error) {
     if (seq !== aiReviewFixSeq) {
       return;
@@ -479,9 +510,63 @@ function undoAiReviewFix() {
     aiReviewFixError.value = '工作稿已变化，无法撤销本轮修复；不会覆盖当前稿。';
     return;
   }
-  draftText.value = record.beforeText;
+  const keeps = shiftAiReviewKeeps(aiReviewKeeps.value, record.applied, -1).filter((keep) =>
+    isAiReviewKeepValid(keep, record.beforeText)
+  );
   resetAiReview();
-  aiReviewFixInfo.value = '已撤销本轮修复，当前稿已恢复；请重新验收再继续。';
+  aiReviewKeeps.value = keeps;
+  aiReviewFixTransition = true;
+  draftText.value = record.beforeText;
+  void nextTick(() => {
+    aiReviewFixTransition = false;
+  });
+  aiReviewFixInfo.value = '已撤销本轮修复，当前稿已恢复；保留决定仍有效，请重新验收再继续。';
+}
+
+function keepAiReviewFinding(finding: ChapterAiReviewFinding) {
+  if (aiReviewFixing.value || aiReviewStale.value) {
+    return;
+  }
+  aiReviewKeeps.value = [
+    ...aiReviewKeeps.value,
+    {
+      keepId: `keep-${++aiReviewKeepSeq}`,
+      ruleId: finding.ruleId,
+      ruleText: finding.ruleText,
+      ruleSignature: finding.ruleSignature,
+      quote: finding.quote,
+      startOffset: finding.startOffset,
+      endOffset: finding.endOffset,
+    },
+  ];
+  aiReviewFindings.value = aiReviewFindings.value.filter(
+    (item) => item.findingId !== finding.findingId
+  );
+  aiReviewSkipped.value = [...aiReviewSkipped.value, finding];
+}
+
+function unkeepAiReviewFinding(keepId: string) {
+  const target = aiReviewKeeps.value.find((keep) => keep.keepId === keepId);
+  if (!target) {
+    return;
+  }
+  aiReviewKeeps.value = aiReviewKeeps.value.filter((keep) => keep.keepId !== keepId);
+  const restored = aiReviewSkipped.value.find(
+    (finding) =>
+      finding.ruleSignature === target.ruleSignature &&
+      finding.quote === target.quote &&
+      finding.startOffset === target.startOffset &&
+      finding.endOffset === target.endOffset
+  );
+  if (!restored) {
+    return;
+  }
+  aiReviewSkipped.value = aiReviewSkipped.value.filter(
+    (finding) => finding.findingId !== restored.findingId
+  );
+  aiReviewFindings.value = [...aiReviewFindings.value, restored].sort(
+    (left, right) => left.startOffset - right.startOffset
+  );
 }
 
 function locateAiReviewFinding(finding: ChapterAiReviewFinding) {
@@ -612,6 +697,10 @@ watch(
 watch(draftText, (value) => {
   if (aiReviewRan.value && value !== aiReviewDraftSnapshot.value) {
     aiReviewStale.value = true;
+  }
+  if (!aiReviewFixTransition && aiReviewKeeps.value.length) {
+    aiReviewKeeps.value = [];
+    aiReviewSkipped.value = [];
   }
 });
 
@@ -1632,6 +1721,7 @@ async function applyDraft() {
             v-if="!generatingDraft && draftText.trim()"
             :findings="aiReviewFindings"
             :unverified="aiReviewUnverified"
+            :kept-items="aiReviewKeeps"
             :running="aiReviewRunning"
             :fixing="aiReviewFixing"
             :disabled="applying || aiReviewRunning || aiReviewFixing"
@@ -1645,6 +1735,8 @@ async function applyDraft() {
             @review="runAiReview"
             @locate="locateAiReviewFinding"
             @fix="runAiReviewFix"
+            @keep="keepAiReviewFinding"
+            @unkeep="unkeepAiReviewFinding"
             @undo-fix="undoAiReviewFix"
           />
           <div v-if="aiReviewFixRecord" class="ai-review-fix-diff">

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import type { ChapterAiReviewFinding, ChapterAiReviewUnverifiedItem } from '../../services/api';
+import type { AiReviewKeepRecord } from '../../utils/chapterAiReview';
 
 const props = defineProps<{
   findings: ChapterAiReviewFinding[];
   unverified: ChapterAiReviewUnverifiedItem[];
+  keptItems: AiReviewKeepRecord[];
   running: boolean;
   fixing: boolean;
   disabled: boolean;
@@ -22,6 +24,8 @@ const emit = defineEmits<{
   review: [];
   locate: [finding: ChapterAiReviewFinding];
   fix: [findingIds: string[]];
+  keep: [finding: ChapterAiReviewFinding];
+  unkeep: [keepId: string];
   undoFix: [];
 }>();
 
@@ -72,6 +76,20 @@ function locate(finding: ChapterAiReviewFinding) {
   emit('locate', finding);
 }
 
+function keep(finding: ChapterAiReviewFinding) {
+  if (props.fixing || props.disabled || props.stale) {
+    return;
+  }
+  emit('keep', finding);
+}
+
+function unkeep(keepId: string) {
+  if (props.fixing || props.disabled) {
+    return;
+  }
+  emit('unkeep', keepId);
+}
+
 function quotePreview(quote: string) {
   return quote.length > 120 ? `${quote.slice(0, 120)}…` : quote;
 }
@@ -83,7 +101,7 @@ function quotePreview(quote: string) {
       <div>
         <h4 class="panel-title">AI 验收</h4>
         <p class="field-hint">
-          只按项目设置里启用的验收规则检查当前完整工作稿；生成、修复和应用不会自动触发。
+          只按项目设置里启用的验收规则检查当前完整工作稿；生成、修复和应用不会自动触发。保留一处后需手动再次验收，新清单会跳过该处。
         </p>
       </div>
       <button
@@ -105,6 +123,9 @@ function quotePreview(quote: string) {
 
     <template v-else-if="ran && !running">
       <p v-if="findings.length === 0" class="empty-state">未发现需处理项。</p>
+      <p v-if="findings.length === 0 && keptItems.length" class="field-hint">
+        另有 {{ keptItems.length }} 项已保留，再次验收时跳过。
+      </p>
 
       <template v-else>
         <ul class="ai-review-list">
@@ -125,6 +146,14 @@ function quotePreview(quote: string) {
             <div class="ai-review-actions">
               <span class="field-hint">段落 {{ finding.paragraph || '—' }}</span>
               <button class="table-button" type="button" @click="locate(finding)">定位原文</button>
+              <button
+                class="table-button"
+                type="button"
+                :disabled="fixing || disabled || stale"
+                @click="keep(finding)"
+              >
+                保留此处
+              </button>
             </div>
           </li>
         </ul>
@@ -148,6 +177,27 @@ function quotePreview(quote: string) {
         </ul>
       </details>
     </template>
+
+    <details v-if="keptItems.length" class="ai-review-unverified">
+      <summary>已保留 {{ keptItems.length }} 项（再次验收时跳过，可撤销）</summary>
+      <ul>
+        <li v-for="item in keptItems" :key="item.keepId">
+          <div class="ai-review-quote">“{{ quotePreview(item.quote) }}”</div>
+          <p class="ai-review-rule">规则：{{ item.ruleText }}</p>
+          <div class="ai-review-actions">
+            <span class="field-hint">仅保留当前稿这一处</span>
+            <button
+              class="table-button"
+              type="button"
+              :disabled="fixing || disabled"
+              @click="unkeep(item.keepId)"
+            >
+              撤销保留
+            </button>
+          </div>
+        </li>
+      </ul>
+    </details>
 
     <p v-if="fixErrorMessage" class="message message-error">{{ fixErrorMessage }}</p>
     <p v-if="fixInfoMessage && !fixErrorMessage" class="message message-info">

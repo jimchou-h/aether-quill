@@ -4,6 +4,100 @@ export interface AiReviewFindingRange {
   quote: string;
 }
 
+export interface AiReviewKeepRecord {
+  keepId: string;
+  ruleId: string;
+  ruleText: string;
+  ruleSignature: string;
+  quote: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+export interface AiReviewAppliedRange {
+  startOffset: number;
+  endOffset: number;
+  replacement: string;
+}
+
+/** 保留只在原句仍逐字落在映射位置时有效；句子或位置变化即失效。 */
+export function isAiReviewKeepValid(keep: AiReviewKeepRecord, draftText: string): boolean {
+  if (keep.startOffset < 0 || keep.endOffset <= keep.startOffset) {
+    return false;
+  }
+  if (keep.endOffset > draftText.length) {
+    return false;
+  }
+  return draftText.slice(keep.startOffset, keep.endOffset) === keep.quote;
+}
+
+/** 规则签名、原句和位置都一致才算同一处；单纯未勾选不构成保留。 */
+export function isAiReviewFindingKept(
+  finding: {
+    ruleSignature: string;
+    quote: string;
+    startOffset: number;
+    endOffset: number;
+  },
+  keeps: readonly AiReviewKeepRecord[]
+): boolean {
+  return keeps.some(
+    (keep) =>
+      keep.ruleSignature === finding.ruleSignature &&
+      keep.quote === finding.quote &&
+      keep.startOffset === finding.startOffset &&
+      keep.endOffset === finding.endOffset
+  );
+}
+
+/** 新清单按保留决定拆成可处理项与跳过项，重复句只跳过位置一致的那一处。 */
+export function splitKeptAiReviewFindings<
+  T extends { ruleSignature: string; quote: string; startOffset: number; endOffset: number },
+>(findings: readonly T[], keeps: readonly AiReviewKeepRecord[]): { active: T[]; skipped: T[] } {
+  const active: T[] = [];
+  const skipped: T[] = [];
+  for (const finding of findings) {
+    if (isAiReviewFindingKept(finding, keeps)) {
+      skipped.push(finding);
+    } else {
+      active.push(finding);
+    }
+  }
+  return { active, skipped };
+}
+
+/** 修复或撤销后按前文长度差平移保留位置；与替换范围相交的保留直接失效。 */
+export function shiftAiReviewKeeps(
+  keeps: readonly AiReviewKeepRecord[],
+  applied: readonly AiReviewAppliedRange[],
+  direction: 1 | -1 = 1
+): AiReviewKeepRecord[] {
+  const shifted: AiReviewKeepRecord[] = [];
+  for (const keep of keeps) {
+    let delta = 0;
+    let overlaps = false;
+    for (const item of applied) {
+      if (item.startOffset < keep.endOffset && item.endOffset > keep.startOffset) {
+        overlaps = true;
+        break;
+      }
+      if (item.endOffset <= keep.startOffset) {
+        delta += item.replacement.length - (item.endOffset - item.startOffset);
+      }
+    }
+    if (overlaps) {
+      continue;
+    }
+    const shift = delta * direction;
+    shifted.push({
+      ...keep,
+      startOffset: keep.startOffset + shift,
+      endOffset: keep.endOffset + shift,
+    });
+  }
+  return shifted;
+}
+
 /** 迟到或跨稿结果不得当作当前稿的验收结果。 */
 export function isAiReviewResultCurrent(input: {
   requestDraft: string;
