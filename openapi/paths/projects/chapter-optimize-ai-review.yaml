@@ -1,0 +1,77 @@
+post:
+  tags:
+    - Projects
+  summary: Run AI review on a chapter work draft
+  description: |
+    使用项目设置中已启用的验收规则，对作者当前完整工作稿做一轮检查。
+
+    返回 `findings`（可在当前稿中唯一定位、可执行修复）与 `unverified`（可定位但判断存疑，
+    或原句在当前稿中无法唯一定位，不可直接修复）。空列表是正常结束。
+
+    规则只来自服务端项目设置，客户端传入的规则文本不会被采用；`rulesVersion`
+    标识本轮启用的规则集合，便于后续修复核对规则是否已变化。
+
+    未配置启用规则返回 400（1341）；模型失败、输出截断或结果不可验证返回 502（1342）；
+    同一章已有验收在进行中返回 409（1345）。
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: chapterNo
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/ChapterAiReviewRequest'
+  responses:
+    '200':
+      description: Review result (empty findings is success)
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/ChapterAiReviewResult'
+    '400':
+      description: Invalid request or the project has no enabled review rules (code 1341)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Project or chapter not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '409':
+      description: A review is already running for this chapter work draft (code 1345)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '502':
+      description: Review incomplete because the upstream failed, output truncated, or result unverifiable (code 1342)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

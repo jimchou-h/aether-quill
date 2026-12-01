@@ -148,6 +148,30 @@ const hasDiff = computed(() =>
   Boolean(diffBundle.value && props.original.trim() && diffBundle.value.lines.length > 0)
 );
 const canBuildDiff = computed(() => props.showDiff && !diffComputing.value);
+
+const draftTextareaRef = shallowRef<HTMLTextAreaElement | null>(null);
+
+function selectRange(start: number, end: number) {
+  const textarea = draftTextareaRef.value;
+  if (!textarea) {
+    return false;
+  }
+  const length = draft.value.length;
+  const safeStart = Math.max(0, Math.min(start, length));
+  const safeEnd = Math.max(safeStart, Math.min(end, length));
+  textarea.focus();
+  textarea.setSelectionRange(safeStart, safeEnd);
+  const ratio = length > 0 ? safeStart / length : 0;
+  const scroller = textarea.parentElement;
+  if (scroller) {
+    scroller.scrollTop = Math.max(0, (scroller.scrollHeight - scroller.clientHeight) * ratio - 60);
+  } else {
+    textarea.scrollTop = Math.max(0, (textarea.scrollHeight - textarea.clientHeight) * ratio - 60);
+  }
+  return true;
+}
+
+defineExpose({ selectRange });
 </script>
 
 <template>
@@ -162,7 +186,13 @@ const canBuildDiff = computed(() => props.showDiff && !diffComputing.value);
         <pre v-if="showStreamPreview" class="draft-input draft-stream-preview">{{
           streamPreviewText
         }}</pre>
-        <textarea v-else v-model="draft" class="draft-input" :disabled="draftDisabled" />
+        <textarea
+          v-else
+          ref="draftTextareaRef"
+          v-model="draft"
+          class="draft-input"
+          :disabled="draftDisabled"
+        />
       </div>
     </div>
 

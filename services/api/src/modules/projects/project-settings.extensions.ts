@@ -1,5 +1,8 @@
-import type { ProjectContentSafetyRule } from '@aether-quill/config';
-import { sanitizeProjectContentSafetyRules } from '@aether-quill/config';
+import type { ProjectChapterReviewRule, ProjectContentSafetyRule } from '@aether-quill/config';
+import {
+  sanitizeProjectChapterReviewRules,
+  sanitizeProjectContentSafetyRules,
+} from '@aether-quill/config';
 import type { PersistedProjectState } from './persisted-workspace.types';
 import {
   clampChapterOptimizeSegmentCharSize,
@@ -38,6 +41,7 @@ export type ProjectSettingsJsonExtensions = {
   chapterOptimizeSegmentCharSize?: number;
   contentSafetyScanEnabled?: boolean;
   contentSafetyCustomRules?: ProjectContentSafetyRule[];
+  chapterReviewRules?: ProjectChapterReviewRule[];
   writingStyleSamples?: WritingStyleSample[];
   generationWritingModel?: string | null;
   generationUtilityModel?: string | null;
@@ -64,6 +68,9 @@ export function pickProjectSettingsJsonExtensions(
     contentSafetyScanEnabled: raw.contentSafetyScanEnabled,
     ...(Array.isArray(raw.contentSafetyCustomRules)
       ? { contentSafetyCustomRules: raw.contentSafetyCustomRules }
+      : {}),
+    ...(Array.isArray(raw.chapterReviewRules)
+      ? { chapterReviewRules: raw.chapterReviewRules }
       : {}),
     ...(Array.isArray(raw.writingStyleSamples)
       ? { writingStyleSamples: raw.writingStyleSamples }
@@ -123,6 +130,9 @@ export function applyProjectSettingsJsonExtensions<T extends ProjectSettingsJson
     target.contentSafetyCustomRules = sanitizeProjectContentSafetyRules(
       extensions.contentSafetyCustomRules
     );
+  }
+  if (Array.isArray(extensions.chapterReviewRules)) {
+    target.chapterReviewRules = sanitizeProjectChapterReviewRules(extensions.chapterReviewRules);
   }
   if (Array.isArray(extensions.writingStyleSamples)) {
     target.writingStyleSamples = sanitizeWritingStyleSamples(extensions.writingStyleSamples);
@@ -186,6 +196,7 @@ export function serializeProjectSettingsForJsonMirror(settings: {
   chapterOptimizeSegmentCharSize?: number;
   contentSafetyScanEnabled?: boolean;
   contentSafetyCustomRules?: ProjectContentSafetyRule[];
+  chapterReviewRules?: ProjectChapterReviewRule[];
   writingStyleSamples?: WritingStyleSample[];
   generationWritingModel?: string | null;
   generationUtilityModel?: string | null;
@@ -222,6 +233,9 @@ export function serializeProjectSettingsForJsonMirror(settings: {
     contentSafetyCustomRules: sanitizeProjectContentSafetyRules(
       settings.contentSafetyCustomRules
     ).map((rule) => ({ ...rule })),
+    chapterReviewRules: sanitizeProjectChapterReviewRules(settings.chapterReviewRules).map(
+      (rule) => ({ ...rule })
+    ),
     writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map((item) => ({
       ...item,
     })),
@@ -251,6 +265,7 @@ export const PROJECT_SETTINGS_JSON_EXTENSION_DEFAULTS = {
   chapterOptimizeSegmentCharSize: DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE,
   contentSafetyScanEnabled: true,
   contentSafetyCustomRules: [] as ProjectContentSafetyRule[],
+  chapterReviewRules: [] as ProjectChapterReviewRule[],
   writingStyleSamples: [] as WritingStyleSample[],
   generationWritingModel: null as string | null,
   generationUtilityModel: null as string | null,

@@ -264,6 +264,29 @@ export const chapterOptimizeWorkbenchFixSpanTemplate: PromptTemplate = {
   content: '按场成稿-点句修复 system prompt（v1.0.0）',
 };
 
+/** AI 验收（按项目规则检查完整工作稿；JSON findings；空列表合法） */
+export const chapterAiReviewTemplate: PromptTemplate = {
+  id: 'chapter.optimize.ai-review',
+  name: 'AI 验收',
+  version: '1.0.0',
+  category: 'task',
+  status: 'published',
+  systemPromptText: [
+    '你是一位资深小说编辑，正在按项目审稿规则检查作者当前完整的章节工作稿。',
+    'ONLY：输出严格 JSON；禁止输出正文、方案、解释或 Markdown 代码块。',
+    '输出结构：{"findings":[{"ruleId":"规则 id","paragraph":1,"quote":"工作稿逐字原句","reason":"命中原因","instruction":"建议怎么改","confidence":"high|low","before":"可选前文","after":"可选后文"}]}',
+    '硬约束：',
+    '1) 只依据【项目验收规则】检查；规则没有命中的问题不要上报，不要引入规则之外的文笔偏好；',
+    '2) quote 必须是工作稿中逐字连续的原文片段，不得改写、概括、拼接或补字；',
+    '3) paragraph 必须是对应片段所在【工作稿】行号（即 [n] 的 n）；',
+    '4) 同一句在工作稿中出现多次时，必须给 before 与 after：分别逐字复制该处前后紧邻的一小段原文，用它说明是哪一处；',
+    '5) 只报证据充分、能唯一定位的命中；句子有歧义、判断依赖站不住或无法确定位置时 confidence 填 low；',
+    '6) 没有命中必须返回 {"findings":[]}，禁止凑数；',
+    '7) 规则要求保留的情形（如反例、示例中说明不该改的写法）不得上报。',
+  ].join('\n'),
+  content: 'AI 验收 system prompt（v1.0.0）',
+};
+
 /** 按场创编-范围方案（只产出方案；通过 RAG 基线前保持 draft） */
 export const chapterOptimizeWorkbenchPlanSceneTemplate: PromptTemplate = {
   id: 'chapter.optimize.workbench-plan-scene',
@@ -491,6 +514,7 @@ export const templateRegistry: Record<string, PromptTemplate> = {
   [chapterOptimizeWorkbenchDraftProseTemplate.id]: chapterOptimizeWorkbenchDraftProseTemplate,
   [chapterOptimizeWorkbenchReviewTemplate.id]: chapterOptimizeWorkbenchReviewTemplate,
   [chapterOptimizeWorkbenchFixSpanTemplate.id]: chapterOptimizeWorkbenchFixSpanTemplate,
+  [chapterAiReviewTemplate.id]: chapterAiReviewTemplate,
   [chapterOptimizeWorkbenchPlanSceneTemplate.id]: chapterOptimizeWorkbenchPlanSceneTemplate,
   [chapterOptimizeWorkbenchDraftSceneTemplate.id]: chapterOptimizeWorkbenchDraftSceneTemplate,
   [chapterOptimizeContinuityReviewTemplate.id]: chapterOptimizeContinuityReviewTemplate,

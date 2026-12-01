@@ -2602,6 +2602,8 @@ export interface components {
       contentSafetyScanEnabled: boolean;
       /** @description 项目自定义禁用词 */
       contentSafetyCustomRules: components['schemas']['ProjectContentSafetyRule'][];
+      /** @description 项目 AI 验收规则；仅启用的规则参与成稿验收 */
+      chapterReviewRules: components['schemas']['ProjectChapterReviewRule'][];
       /** Format: date-time */
       updatedAt: string;
     };
@@ -2627,12 +2629,51 @@ export interface components {
       chapterOptimizeSegmentCharSize?: number;
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: components['schemas']['ProjectContentSafetyRule'][];
+      chapterReviewRules?: components['schemas']['ProjectChapterReviewRule'][];
     };
     ProjectContentSafetyRule: {
       id: string;
       pattern: string;
       severity: components['schemas']['ContentSafetySeverity'];
       enabled: boolean;
+    };
+    ProjectChapterReviewRule: {
+      id: string;
+      text: string;
+      example?: string;
+      enabled: boolean;
+    };
+    ChapterAiReviewRequest: {
+      draftText: string;
+      appearingCharacters?: string[];
+    };
+    ChapterAiReviewFinding: {
+      findingId: string;
+      ruleId: string;
+      ruleText: string;
+      ruleSignature: string;
+      paragraph: number;
+      quote: string;
+      startOffset: number;
+      endOffset: number;
+      reason: string;
+      instruction: string;
+      confidence: 'high';
+      beforeContext: string;
+      afterContext: string;
+    };
+    ChapterAiReviewUnverifiedItem: {
+      ruleId: string;
+      ruleText: string;
+      quote: string;
+      paragraph?: number | null;
+      reason: string;
+    };
+    ChapterAiReviewResult: {
+      traceId: string;
+      rulesVersion: string;
+      findings: components['schemas']['ChapterAiReviewFinding'][];
+      unverified: components['schemas']['ChapterAiReviewUnverifiedItem'][];
     };
     ContentSafetySeverity: 'low' | 'medium' | 'high';
     ContentSafetyAction: 'mark' | 'replace' | 'rewrite_sentence' | 'block';

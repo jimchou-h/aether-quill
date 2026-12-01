@@ -82,6 +82,12 @@ export const GenerationErrorCodes = {
   ChapterOptimizationDeprecated: 1339,
   /** 所选 LLM 厂商未配置 API Key */
   LlmProviderKeyMissing: 1340,
+  /** AI 验收请求无效或项目未配置已启用规则 */
+  ChapterAiReviewInvalid: 1341,
+  /** AI 验收未完成：上游失败、截断或结果不可验证 */
+  ChapterAiReviewIncomplete: 1342,
+  /** 同一工作稿已有验收在进行中 */
+  ChapterAiReviewInProgress: 1345,
 } as const;
 
 /**
@@ -159,6 +165,9 @@ export function getHttpStatusCode(errorCode: ErrorCode): number {
     if (errorCode === 1329) return 502;
     if (errorCode === 1309 || errorCode === 1310 || errorCode === 1312 || errorCode === 1340)
       return 502;
+    if (errorCode === 1341) return 400;
+    if (errorCode === 1342) return 502;
+    if (errorCode === 1345) return 409;
     if (errorCode === 1311) return 504;
     if (errorCode === 1313) return 500;
     if (errorCode === 1317) return 413;
@@ -239,6 +248,9 @@ export function getErrorMessage(errorCode: ErrorCode): string {
     1338: 'Chapter pipeline rewrite fix-items invalid',
     1339: 'Chapter optimization deprecated',
     1340: 'LLM provider API key missing',
+    1341: 'Chapter AI review request invalid',
+    1342: 'Chapter AI review incomplete',
+    1345: 'Chapter AI review already in progress',
     // Config errors
     1400: 'Prompt config not found',
     1401: 'System prompt text required',

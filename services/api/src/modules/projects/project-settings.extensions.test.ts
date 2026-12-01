@@ -65,3 +65,48 @@ test('pickProjectSettingsJsonExtensions ignores null contentSafetyCustomRules', 
   assert.equal('contentSafetyCustomRules' in picked, false);
   assert.equal(picked.chapterOptimizeSegmentCharSize, 1000);
 });
+
+test('pickProjectSettingsJsonExtensions keeps chapter review rules only when array', () => {
+  const picked = pickProjectSettingsJsonExtensions({
+    chapterReviewRules: [{ id: 'a', text: '规则', enabled: true }],
+  });
+  assert.equal(picked.chapterReviewRules?.length, 1);
+
+  const ignored = pickProjectSettingsJsonExtensions({
+    chapterReviewRules: null as unknown as undefined,
+  });
+  assert.equal('chapterReviewRules' in ignored, false);
+});
+
+test('applyProjectSettingsJsonExtensions sanitizes chapter review rules', () => {
+  const target: Record<string, unknown> = {};
+  applyProjectSettingsJsonExtensions(target, {
+    chapterReviewRules: [
+      { id: 'ok', text: '  破折号滥用要改  ', example: '  正例  ', enabled: true },
+      { id: '', text: 'x', enabled: true },
+      { id: 'ok', text: '重复 id', enabled: true },
+    ],
+  });
+  const rules = target.chapterReviewRules as Array<{ id: string; text: string; example?: string }>;
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0]?.text, '破折号滥用要改');
+  assert.equal(rules[0]?.example, '正例');
+});
+
+test('serializeProjectSettingsForJsonMirror always writes sanitized chapterReviewRules', () => {
+  const row = serializeProjectSettingsForJsonMirror({
+    systemPromptText: 'sys',
+    activePersonaId: null,
+    chapterSummaryPromptCount: 3,
+    chapterSummaryMemoryCount: 3,
+    generationTemperature: 0.7,
+    contentSafetyCustomRules: [],
+    chapterReviewRules: [
+      { id: 'r1', text: '规则 A', enabled: true },
+      { id: '', text: '无效', enabled: true },
+    ],
+    updatedAt: new Date('2026-12-02T00:00:00.000Z'),
+  });
+  assert.equal(row.chapterReviewRules?.length, 1);
+  assert.equal(row.chapterReviewRules?.[0]?.text, '规则 A');
+});

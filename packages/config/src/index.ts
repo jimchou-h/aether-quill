@@ -19,6 +19,7 @@ export {
   type ResolvedRagInfrastructureEnv,
 } from './rag-infrastructure-env';
 export * from './content-safety';
+export * from './chapter-review';
 export * from './writing-style-samples';
 export * from './generation-profile';
 export * from './chapter-summary';

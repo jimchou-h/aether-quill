@@ -127,6 +127,8 @@ paths:
     $ref: './paths/projects/chapter-optimize-workbench-review.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/workbench/fix-span:
     $ref: './paths/projects/chapter-optimize-workbench-fix-span.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/ai-review:
+    $ref: './paths/projects/chapter-optimize-ai-review.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/apply:
     $ref: './paths/projects/chapter-optimize-apply.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop:
@@ -813,6 +815,7 @@ components:
         - chapterOptimizeSegmentCharSize
         - contentSafetyScanEnabled
         - contentSafetyCustomRules
+        - chapterReviewRules
         - updatedAt
       properties:
         systemPromptText:
@@ -927,6 +930,12 @@ components:
           description: 项目自定义禁用词（与系统默认规则合并扫描）
           items:
             $ref: '#/components/schemas/ProjectContentSafetyRule'
+        chapterReviewRules:
+          type: array
+          maxItems: 50
+          description: 项目 AI 验收规则；仅启用的规则参与成稿验收
+          items:
+            $ref: '#/components/schemas/ProjectChapterReviewRule'
         updatedAt:
           type: string
           format: date-time
@@ -1016,6 +1025,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ProjectContentSafetyRule'
+        chapterReviewRules:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/ProjectChapterReviewRule'
     ProjectContentSafetyRule:
       type: object
       required:
@@ -1041,6 +1055,30 @@ components:
     ContentSafetySeverity:
       type: string
       enum: [low, medium, high]
+    ProjectChapterReviewRule:
+      type: object
+      required:
+        - id
+        - text
+        - enabled
+      properties:
+        id:
+          type: string
+          maxLength: 64
+          description: 规则 ID，项目内唯一
+        text:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 自然语言验收规则正文
+        example:
+          type: string
+          maxLength: 1000
+          description: 可选正反例，帮助模型区分该改与不该改
+        enabled:
+          type: boolean
+          default: true
+          description: 是否参与验收；停用规则不进入模型调用
     ContentSafetyAction:
       type: string
       enum: [mark, replace, rewrite_sentence, block]
@@ -2480,6 +2518,119 @@ components:
           description: Empty list is a successful review with nothing to fix.
         traceId:
           type: string
+    ChapterAiReviewRequest:
+      type: object
+      required:
+        - draftText
+      properties:
+        draftText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: 当前完整工作稿（UTF-16 字符）；服务端不会改写它，只用于验收与定位
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+    ChapterAiReviewFinding:
+      type: object
+      required:
+        - findingId
+        - ruleId
+        - ruleText
+        - ruleSignature
+        - paragraph
+        - quote
+        - startOffset
+        - endOffset
+        - reason
+        - instruction
+        - confidence
+        - beforeContext
+        - afterContext
+      properties:
+        findingId:
+          type: string
+          description: 本轮内稳定的发现编号（f1、f2 ...）
+        ruleId:
+          type: string
+        ruleText:
+          type: string
+          description: 命中规则正文快照
+        ruleSignature:
+          type: string
+          description: 规则身份签名；正文或示例变化即视为新规则
+        paragraph:
+          type: integer
+          minimum: 0
+        quote:
+          type: string
+          description: 工作稿中逐字连续的原文片段
+        startOffset:
+          type: integer
+          minimum: 0
+          description: quote 在工作稿中的 UTF-16 起始偏移
+        endOffset:
+          type: integer
+          minimum: 0
+          description: quote 在工作稿中的 UTF-16 结束偏移（不含）
+        reason:
+          type: string
+        instruction:
+          type: string
+          description: 建议的定点修改方式
+        confidence:
+          type: string
+          enum: [high]
+        beforeContext:
+          type: string
+          description: quote 前邻文快照，用于偏移变化后重新匹配
+        afterContext:
+          type: string
+          description: quote 后邻文快照，用于偏移变化后重新匹配
+    ChapterAiReviewUnverifiedItem:
+      type: object
+      required:
+        - ruleId
+        - ruleText
+        - quote
+        - reason
+      properties:
+        ruleId:
+          type: string
+        ruleText:
+          type: string
+        quote:
+          type: string
+        paragraph:
+          type: integer
+          nullable: true
+        reason:
+          type: string
+          description: 暂不作为可修复项的原因（无法唯一定位或判断存疑）
+    ChapterAiReviewResult:
+      type: object
+      required:
+        - traceId
+        - rulesVersion
+        - findings
+        - unverified
+      properties:
+        traceId:
+          type: string
+        rulesVersion:
+          type: string
+          description: 本轮启用规则集合的稳定版本；修复前若不一致说明规则已变化
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewFinding'
+          description: 可唯一定位、可执行修复的发现；空列表是正常结束
+        unverified:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewUnverifiedItem'
+          description: 可定位但判断存疑，或无法唯一定位的引用；不可直接勾选修复
     ChapterOptimizeWorkbenchFixSpanRequest:
       type: object
       required:

@@ -673,6 +673,26 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Post(':id/knowledge/chapters/:chapterNo/optimize/ai-review')
+  async optimizeChapterAiReview(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Body()
+    data: {
+      draftText?: string;
+      appearingCharacters?: string[];
+    },
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.optimizeChapterAiReview(
+      id,
+      Number(chapterNo),
+      data,
+      req.user?.userId
+    );
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/:chapterNo/optimize/workbench/fix-span')
   async optimizeChapterWorkbenchFixSpan(
     @Param('id') id: string,

@@ -394,6 +394,9 @@ export const apiClient = {
     if (!Array.isArray(payload.contentSafetyCustomRules)) {
       payload.contentSafetyCustomRules = [];
     }
+    if (!Array.isArray(payload.chapterReviewRules)) {
+      payload.chapterReviewRules = [];
+    }
     return payload;
   },
 
@@ -407,6 +410,9 @@ export const apiClient = {
     const data = this.unwrapPayload<ProjectSettings>(response.data);
     if (!Array.isArray(data.contentSafetyCustomRules)) {
       data.contentSafetyCustomRules = [];
+    }
+    if (!Array.isArray(data.chapterReviewRules)) {
+      data.chapterReviewRules = [];
     }
     return data;
   },
@@ -1741,6 +1747,18 @@ export const apiClient = {
     return this.unwrapPayload<ChapterOptimizeWorkbenchReviewResult>(response.data);
   },
 
+  async reviewChapterAiReview(
+    projectId: string,
+    chapterNo: number,
+    payload: ChapterAiReviewRequest
+  ) {
+    const response = await http.post(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/optimize/ai-review`,
+      payload
+    );
+    return this.unwrapPayload<ChapterAiReviewResult>(response.data);
+  },
+
   async optimizeWorkbenchFixSpanSSE(
     projectId: string,
     chapterNo: number,
@@ -2451,6 +2469,42 @@ export interface ChapterOptimizeWorkbenchReviewResult {
     instruction: string;
   }>;
   traceId?: string;
+}
+
+export interface ChapterAiReviewRequest {
+  draftText: string;
+  appearingCharacters?: string[];
+}
+
+export interface ChapterAiReviewFinding {
+  findingId: string;
+  ruleId: string;
+  ruleText: string;
+  ruleSignature: string;
+  paragraph: number;
+  quote: string;
+  startOffset: number;
+  endOffset: number;
+  reason: string;
+  instruction: string;
+  confidence: 'high';
+  beforeContext: string;
+  afterContext: string;
+}
+
+export interface ChapterAiReviewUnverifiedItem {
+  ruleId: string;
+  ruleText: string;
+  quote: string;
+  paragraph?: number | null;
+  reason: string;
+}
+
+export interface ChapterAiReviewResult {
+  traceId: string;
+  rulesVersion: string;
+  findings: ChapterAiReviewFinding[];
+  unverified: ChapterAiReviewUnverifiedItem[];
 }
 
 export interface ChapterOptimizationPlanResult {

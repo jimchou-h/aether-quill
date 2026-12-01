@@ -3,6 +3,8 @@ import { computed, ref, shallowRef, watch } from 'vue';
 import {
   apiClient,
   formatChapterOptimizeStageLabel,
+  type ChapterAiReviewFinding,
+  type ChapterAiReviewUnverifiedItem,
   type ChapterItem,
   type ChapterOptimizationPlanResult,
   type PersonaItem,
@@ -31,6 +33,7 @@ import {
 } from '../../utils/writingOptimizeStepVisual';
 import { resolveChapterOptimizePrepProgress } from '../../utils/chapterOptimizePrepProgress';
 import { shouldRenderOptimizeDiff } from '../../utils/chapterOptimizeDiff';
+import { isAiReviewFindingLocatable, isAiReviewResultCurrent } from '../../utils/chapterAiReview';
 import { createThrottledTextSink } from '../../utils/throttledTextSink';
 import { formatWritingOptimizePassLabel } from '../../utils/writingOptimizeMultiPass';
 import {
@@ -53,6 +56,7 @@ import AiTaskProgressPanel from '../common/AiTaskProgressPanel.vue';
 import AutoLoopRoundsPanel from './AutoLoopRoundsPanel.vue';
 import AutoLoopPromptLabDrawer from './AutoLoopPromptLabDrawer.vue';
 import ChapterOptimizeComparePane from './ChapterOptimizeComparePane.vue';
+import ChapterAiReviewPanel from './ChapterAiReviewPanel.vue';
 import ChapterRefinementPanel from './ChapterRefinementPanel.vue';
 import SseInterruptButton from '../common/SseInterruptButton.vue';
 import type { AutoLoopPromptLabCall } from '../../services/api';
@@ -105,6 +109,17 @@ const reviewGapsText = shallowRef('');
 const reviewedDraft = shallowRef('');
 const reviewedPlan = shallowRef('');
 const refiningFromReview = shallowRef(false);
+const aiReviewRunning = shallowRef(false);
+const aiReviewRan = shallowRef(false);
+const aiReviewStale = shallowRef(false);
+const aiReviewError = shallowRef('');
+const aiReviewFindings = shallowRef<ChapterAiReviewFinding[]>([]);
+const aiReviewUnverified = shallowRef<ChapterAiReviewUnverifiedItem[]>([]);
+const aiReviewDraftSnapshot = shallowRef('');
+let aiReviewSeq = 0;
+const draftComparePaneRef = shallowRef<{
+  selectRange: (start: number, end: number) => boolean;
+} | null>(null);
 const roundBudgetOptions = Array.from(
   { length: AUTO_LOOP_ROUND_BUDGET_MAX - AUTO_LOOP_ROUND_BUDGET_MIN + 1 },
   (_, index) => AUTO_LOOP_ROUND_BUDGET_MIN + index
@@ -292,6 +307,72 @@ function clearInterruptHandler() {
   }
 }
 
+function resetAiReview() {
+  aiReviewSeq += 1;
+  aiReviewRunning.value = false;
+  aiReviewRan.value = false;
+  aiReviewStale.value = false;
+  aiReviewError.value = '';
+  aiReviewFindings.value = [];
+  aiReviewUnverified.value = [];
+  aiReviewDraftSnapshot.value = '';
+}
+
+async function runAiReview() {
+  if (!props.chapter || !draftText.value.trim() || generatingDraft.value || aiReviewRunning.value) {
+    return;
+  }
+  const requestText = draftText.value;
+  const requestChapterNo = props.chapter.chapterNo;
+  const seq = ++aiReviewSeq;
+  aiReviewRunning.value = true;
+  aiReviewError.value = '';
+  try {
+    const result = await apiClient.reviewChapterAiReview(props.projectId, requestChapterNo, {
+      draftText: requestText,
+      ...(selectedPersonaNames.value.length
+        ? { appearingCharacters: [...selectedPersonaNames.value] }
+        : {}),
+    });
+    if (seq !== aiReviewSeq) {
+      return;
+    }
+    if (
+      !isAiReviewResultCurrent({
+        requestDraft: requestText,
+        currentDraft: draftText.value,
+        requestChapterNo,
+        currentChapterNo: props.chapter?.chapterNo,
+      })
+    ) {
+      aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
+      return;
+    }
+    aiReviewFindings.value = result.findings;
+    aiReviewUnverified.value = result.unverified;
+    aiReviewDraftSnapshot.value = requestText;
+    aiReviewStale.value = false;
+    aiReviewRan.value = true;
+  } catch (error) {
+    if (seq !== aiReviewSeq) {
+      return;
+    }
+    aiReviewError.value = presentErrorFromCaught(error, 'AI 验收失败');
+  } finally {
+    if (seq === aiReviewSeq) {
+      aiReviewRunning.value = false;
+    }
+  }
+}
+
+function locateAiReviewFinding(finding: ChapterAiReviewFinding) {
+  if (!isAiReviewFindingLocatable(finding, draftText.value)) {
+    aiReviewStale.value = true;
+    return;
+  }
+  draftComparePaneRef.value?.selectRange(finding.startOffset, finding.endOffset);
+}
+
 function setRewriteMode(mode: WritingOptimizeRewriteMode) {
   if (isBusy.value || rewriteMode.value === mode) {
     return;
@@ -307,6 +388,7 @@ function setRewriteMode(mode: WritingOptimizeRewriteMode) {
   errorMessage.value = '';
   statusText.value = '';
   closedRunStatus.value = '';
+  resetAiReview();
   autoLoopReset();
   if (mode === 'auto-loop') {
     void resumeAutoLoopSession();
@@ -367,6 +449,7 @@ function resetState() {
   applying.value = false;
   planStream.abort();
   draftStream.abort();
+  resetAiReview();
   autoLoopReset();
   personaOptions.value = [];
   selectedPersonaNames.value = [];
@@ -406,6 +489,12 @@ watch(
     }
   }
 );
+
+watch(draftText, (value) => {
+  if (aiReviewRan.value && value !== aiReviewDraftSnapshot.value) {
+    aiReviewStale.value = true;
+  }
+});
 
 function close() {
   if (generatingPlan.value) {
@@ -1413,11 +1502,24 @@ async function applyDraft() {
 
         <section v-else class="step-section step-section--fill">
           <ChapterOptimizeComparePane
+            ref="draftComparePaneRef"
             v-model="draftText"
             :original="originalText"
             draft-title="优化正文（可编辑）"
             :draft-disabled="generatingDraft || applying"
             :show-diff="shouldRenderOptimizeDiff(generatingDraft)"
+          />
+          <ChapterAiReviewPanel
+            v-if="!generatingDraft && draftText.trim()"
+            :findings="aiReviewFindings"
+            :unverified="aiReviewUnverified"
+            :running="aiReviewRunning"
+            :disabled="applying || aiReviewRunning"
+            :ran="aiReviewRan"
+            :stale="aiReviewStale"
+            :error-message="aiReviewError"
+            @review="runAiReview"
+            @locate="locateAiReviewFinding"
           />
           <div
             v-if="!isDirectMode && (continuitySummary || draftText.trim()) && !generatingDraft"

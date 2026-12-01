@@ -54,6 +54,12 @@ export interface PersistedProjectState {
         severity: 'low' | 'medium' | 'high';
         enabled: boolean;
       }>;
+      chapterReviewRules?: Array<{
+        id: string;
+        text: string;
+        example?: string;
+        enabled: boolean;
+      }>;
       writingStyleSamples?: Array<{
         id: string;
         text: string;

@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   HttpException,
   Inject,
   Injectable,
@@ -12,12 +13,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
+  computeChapterReviewRulesVersion,
   GENERATION_MODEL_ID_MAX_LENGTH,
   mergeContentSafetyRules,
   normalizeGenerationModelId,
   resolveWritingGenerationTemperatureOverride,
+  sanitizeProjectChapterReviewRules,
   sanitizeProjectContentSafetyRules,
+  selectEnabledChapterReviewRules,
+  validateProjectChapterReviewRulesInput,
   validateProjectContentSafetyRulesInput,
+  type ProjectChapterReviewRule,
   type ProjectContentSafetyRule,
 } from '@aether-quill/config';
 import {
@@ -124,6 +130,7 @@ import {
   CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
   CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT,
   CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
+  CHAPTER_OPTIMIZE_MAX_MAX_TOKENS,
   CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
   buildPlotContextUserPrompt,
   parsePlotContextResult,
@@ -193,6 +200,13 @@ import {
   resolveWorkbenchDraftTemplateKey,
   splitWorkbenchRewriteWindows,
 } from './chapter-optimize-workbench.util';
+import {
+  CHAPTER_AI_REVIEW_TEMPLATE_KEY,
+  assertChapterAiReviewRequest,
+  buildChapterAiReviewUserPrompt,
+  hasChapterAiReviewPayload,
+  parseChapterAiReviewFindings,
+} from './chapter-ai-review.util';
 import {
   WRITE_CHAPTER_OUTLINE_SYSTEM_PROMPT,
   WRITE_CHAPTER_OUTLINE_TEMPLATE_KEY,
@@ -306,6 +320,8 @@ export interface ProjectSettings {
   contentSafetyScanEnabled: boolean;
   /** 项目自定义禁用词 */
   contentSafetyCustomRules: ProjectContentSafetyRule[];
+  /** 文笔优化「AI 验收」使用的自然语言审稿规则 */
+  chapterReviewRules: ProjectChapterReviewRule[];
   writingStyleSamples?: WritingStyleSample[];
   /** 项目级写作模型覆盖；null = 使用环境默认 */
   generationWritingModel?: string | null;
@@ -528,6 +544,8 @@ export class ProjectsService implements OnModuleInit {
   private readonly pgSyncQueue = createAsyncSerialQueue();
   /** 最近访问项目的用户，供无 userId 的内部 sync（如内容安全改写）注入全局生成偏好 */
   private readonly lastActingUserIdByProject = new Map<string, string>();
+  /** 同一章同一时间只允许一轮 AI 验收，避免重复提交叠加模型调用 */
+  private readonly chapterAiReviewInFlight = new Set<string>();
 
   private persistenceResolve!: () => void;
   readonly persistenceReady: Promise<void>;
@@ -775,6 +793,7 @@ export class ProjectsService implements OnModuleInit {
       chapterOptimizeSegmentCharSize?: number;
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: ProjectContentSafetyRule[];
+      chapterReviewRules?: ProjectChapterReviewRule[];
       generationWritingModel?: string | null;
       generationUtilityModel?: string | null;
       writingGenerationTemperature?: number | null;
@@ -917,6 +936,14 @@ export class ProjectsService implements OnModuleInit {
         throw new BadRequestException(validated.message);
       }
       settings.contentSafetyCustomRules = validated.rules;
+    }
+
+    if (payload.chapterReviewRules !== undefined) {
+      const validated = validateProjectChapterReviewRulesInput(payload.chapterReviewRules);
+      if (!validated.ok) {
+        throw new BadRequestException(validated.message);
+      }
+      settings.chapterReviewRules = validated.rules;
     }
 
     settings.updatedAt = new Date();
@@ -4096,6 +4123,134 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
+  async optimizeChapterAiReview(
+    projectId: string,
+    chapterNo: number,
+    payload: { draftText?: unknown; appearingCharacters?: unknown },
+    userId?: string
+  ): Promise<{
+    traceId: string;
+    rulesVersion: string;
+    findings: ReturnType<typeof parseChapterAiReviewFindings>['findings'];
+    unverified: ReturnType<typeof parseChapterAiReviewFindings>['unverified'];
+  }> {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+
+    const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!chapter) {
+      throw new NotFoundException(`未找到第${normalizedChapterNo}章`);
+    }
+
+    let request: ReturnType<typeof assertChapterAiReviewRequest>;
+    try {
+      request = assertChapterAiReviewRequest(payload);
+    } catch (error) {
+      throw new BadRequestException({
+        code: 1341,
+        msg: error instanceof Error ? error.message : '验收请求无效',
+      });
+    }
+
+    const settings = this.settingsStore.get(projectId)!;
+    const enabledRules = selectEnabledChapterReviewRules(settings.chapterReviewRules);
+    if (!enabledRules.length) {
+      throw new BadRequestException({
+        code: 1341,
+        msg: '尚未配置已启用的验收规则，请先到项目设置中添加',
+      });
+    }
+
+    const guardKey = `${projectId}:${normalizedChapterNo}`;
+    if (this.chapterAiReviewInFlight.has(guardKey)) {
+      throw new ConflictException({
+        code: 1345,
+        msg: '当前工作稿正在验收中，请等待本轮完成',
+      });
+    }
+    this.chapterAiReviewInFlight.add(guardKey);
+
+    try {
+      const personas = this.personasStore.get(projectId)!;
+      await this.syncProjectContextToOrchestrator(
+        projectId,
+        settings,
+        personas,
+        knowledge,
+        [],
+        userId
+      );
+
+      const traceId = makeOptimizationId('review');
+      const result = await this.callOrchestratorGeneratePlainTextDetailed({
+        projectId,
+        prompt: buildChapterAiReviewUserPrompt({
+          chapterNo: normalizedChapterNo,
+          title: chapter.title,
+          draftText: request.draftText,
+          rules: enabledRules,
+          appearingCharacters: request.appearingCharacters,
+        }),
+        templateKey: CHAPTER_AI_REVIEW_TEMPLATE_KEY,
+        maxTokens: 4096,
+        context: {
+          task: CHAPTER_AI_REVIEW_TEMPLATE_KEY,
+          chapterNo: normalizedChapterNo,
+          retrievalChapterTitle: chapter.title,
+          retrievalChapterSummary:
+            (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160),
+          frozenRetrievedEvidence: '',
+          ...(request.appearingCharacters?.length
+            ? { appearingCharacters: request.appearingCharacters }
+            : {}),
+        },
+      });
+
+      if (!result.sawEnd || !result.completed) {
+        throw new BadGatewayException({
+          code: 1342,
+          msg: '验收未完成：模型服务未正常结束，请保留工作稿后重试',
+        });
+      }
+      if (result.finishReason && result.finishReason !== 'stop') {
+        throw new BadGatewayException({
+          code: 1342,
+          msg: `验收未完成：模型输出被截断（${result.finishReason}），请重试`,
+        });
+      }
+      if (!result.text || !hasChapterAiReviewPayload(result.text)) {
+        throw new BadGatewayException({
+          code: 1342,
+          msg: '验收未完成：未收到合法的检查结果，请保留工作稿后重试',
+        });
+      }
+
+      const parsed = parseChapterAiReviewFindings(result.text, {
+        draftText: request.draftText,
+        rules: enabledRules,
+      });
+      return {
+        traceId: result.traceId || traceId,
+        rulesVersion: computeChapterReviewRulesVersion(enabledRules),
+        findings: parsed.findings,
+        unverified: parsed.unverified,
+      };
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      const message = await resolveUpstreamFailureMessage(error, 'AI 验收失败');
+      throw new BadGatewayException({ code: 1342, msg: message });
+    } finally {
+      this.chapterAiReviewInFlight.delete(guardKey);
+    }
+  }
+
   async optimizeChapterWorkbenchFixSpanStream(
     projectId: string,
     chapterNo: number,
@@ -4684,6 +4839,7 @@ export class ProjectsService implements OnModuleInit {
             contentSafetyCustomRules: sanitizeProjectContentSafetyRules(
               value.contentSafetyCustomRules
             ),
+            chapterReviewRules: sanitizeProjectChapterReviewRules(value.chapterReviewRules),
             writingStyleSamples: sanitizeWritingStyleSamples(value.writingStyleSamples),
             generationWritingModel:
               value.generationWritingModel === undefined
@@ -5325,6 +5481,7 @@ export class ProjectsService implements OnModuleInit {
         chapterOptimizeSegmentCharSize: DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE,
         contentSafetyScanEnabled: true,
         contentSafetyCustomRules: [],
+        chapterReviewRules: [],
         writingStyleSamples: [],
         generationWritingModel: null,
         generationUtilityModel: null,
@@ -5417,6 +5574,7 @@ export class ProjectsService implements OnModuleInit {
     settings.contentSafetyCustomRules = sanitizeProjectContentSafetyRules(
       settings.contentSafetyCustomRules
     );
+    settings.chapterReviewRules = sanitizeProjectChapterReviewRules(settings.chapterReviewRules);
     settings.writingStyleSamples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
     if (settings.generationWritingModel === undefined) {
       settings.generationWritingModel =
@@ -5453,6 +5611,7 @@ export class ProjectsService implements OnModuleInit {
       chapterOptimizeSegmentCharSize: settings.chapterOptimizeSegmentCharSize,
       contentSafetyScanEnabled: settings.contentSafetyScanEnabled,
       contentSafetyCustomRules: settings.contentSafetyCustomRules.map((rule) => ({ ...rule })),
+      chapterReviewRules: settings.chapterReviewRules.map((rule) => ({ ...rule })),
       writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map(
         (item) => ({ ...item })
       ),
@@ -5723,7 +5882,7 @@ export class ProjectsService implements OnModuleInit {
           projectId: input.projectId,
           prompt,
           templateKey: CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
-          maxTokens: 4096,
+          maxTokens: CHAPTER_OPTIMIZE_MAX_MAX_TOKENS,
           context: {
             task: 'chapter.optimize.plot-context',
             chapterNo: input.chapter.chapterNo,
@@ -5784,6 +5943,29 @@ export class ProjectsService implements OnModuleInit {
     systemPromptOverride?: string;
     signal?: AbortSignal;
   }): Promise<string> {
+    const result = await this.callOrchestratorGeneratePlainTextDetailed(input);
+    return result.text;
+  }
+
+  /**
+   * 验收类调用需要区分「正常结束」与「被截断」：
+   * 截断的 JSON 不能当成空清单，否则作者会误以为没有问题。
+   */
+  private async callOrchestratorGeneratePlainTextDetailed(input: {
+    projectId: string;
+    prompt: string;
+    templateKey: string;
+    context: Record<string, unknown>;
+    maxTokens?: number;
+    systemPromptOverride?: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    text: string;
+    traceId: string;
+    completed: boolean;
+    finishReason: string | null;
+    sawEnd: boolean;
+  }> {
     // 诊断也走 SSE：非流式整包等满 180s 会被 axios/供应商掐断，错误常显示成 stream has been aborted
     const response = await axios.post(
       `${this.getRagOrchestratorUrl()}/api/generate`,
@@ -5805,7 +5987,13 @@ export class ProjectsService implements OnModuleInit {
     if (sseResult.errorMessage) {
       throw new Error(sseResult.errorMessage);
     }
-    return sseResult.accumulated.trim();
+    return {
+      text: sseResult.accumulated.trim(),
+      traceId: sseResult.orchestratorTraceId,
+      completed: sseResult.completed,
+      finishReason: sseResult.finishReason,
+      sawEnd: sseResult.sawEnd,
+    };
   }
 
   private async streamOrchestratorPlanGeneration(input: {
@@ -6083,12 +6271,16 @@ export class ProjectsService implements OnModuleInit {
     accumulated: string;
     orchestratorTraceId: string;
     sawEnd: boolean;
+    completed: boolean;
+    finishReason: string | null;
     errorMessage?: string;
   }> {
     return new Promise((resolve, reject) => {
       let accumulated = '';
       let orchestratorTraceId = '';
       let sawEnd = false;
+      let completed = false;
+      let finishReason: string | null = null;
       let errorMessage: string | undefined;
       let buffer = '';
       const utf8 = createUtf8StreamDecoder();
@@ -6107,7 +6299,14 @@ export class ProjectsService implements OnModuleInit {
           if (!dataPart) {
             continue;
           }
-          let event: { event?: string; data?: string; traceId?: string; stage?: string };
+          let event: {
+            event?: string;
+            data?: string;
+            traceId?: string;
+            stage?: string;
+            completed?: boolean;
+            finishReason?: string | null;
+          };
           try {
             event = JSON.parse(dataPart);
           } catch {
@@ -6142,6 +6341,8 @@ export class ProjectsService implements OnModuleInit {
               sawEnd = true;
               orchestratorTraceId =
                 typeof event.traceId === 'string' ? event.traceId : orchestratorTraceId;
+              completed = event.completed === true;
+              finishReason = typeof event.finishReason === 'string' ? event.finishReason : null;
               break;
             }
             case 'error': {
@@ -6157,6 +6358,8 @@ export class ProjectsService implements OnModuleInit {
           accumulated,
           orchestratorTraceId,
           sawEnd,
+          completed,
+          finishReason,
           errorMessage,
         });
       });
