@@ -124,6 +124,44 @@ test('parseChapterAiReviewFindings uses before/after context when paragraph is m
   assert.equal(result.findings[0]!.startOffset, draft.lastIndexOf('甲说：好。'));
 });
 
+test('parseChapterAiReviewFindings counts unusable entries as discarded', () => {
+  const result = parseChapterAiReviewFindings(
+    json({
+      findings: [
+        { ruleId: 'dash', paragraph: 1, reason: '缺少原句' },
+        { ruleId: 'unknown', quote: '他笑了。', reason: '未知规则' },
+      ],
+    }),
+    { draftText: '他笑了。', rules }
+  );
+  assert.equal(result.findings.length, 0);
+  assert.equal(result.unverified.length, 0);
+  assert.equal(result.discarded, 2);
+});
+
+test('parseChapterAiReviewFindings treats conflicting paragraph and context as unverified', () => {
+  const draft = '他笑了。\n风很大。\n他笑了。';
+  const result = parseChapterAiReviewFindings(
+    json({
+      findings: [
+        {
+          ruleId: 'metaphor',
+          paragraph: 3,
+          quote: '他笑了。',
+          after: '风很大。',
+          reason: '重复',
+          instruction: '合并',
+          confidence: 'high',
+        },
+      ],
+    }),
+    { draftText: draft, rules }
+  );
+  assert.equal(result.findings.length, 0);
+  assert.equal(result.unverified.length, 1);
+  assert.match(result.unverified[0]!.reason, /无法在当前工作稿中唯一定位/);
+});
+
 test('parseChapterAiReviewFindings sends ambiguous or low-confidence items to unverified', () => {
   const draft = '他笑了。\n他笑了。';
   const result = parseChapterAiReviewFindings(

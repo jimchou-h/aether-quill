@@ -77,6 +77,8 @@ export interface ChapterAiReviewUnverifiedItem {
 export interface ChapterAiReviewParseResult {
   findings: ChapterAiReviewFinding[];
   unverified: ChapterAiReviewUnverifiedItem[];
+  /** 模型返回但无法核实、也没有进入待确认的条目数。 */
+  discarded: number;
 }
 
 export interface ChapterAiReviewRequest {
@@ -267,9 +269,8 @@ function locateQuote(
         (!expectedAfter || squash(actualAfter).startsWith(expectedAfter))
       );
     });
-    if (matched.length > 0) {
-      candidates = matched;
-    }
+    // 模型同时给出段落与邻文却互相矛盾时不得回退到段落推断，否则会定位到错误的一处。
+    candidates = matched;
   }
 
   return candidates.length === 1 ? candidates[0]! : null;
@@ -288,15 +289,20 @@ export function hasChapterAiReviewPayload(raw: unknown): boolean {
   );
 }
 
-function readRawFindings(raw: unknown): RawFinding[] {
+function extractRawFindingItems(raw: unknown): unknown[] {
   const payload = extractJsonPayload(raw);
-  const items = Array.isArray(payload)
-    ? payload
-    : payload &&
-        typeof payload === 'object' &&
-        Array.isArray((payload as { findings?: unknown[] }).findings)
-      ? (payload as { findings: unknown[] }).findings
-      : [];
+  if (Array.isArray(payload)) {
+    return payload;
+  }
+  return payload &&
+    typeof payload === 'object' &&
+    Array.isArray((payload as { findings?: unknown[] }).findings)
+    ? (payload as { findings: unknown[] }).findings
+    : [];
+}
+
+function readRawFindings(raw: unknown): RawFinding[] {
+  const items = extractRawFindingItems(raw);
 
   const parsed: RawFinding[] = [];
   for (const entry of items) {
@@ -430,7 +436,14 @@ export function parseChapterAiReviewFindings(
     finding.findingId = `f${index + 1}`;
   });
 
-  return { findings, unverified };
+  return {
+    findings,
+    unverified,
+    discarded: Math.max(
+      0,
+      extractRawFindingItems(raw).length - findings.length - unverified.length
+    ),
+  };
 }
 
 export interface ChapterAiReviewFixSelection {

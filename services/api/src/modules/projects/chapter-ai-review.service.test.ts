@@ -121,13 +121,45 @@ test('returns verified findings and rulesVersion using only enabled rules', asyn
 });
 
 test('rejects when the project has no enabled review rules (1341)', async () => {
+  let calls = 0;
   const service = createHarness({
     rules: [{ id: 'a', text: '停用', enabled: false }],
+    orchestrator: async () => {
+      calls += 1;
+      return {
+        text: '{"findings":[]}',
+        traceId: 'trace-1',
+        completed: true,
+        finishReason: 'stop',
+        sawEnd: true,
+      };
+    },
   });
   await assert.rejects(
     () => service.optimizeChapterAiReview(PROJECT_ID, 1, { draftText: DRAFT }, 'u1'),
     (error: unknown) => {
       assert.equal(httpCode(error), 1341);
+      return true;
+    }
+  );
+  assert.equal(calls, 0);
+});
+
+test('rejects when the model findings are all unverifiable (1342)', async () => {
+  const service = createHarness({
+    rules: [{ id: 'a', text: '规则', enabled: true }],
+    orchestrator: async () => ({
+      text: JSON.stringify({ findings: [{ ruleId: 'a', reason: '缺少原句' }] }),
+      traceId: 'trace-1',
+      completed: true,
+      finishReason: 'stop',
+      sawEnd: true,
+    }),
+  });
+  await assert.rejects(
+    () => service.optimizeChapterAiReview(PROJECT_ID, 1, { draftText: DRAFT }, 'u1'),
+    (error: unknown) => {
+      assert.equal(httpCode(error), 1342);
       return true;
     }
   );

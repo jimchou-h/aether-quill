@@ -818,6 +818,7 @@ components:
         - contentSafetyScanEnabled
         - contentSafetyCustomRules
         - chapterReviewRules
+        - chapterReviewRulesVersion
         - updatedAt
       properties:
         systemPromptText:
@@ -938,6 +939,10 @@ components:
           description: 项目 AI 验收规则；仅启用的规则参与成稿验收
           items:
             $ref: '#/components/schemas/ProjectChapterReviewRule'
+        chapterReviewRulesVersion:
+          type: string
+          description: 启用规则稳定哈希；规则变更后旧验收/修复清单据此失效
+          example: 'r1:0123456789abcdef'
         updatedAt:
           type: string
           format: date-time

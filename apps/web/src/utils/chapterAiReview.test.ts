@@ -165,6 +165,15 @@ test('shiftAiReviewKeeps drops a keep that overlaps a replaced range', () => {
   assert.deepEqual(shifted, []);
 });
 
+test('shiftAiReviewKeeps reverses a shortened replacement without dropping the following keep', () => {
+  const keeps = [keep({ keepId: 'ccc', quote: 'CCCCC', startOffset: 8, endOffset: 13 })];
+  const applied = [{ startOffset: 5, endOffset: 9, replacement: 'ab' }];
+  const restored = shiftAiReviewKeeps(keeps, applied, -1);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0]!.startOffset, 10);
+  assert.equal(restored[0]!.endOffset, 15);
+});
+
 test('keep survives a fix before it and still skips only the kept duplicate on re-review', () => {
   const draft = '甲——乙。\n他推开门。\n他推开门。';
   const keptStart = draft.lastIndexOf('他推开门。');

@@ -328,6 +328,8 @@ export interface ProjectSettings {
   contentSafetyCustomRules: ProjectContentSafetyRule[];
   /** 文笔优化「AI 验收」使用的自然语言审稿规则 */
   chapterReviewRules: ProjectChapterReviewRule[];
+  /** 启用规则稳定哈希（响应计算字段，不落库） */
+  chapterReviewRulesVersion?: string;
   writingStyleSamples?: WritingStyleSample[];
   /** 项目级写作模型覆盖；null = 使用环境默认 */
   generationWritingModel?: string | null;
@@ -4241,6 +4243,12 @@ export class ProjectsService implements OnModuleInit {
         draftText: request.draftText,
         rules: enabledRules,
       });
+      if (!parsed.findings.length && !parsed.unverified.length && parsed.discarded > 0) {
+        throw new BadGatewayException({
+          code: 1342,
+          msg: '验收未完成：模型返回的发现无法在当前工作稿中核实，请重试',
+        });
+      }
       return {
         traceId: result.traceId || traceId,
         rulesVersion: computeChapterReviewRulesVersion(enabledRules),
@@ -5741,6 +5749,7 @@ export class ProjectsService implements OnModuleInit {
       contentSafetyScanEnabled: settings.contentSafetyScanEnabled,
       contentSafetyCustomRules: settings.contentSafetyCustomRules.map((rule) => ({ ...rule })),
       chapterReviewRules: settings.chapterReviewRules.map((rule) => ({ ...rule })),
+      chapterReviewRulesVersion: computeChapterReviewRulesVersion(settings.chapterReviewRules),
       writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map(
         (item) => ({ ...item })
       ),

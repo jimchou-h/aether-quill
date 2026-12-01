@@ -10,6 +10,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message = 'Internal server error';
+    let explicitCode: number | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -25,6 +26,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
           message;
         if (Array.isArray(record.message)) {
           message = record.message.map(String).join('; ');
+        }
+        if (typeof record.code === 'number' && Number.isInteger(record.code)) {
+          explicitCode = record.code;
         }
       }
     } else if (exception instanceof Error) {
@@ -44,7 +48,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       }
     }
 
-    let code = this.mapStatusToErrorCode(status);
+    let code = explicitCode ?? this.mapStatusToErrorCode(status);
     if (isMissingLlmProviderKeyMessage(message)) {
       code = 1340; // GenerationErrorCodes.LlmProviderKeyMissing
       if (status >= 500) {

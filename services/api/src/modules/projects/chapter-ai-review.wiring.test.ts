@@ -56,6 +56,15 @@ test('OpenAPI 在设置读写中暴露 chapterReviewRules', () => {
   );
   assert.match(settingsSchema, /chapterReviewRules:/);
   assert.match(settingsSchema, /- chapterReviewRules/);
+  assert.match(settingsSchema, /chapterReviewRulesVersion:/);
+  assert.match(settingsSchema, /- chapterReviewRulesVersion/);
+
+  const service = readFileSync(SERVICE_PATH, 'utf8');
+  const serialize = service.slice(
+    service.indexOf('private serializeProjectSettings'),
+    service.indexOf('private jsonMirrorNeedsExtensionBackfill')
+  );
+  assert.match(serialize, /chapterReviewRulesVersion: computeChapterReviewRulesVersion/);
 });
 
 test('controller 暴露 ai-review 路由并转交服务', () => {

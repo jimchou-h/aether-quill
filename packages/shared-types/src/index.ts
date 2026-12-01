@@ -2604,6 +2604,8 @@ export interface components {
       contentSafetyCustomRules: components['schemas']['ProjectContentSafetyRule'][];
       /** @description 项目 AI 验收规则；仅启用的规则参与成稿验收 */
       chapterReviewRules: components['schemas']['ProjectChapterReviewRule'][];
+      /** @description 启用规则稳定哈希；规则变更后旧验收/修复清单据此失效 */
+      chapterReviewRulesVersion: string;
       /** Format: date-time */
       updatedAt: string;
     };

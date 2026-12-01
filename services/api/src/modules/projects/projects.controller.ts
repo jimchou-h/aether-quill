@@ -20,7 +20,7 @@ import { DocumentsService } from '../documents/documents.service';
 import { ProjectsService } from './projects.service';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
-import type { ProjectContentSafetyRule } from '@aether-quill/config';
+import type { ProjectChapterReviewRule, ProjectContentSafetyRule } from '@aether-quill/config';
 import { createSseStreamContext } from '../../common/sse-stream.util';
 import {
   assertWorkbenchDraftRequest,
@@ -150,6 +150,7 @@ export class ProjectsController {
       chapterOptimizeSegmentCharSize?: number;
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: ProjectContentSafetyRule[];
+      chapterReviewRules?: ProjectChapterReviewRule[];
       generationWritingModel?: string | null;
       generationUtilityModel?: string | null;
       writingGenerationTemperature?: number | null;

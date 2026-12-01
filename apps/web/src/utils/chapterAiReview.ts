@@ -72,17 +72,31 @@ export function shiftAiReviewKeeps(
   applied: readonly AiReviewAppliedRange[],
   direction: 1 | -1 = 1
 ): AiReviewKeepRecord[] {
+  // 撤销时 keep 在修复后坐标，applied 在修复前坐标；先把替换窗口映射到修复后坐标再比较。
+  const windows = [...applied]
+    .sort((left, right) => left.startOffset - right.startOffset)
+    .reduce<Array<{ startOffset: number; endOffset: number; delta: number }>>((list, item) => {
+      const delta = item.replacement.length - (item.endOffset - item.startOffset);
+      if (direction === 1) {
+        list.push({ startOffset: item.startOffset, endOffset: item.endOffset, delta });
+        return list;
+      }
+      const startOffset = item.startOffset + list.reduce((sum, prev) => sum + prev.delta, 0);
+      list.push({ startOffset, endOffset: startOffset + item.replacement.length, delta });
+      return list;
+    }, []);
+
   const shifted: AiReviewKeepRecord[] = [];
   for (const keep of keeps) {
     let delta = 0;
     let overlaps = false;
-    for (const item of applied) {
+    for (const item of windows) {
       if (item.startOffset < keep.endOffset && item.endOffset > keep.startOffset) {
         overlaps = true;
         break;
       }
       if (item.endOffset <= keep.startOffset) {
-        delta += item.replacement.length - (item.endOffset - item.startOffset);
+        delta += item.delta;
       }
     }
     if (overlaps) {

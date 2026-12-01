@@ -13,7 +13,6 @@ const props = defineProps<{
   ran: boolean;
   stale: boolean;
   errorMessage?: string;
-  infoMessage?: string;
   fixErrorMessage?: string;
   fixInfoMessage?: string;
   showUndoFix: boolean;
@@ -115,17 +114,18 @@ function quotePreview(quote: string) {
     </div>
 
     <p v-if="errorMessage" class="message message-error">{{ errorMessage }}</p>
-    <p v-if="infoMessage && !errorMessage" class="message message-info">{{ infoMessage }}</p>
 
     <p v-if="stale" class="message message-info">
       工作稿已变化，上一轮验收结果已失效，请重新验收。
     </p>
 
     <template v-else-if="ran && !running">
-      <p v-if="findings.length === 0" class="empty-state">未发现需处理项。</p>
-      <p v-if="findings.length === 0 && keptItems.length" class="field-hint">
-        另有 {{ keptItems.length }} 项已保留，再次验收时跳过。
-      </p>
+      <template v-if="findings.length === 0">
+        <p class="empty-state">未发现需处理项。</p>
+        <p v-if="keptItems.length" class="field-hint">
+          另有 {{ keptItems.length }} 项已保留，再次验收时跳过。
+        </p>
+      </template>
 
       <template v-else>
         <ul class="ai-review-list">
