@@ -5722,7 +5722,8 @@ export class ProjectsService implements OnModuleInit {
         const text = await this.callOrchestratorGeneratePlainText({
           projectId: input.projectId,
           prompt,
-14096,
+          templateKey: CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
+          maxTokens: 4096,
           context: {
             task: 'chapter.optimize.plot-context',
             chapterNo: input.chapter.chapterNo,
