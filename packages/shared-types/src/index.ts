@@ -2675,6 +2675,32 @@ export interface components {
       findings: components['schemas']['ChapterAiReviewFinding'][];
       unverified: components['schemas']['ChapterAiReviewUnverifiedItem'][];
     };
+    ChapterAiReviewFixSelection: {
+      findingId: string;
+      ruleId: string;
+      quote: string;
+      startOffset: number;
+      endOffset: number;
+      reason?: string;
+      instruction?: string;
+    };
+    ChapterAiReviewFixRequest: {
+      draftText: string;
+      rulesVersion: string;
+      items: components['schemas']['ChapterAiReviewFixSelection'][];
+    };
+    ChapterAiReviewFixApplied: {
+      findingId: string;
+      startOffset: number;
+      endOffset: number;
+      replacement: string;
+    };
+    ChapterAiReviewFixResult: {
+      traceId: string;
+      rulesVersion: string;
+      draftText: string;
+      applied: components['schemas']['ChapterAiReviewFixApplied'][];
+    };
     ContentSafetySeverity: 'low' | 'medium' | 'high';
     ContentSafetyAction: 'mark' | 'replace' | 'rewrite_sentence' | 'block';
     ContentSafetyHit: {

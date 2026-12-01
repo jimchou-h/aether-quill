@@ -29,3 +29,11 @@ export function isAiReviewFindingLocatable(
   }
   return draftText.slice(finding.startOffset, finding.endOffset) === finding.quote;
 }
+
+/** 只有当前稿仍等于本轮修复结果时才允许撤销，避免覆盖之后的手改或重生成。 */
+export function canUndoAiReviewFix(input: {
+  fixAfterText: string | null | undefined;
+  currentDraft: string;
+}): boolean {
+  return typeof input.fixAfterText === 'string' && input.fixAfterText === input.currentDraft;
+}

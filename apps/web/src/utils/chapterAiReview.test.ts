@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isAiReviewFindingLocatable, isAiReviewResultCurrent } from './chapterAiReview';
+import {
+  canUndoAiReviewFix,
+  isAiReviewFindingLocatable,
+  isAiReviewResultCurrent,
+} from './chapterAiReview';
 
 test('isAiReviewResultCurrent rejects late results after the draft or chapter changes', () => {
   assert.equal(
@@ -53,4 +57,11 @@ test('isAiReviewFindingLocatable checks range bounds and verbatim quote', () => 
     isAiReviewFindingLocatable({ startOffset: 3, endOffset: 3, quote: '' }, draft),
     false
   );
+});
+
+test('canUndoAiReviewFix only allows undo while the draft still equals the fixed text', () => {
+  assert.equal(canUndoAiReviewFix({ fixAfterText: '修复后', currentDraft: '修复后' }), true);
+  assert.equal(canUndoAiReviewFix({ fixAfterText: '修复后', currentDraft: '又改了' }), false);
+  assert.equal(canUndoAiReviewFix({ fixAfterText: null, currentDraft: '修复后' }), false);
+  assert.equal(canUndoAiReviewFix({ fixAfterText: undefined, currentDraft: '' }), false);
 });

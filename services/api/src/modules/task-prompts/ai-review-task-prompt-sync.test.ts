@@ -8,6 +8,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT,
+  CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
   CHAPTER_AI_REVIEW_SYSTEM_PROMPT,
   CHAPTER_AI_REVIEW_TEMPLATE_KEY,
 } from '../projects/chapter-ai-review.util';
@@ -41,23 +43,51 @@ test('AI 验收 prompt 要求逐字引用并可返回空清单', () => {
   }
 });
 
+test('AI 验收定点修复 prompt 已进入 Settings 白名单并归入文笔优化', () => {
+  const definition = TASK_PROMPT_DEFINITIONS.find(
+    (item) => item.templateKey === CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY
+  );
+  assert.ok(definition, `missing ${CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY}`);
+  assert.ok(definition.name.startsWith('文笔优化 ·'));
+  assert.equal(definition.defaultText, CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT);
+  assert.equal(
+    getWarehouseDefaultTaskPromptText(CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY),
+    CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT
+  );
+});
+
+test('AI 验收定点修复 prompt 要求每条所选 findingId 恰好一条替换', () => {
+  for (const marker of ['"fixes"', 'findingId', 'replacement', '不得新增或遗漏']) {
+    assert.ok(CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT.includes(marker), `缺少 ${marker}`);
+  }
+});
+
 test('orchestrator 与 prompt-templates 兜底逐行文本与 util 运行时种子一致', () => {
   const orchestrator = readFileSync(ORCHESTRATOR_DEFAULTS_PATH, 'utf8');
   const templates = readFileSync(PROMPT_TEMPLATES_PATH, 'utf8');
-  assert.ok(orchestrator.includes(`'${CHAPTER_AI_REVIEW_TEMPLATE_KEY}'`));
-  assert.ok(templates.includes(`id: '${CHAPTER_AI_REVIEW_TEMPLATE_KEY}'`));
+  for (const prompt of [
+    { key: CHAPTER_AI_REVIEW_TEMPLATE_KEY, text: CHAPTER_AI_REVIEW_SYSTEM_PROMPT },
+    { key: CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY, text: CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT },
+  ]) {
+    assert.ok(orchestrator.includes(`'${prompt.key}'`), `orchestrator 缺少 ${prompt.key}`);
+    assert.ok(templates.includes(`id: '${prompt.key}'`), `prompt-templates 缺少 ${prompt.key}`);
 
-  const lines = CHAPTER_AI_REVIEW_SYSTEM_PROMPT.split('\n');
-  const missingOrchestrator = lines.filter(
-    (line) => !orchestrator.includes(line.replace(/\\/g, '\\\\').replace(/'/g, "\\'"))
-  );
-  assert.deepEqual(
-    missingOrchestrator,
-    [],
-    `orchestrator 缺少：\n${missingOrchestrator.join('\n')}`
-  );
-  const missingTemplates = lines.filter(
-    (line) => !templates.includes(line.replace(/\\/g, '\\\\').replace(/'/g, "\\'"))
-  );
-  assert.deepEqual(missingTemplates, [], `prompt-templates 缺少：\n${missingTemplates.join('\n')}`);
+    const lines = prompt.text.split('\n');
+    const missingOrchestrator = lines.filter(
+      (line) => !orchestrator.includes(line.replace(/\\/g, '\\\\').replace(/'/g, "\\'"))
+    );
+    assert.deepEqual(
+      missingOrchestrator,
+      [],
+      `orchestrator 缺少：\n${missingOrchestrator.join('\n')}`
+    );
+    const missingTemplates = lines.filter(
+      (line) => !templates.includes(line.replace(/\\/g, '\\\\').replace(/'/g, "\\'"))
+    );
+    assert.deepEqual(
+      missingTemplates,
+      [],
+      `prompt-templates 缺少：\n${missingTemplates.join('\n')}`
+    );
+  }
 });

@@ -153,6 +153,18 @@ export const WAREHOUSE_TASK_PROMPT_DEFAULTS: Record<string, string> = {
     '6) 没有命中必须返回 {"findings":[]}，禁止凑数；',
     '7) 规则要求保留的情形（如反例、示例中说明不该改的写法）不得上报。',
   ].join('\n'),
+  'chapter.optimize.ai-review-fix': [
+    '你是一位资深小说编辑，正在按验收结论对作者章节工作稿做定点修复。',
+    'ONLY：输出严格 JSON；禁止输出正文、解释或 Markdown 代码块。',
+    '输出结构：{"fixes":[{"findingId":"所选发现的 findingId","replacement":"该处替换后的完整文字"}]}',
+    '硬约束：',
+    '1) 只为【所选修复项】中的每个 findingId 返回且只返回一条 fixes，不得新增或遗漏；',
+    '2) replacement 只替换该项【原文】范围，不得包含范围外的原文、前后文或批注；',
+    '3) 保持原文人称、时态、人物名与叙事视角；除非修复要求，不得改动相邻句子；',
+    '4) 改到规则要求即可，不要顺带润色未选中的段落；',
+    '5) 需要删除该段文字时 replacement 返回空字符串；禁止输出占位语、解释或标点注释；',
+    '6) 严格输出合法 JSON，不要输出任何 JSON 之外的文字。',
+  ].join('\n'),
   'chapter.optimize.workbench-plan-scene': [
     '你是一位资深小说编辑，正在为用户划定的「一场」正文写一份可确认的改写方案。',
     'ONLY：只输出方案文本；禁止输出任何正文、Markdown 标题或代码块。',

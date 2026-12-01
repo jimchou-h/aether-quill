@@ -1,0 +1,77 @@
+post:
+  tags:
+    - Projects
+  summary: Fix selected AI review findings in a chapter work draft
+  description: |
+    对当前工作稿中作者勾选的验收发现做一轮定点修复。
+
+    请求携带当前工作稿、验收时返回的 `rulesVersion` 与所选发现（含 UTF-16 范围与原句）。
+    服务端先校验规则版本、规则仍启用、原句与当前稿逐字一致，且所选范围互不重叠；
+    然后只为所选片段生成替换文字，并由程序从后往前替换。
+
+    任一项定位失败、范围重叠、规则或工作稿已变化时整批拒绝且不写回（400，1343）；
+    模型失败、输出截断或缺少/多出所选条目时整批拒绝（502，1344）；
+    同一章已有修复进行中返回 409（1345）。修复只更新工作稿，不会保存章节；
+    已保存章节仍只由 `optimize/apply` 更新。
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: chapterNo
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/ChapterAiReviewFixRequest'
+  responses:
+    '200':
+      description: All selected findings replaced; the rest of the draft is byte-for-byte unchanged
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/ChapterAiReviewFixResult'
+    '400':
+      description: Stale selection, stale rules or overlapping ranges; nothing is written back (code 1343)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Project or chapter not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '409':
+      description: A fix is already running for this chapter work draft (code 1345)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '502':
+      description: Fix incomplete because the upstream failed, output truncated, or selected items missing/invalid (code 1344)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

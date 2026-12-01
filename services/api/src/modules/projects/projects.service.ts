@@ -201,11 +201,17 @@ import {
   splitWorkbenchRewriteWindows,
 } from './chapter-optimize-workbench.util';
 import {
+  CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
   CHAPTER_AI_REVIEW_TEMPLATE_KEY,
+  applyChapterAiReviewFixes,
+  assertChapterAiReviewFixRequest,
   assertChapterAiReviewRequest,
+  buildChapterAiReviewFixUserPrompt,
   buildChapterAiReviewUserPrompt,
   hasChapterAiReviewPayload,
   parseChapterAiReviewFindings,
+  parseChapterAiReviewFixResult,
+  validateChapterAiReviewFixSelections,
 } from './chapter-ai-review.util';
 import {
   WRITE_CHAPTER_OUTLINE_SYSTEM_PROMPT,
@@ -546,6 +552,7 @@ export class ProjectsService implements OnModuleInit {
   private readonly lastActingUserIdByProject = new Map<string, string>();
   /** 同一章同一时间只允许一轮 AI 验收，避免重复提交叠加模型调用 */
   private readonly chapterAiReviewInFlight = new Set<string>();
+  private readonly chapterAiReviewFixInFlight = new Set<string>();
 
   private persistenceResolve!: () => void;
   readonly persistenceReady: Promise<void>;
@@ -4248,6 +4255,128 @@ export class ProjectsService implements OnModuleInit {
       throw new BadGatewayException({ code: 1342, msg: message });
     } finally {
       this.chapterAiReviewInFlight.delete(guardKey);
+    }
+  }
+
+  async optimizeChapterAiReviewFix(
+    projectId: string,
+    chapterNo: number,
+    payload: { draftText?: unknown; rulesVersion?: unknown; items?: unknown },
+    userId?: string
+  ): Promise<{
+    traceId: string;
+    rulesVersion: string;
+    draftText: string;
+    applied: ReturnType<typeof applyChapterAiReviewFixes>['applied'];
+  }> {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+
+    const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!chapter) {
+      throw new NotFoundException(`未找到第${normalizedChapterNo}章`);
+    }
+
+    let request: ReturnType<typeof assertChapterAiReviewFixRequest>;
+    try {
+      request = assertChapterAiReviewFixRequest(payload);
+    } catch (error) {
+      throw new BadRequestException({
+        code: 1343,
+        msg: error instanceof Error ? error.message : '修复请求无效',
+      });
+    }
+
+    const settings = this.settingsStore.get(projectId)!;
+    const enabledRules = selectEnabledChapterReviewRules(settings.chapterReviewRules);
+    const rejection = validateChapterAiReviewFixSelections({ request, rules: enabledRules });
+    if (rejection) {
+      throw new BadRequestException({ code: 1343, msg: rejection });
+    }
+
+    const guardKey = `${projectId}:${normalizedChapterNo}`;
+    if (this.chapterAiReviewFixInFlight.has(guardKey)) {
+      throw new ConflictException({
+        code: 1345,
+        msg: '当前工作稿正在修复中，请等待本轮完成',
+      });
+    }
+    this.chapterAiReviewFixInFlight.add(guardKey);
+
+    try {
+      const personas = this.personasStore.get(projectId)!;
+      await this.syncProjectContextToOrchestrator(
+        projectId,
+        settings,
+        personas,
+        knowledge,
+        [],
+        userId
+      );
+
+      const traceId = makeOptimizationId('fix');
+      const result = await this.callOrchestratorGeneratePlainTextDetailed({
+        projectId,
+        prompt: buildChapterAiReviewFixUserPrompt({
+          chapterNo: normalizedChapterNo,
+          title: chapter.title,
+          draftText: request.draftText,
+          rules: enabledRules,
+          items: request.items,
+        }),
+        templateKey: CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
+        maxTokens: 4096,
+        context: {
+          task: CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
+          chapterNo: normalizedChapterNo,
+          retrievalChapterTitle: chapter.title,
+          retrievalChapterSummary:
+            (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160),
+          frozenRetrievedEvidence: '',
+        },
+      });
+
+      if (!result.sawEnd || !result.completed) {
+        throw new BadGatewayException({
+          code: 1344,
+          msg: '修复未完成：模型服务未正常结束，请保留工作稿后重试',
+        });
+      }
+      if (result.finishReason && result.finishReason !== 'stop') {
+        throw new BadGatewayException({
+          code: 1344,
+          msg: `修复未完成：模型输出被截断（${result.finishReason}），请重试`,
+        });
+      }
+
+      const parsed = parseChapterAiReviewFixResult(result.text, request.items);
+      if (!parsed.ok) {
+        throw new BadGatewayException({ code: 1344, msg: parsed.message });
+      }
+      const applied = applyChapterAiReviewFixes(
+        request.draftText,
+        request.items,
+        parsed.replacements
+      );
+      return {
+        traceId: result.traceId || traceId,
+        rulesVersion: computeChapterReviewRulesVersion(enabledRules),
+        draftText: applied.draftText,
+        applied: applied.applied,
+      };
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+      const message = await resolveUpstreamFailureMessage(error, 'AI 修复失败');
+      throw new BadGatewayException({ code: 1344, msg: message });
+    } finally {
+      this.chapterAiReviewFixInFlight.delete(guardKey);
     }
   }
 

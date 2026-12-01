@@ -86,6 +86,10 @@ export const GenerationErrorCodes = {
   ChapterAiReviewInvalid: 1341,
   /** AI 验收未完成：上游失败、截断或结果不可验证 */
   ChapterAiReviewIncomplete: 1342,
+  /** AI 修复选区/规则版本/工作稿快照失效或范围冲突 */
+  ChapterAiReviewFixStale: 1343,
+  /** AI 修复批次不完整或模型结果不可用 */
+  ChapterAiReviewFixIncomplete: 1344,
   /** 同一工作稿已有验收在进行中 */
   ChapterAiReviewInProgress: 1345,
 } as const;
@@ -167,6 +171,8 @@ export function getHttpStatusCode(errorCode: ErrorCode): number {
       return 502;
     if (errorCode === 1341) return 400;
     if (errorCode === 1342) return 502;
+    if (errorCode === 1343) return 400;
+    if (errorCode === 1344) return 502;
     if (errorCode === 1345) return 409;
     if (errorCode === 1311) return 504;
     if (errorCode === 1313) return 500;
@@ -250,6 +256,8 @@ export function getErrorMessage(errorCode: ErrorCode): string {
     1340: 'LLM provider API key missing',
     1341: 'Chapter AI review request invalid',
     1342: 'Chapter AI review incomplete',
+    1343: 'Chapter AI review fix selection stale or conflicting',
+    1344: 'Chapter AI review fix incomplete',
     1345: 'Chapter AI review already in progress',
     // Config errors
     1400: 'Prompt config not found',

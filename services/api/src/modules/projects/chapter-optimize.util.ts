@@ -1113,7 +1113,7 @@ export function ensureChapterVersionMatches(chapterNo: number, expected: Date, a
  * 用稳定的伪随机生成 planId / draftId，便于 trace 关联。
  */
 export function makeOptimizationId(
-  prefix: 'plan' | 'draft' | 'auto-loop' | 'review' | 'continuity'
+  prefix: 'plan' | 'draft' | 'auto-loop' | 'review' | 'continuity' | 'fix'
 ): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }

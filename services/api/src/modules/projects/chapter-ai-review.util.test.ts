@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { computeChapterReviewRulesVersion } from '@aether-quill/config';
 import {
+  applyChapterAiReviewFixes,
+  assertChapterAiReviewFixRequest,
   assertChapterAiReviewRequest,
+  buildChapterAiReviewFixUserPrompt,
   buildChapterAiReviewUserPrompt,
   hasChapterAiReviewPayload,
   parseChapterAiReviewFindings,
+  parseChapterAiReviewFixResult,
   splitChapterReviewParagraphs,
+  validateChapterAiReviewFixSelections,
 } from './chapter-ai-review.util';
 
 const rules = [
@@ -230,4 +236,176 @@ test('hasChapterAiReviewPayload distinguishes empty findings from invalid output
   assert.equal(hasChapterAiReviewPayload('这不是 JSON'), false);
   assert.equal(hasChapterAiReviewPayload('{"items":[]}'), false);
   assert.equal(hasChapterAiReviewPayload(''), false);
+});
+
+const FIX_DRAFT = '他推开门。\n门缝里透出一点光，他没有回头。';
+const FIX_VERSION = computeChapterReviewRulesVersion(rules);
+
+function selection(start: number, end: number, findingId = 'f1') {
+  return {
+    findingId,
+    ruleId: 'dash',
+    quote: FIX_DRAFT.slice(start, end),
+    startOffset: start,
+    endOffset: end,
+  };
+}
+
+test('assertChapterAiReviewFixRequest rejects missing version, empty selection and bad ranges', () => {
+  assert.throws(
+    () => assertChapterAiReviewFixRequest({ draftText: FIX_DRAFT, rulesVersion: '', items: [] }),
+    /缺少规则版本/
+  );
+  assert.throws(
+    () => assertChapterAiReviewFixRequest({ draftText: FIX_DRAFT, rulesVersion: FIX_VERSION }),
+    /请先勾选/
+  );
+  assert.throws(
+    () =>
+      assertChapterAiReviewFixRequest({
+        draftText: FIX_DRAFT,
+        rulesVersion: FIX_VERSION,
+        items: [selection(5, 5)],
+      }),
+    /修复选区无效/
+  );
+});
+
+test('validateChapterAiReviewFixSelections rejects stale rules, disabled rules, mismatched quotes and overlap', () => {
+  const draft = FIX_DRAFT;
+  const request = assertChapterAiReviewFixRequest({
+    draftText: draft,
+    rulesVersion: FIX_VERSION,
+    items: [selection(1, 5)],
+  });
+  assert.equal(validateChapterAiReviewFixSelections({ request, rules }), null);
+
+  const stale = assertChapterAiReviewFixRequest({
+    draftText: draft,
+    rulesVersion: 'r1:stale',
+    items: [selection(1, 5)],
+  });
+  assert.match(validateChapterAiReviewFixSelections({ request: stale, rules }) ?? '', /规则已更新/);
+
+  const disabled = assertChapterAiReviewFixRequest({
+    draftText: draft,
+    rulesVersion: FIX_VERSION,
+    items: [{ ...selection(1, 5), ruleId: 'off' }],
+  });
+  assert.match(
+    validateChapterAiReviewFixSelections({ request: disabled, rules }) ?? '',
+    /停用或删除/
+  );
+
+  const mismatched = assertChapterAiReviewFixRequest({
+    draftText: draft,
+    rulesVersion: FIX_VERSION,
+    items: [{ ...selection(1, 5), quote: '不存在的原文' }],
+  });
+  assert.match(
+    validateChapterAiReviewFixSelections({ request: mismatched, rules }) ?? '',
+    /不一致/
+  );
+
+  const overlapping = assertChapterAiReviewFixRequest({
+    draftText: draft,
+    rulesVersion: FIX_VERSION,
+    items: [selection(1, 6, 'f1'), selection(4, 9, 'f2')],
+  });
+  assert.match(validateChapterAiReviewFixSelections({ request: overlapping, rules }) ?? '', /重叠/);
+});
+
+test('buildChapterAiReviewFixUserPrompt carries only selected items with read-only context', () => {
+  const draft = FIX_DRAFT;
+  const start = draft.indexOf('门缝');
+  const prompt = buildChapterAiReviewFixUserPrompt({
+    chapterNo: 3,
+    title: '雨夜',
+    draftText: draft,
+    rules,
+    items: [{ ...selection(start, start + 4), reason: '比喻重复', instruction: '删去' }],
+  });
+  assert.match(prompt, /第3章「雨夜」/);
+  assert.match(prompt, /findingId=f1/);
+  assert.match(prompt, /比喻重复/);
+  assert.match(prompt, /前文（只读）：他推开门。/);
+  assert.match(prompt, /ruleId=dash/);
+  assert.doesNotMatch(prompt, /停用规则/);
+});
+
+test('parseChapterAiReviewFixResult rejects missing, extra, duplicate or non-JSON items', () => {
+  const items = [selection(1, 5, 'f1'), selection(7, 9, 'f2')];
+  assert.deepEqual(parseChapterAiReviewFixResult('这不是 JSON', items), {
+    ok: false,
+    message: '修复未完成：模型未返回合法的修复结果，请重试',
+  });
+  assert.equal(parseChapterAiReviewFixResult(json({ fixes: [] }), items).ok, false);
+  assert.equal(
+    parseChapterAiReviewFixResult(json({ fixes: [{ findingId: 'f1', replacement: '改' }] }), items)
+      .ok,
+    false
+  );
+  assert.equal(
+    parseChapterAiReviewFixResult(
+      json({
+        fixes: [
+          { findingId: 'f1', replacement: '改' },
+          { findingId: 'f2', replacement: '改' },
+          { findingId: 'f3', replacement: '改' },
+        ],
+      }),
+      items
+    ).ok,
+    false
+  );
+  assert.equal(
+    parseChapterAiReviewFixResult(
+      json({
+        fixes: [
+          { findingId: 'f1', replacement: '改' },
+          { findingId: 'f1', replacement: '再改' },
+        ],
+      }),
+      items
+    ).ok,
+    false
+  );
+});
+
+test('parseChapterAiReviewFixResult accepts empty replacement for deletion', () => {
+  const items = [selection(1, 5, 'f1')];
+  const parsed = parseChapterAiReviewFixResult(
+    json({ fixes: [{ findingId: 'f1', replacement: '' }] }),
+    items
+  );
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.replacements.get('f1'), '');
+  }
+});
+
+test('applyChapterAiReviewFixes replaces back to front and keeps the rest byte-for-byte', () => {
+  const draft = '甲——乙。\n丙——丁。\n戊。';
+  const first = selection(draft.indexOf('甲——乙'), draft.indexOf('甲——乙') + 4, 'f1');
+  const second = selection(draft.indexOf('丙——丁'), draft.indexOf('丙——丁') + 4, 'f2');
+  const result = applyChapterAiReviewFixes(
+    draft,
+    [second, first],
+    new Map([
+      ['f1', '甲乙'],
+      ['f2', '丙丁'],
+    ])
+  );
+  assert.equal(result.draftText, '甲乙。\n丙丁。\n戊。');
+  assert.deepEqual(
+    result.applied.map((item) => ({
+      findingId: item.findingId,
+      startOffset: item.startOffset,
+      replacement: item.replacement,
+    })),
+    [
+      { findingId: 'f1', startOffset: first.startOffset, replacement: '甲乙' },
+      { findingId: 'f2', startOffset: second.startOffset, replacement: '丙丁' },
+    ]
+  );
 });

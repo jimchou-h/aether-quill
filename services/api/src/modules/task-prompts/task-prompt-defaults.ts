@@ -31,6 +31,8 @@ import {
 import {
   CHAPTER_AI_REVIEW_SYSTEM_PROMPT,
   CHAPTER_AI_REVIEW_TEMPLATE_KEY,
+  CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT,
+  CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
 } from '../projects/chapter-ai-review.util';
 import {
   CHAPTER_REFINEMENT_INSPECT_SYSTEM_PROMPT,
@@ -107,6 +109,11 @@ export const TASK_PROMPT_DEFINITIONS: TaskPromptDefinition[] = [
     templateKey: CHAPTER_AI_REVIEW_TEMPLATE_KEY,
     name: '文笔优化 · AI 验收',
     defaultText: CHAPTER_AI_REVIEW_SYSTEM_PROMPT,
+  },
+  {
+    templateKey: CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
+    name: '文笔优化 · AI 验收定点修复',
+    defaultText: CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT,
   },
   {
     templateKey: CHAPTER_OPTIMIZE_WORKBENCH_PLAN_SCENE_TEMPLATE_KEY,

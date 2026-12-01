@@ -1759,6 +1759,18 @@ export const apiClient = {
     return this.unwrapPayload<ChapterAiReviewResult>(response.data);
   },
 
+  async fixChapterAiReview(
+    projectId: string,
+    chapterNo: number,
+    payload: ChapterAiReviewFixRequest
+  ) {
+    const response = await http.post(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/optimize/ai-review/fix`,
+      payload
+    );
+    return this.unwrapPayload<ChapterAiReviewFixResult>(response.data);
+  },
+
   async optimizeWorkbenchFixSpanSSE(
     projectId: string,
     chapterNo: number,
@@ -2505,6 +2517,36 @@ export interface ChapterAiReviewResult {
   rulesVersion: string;
   findings: ChapterAiReviewFinding[];
   unverified: ChapterAiReviewUnverifiedItem[];
+}
+
+export interface ChapterAiReviewFixSelection {
+  findingId: string;
+  ruleId: string;
+  quote: string;
+  startOffset: number;
+  endOffset: number;
+  reason?: string;
+  instruction?: string;
+}
+
+export interface ChapterAiReviewFixRequest {
+  draftText: string;
+  rulesVersion: string;
+  items: ChapterAiReviewFixSelection[];
+}
+
+export interface ChapterAiReviewFixApplied {
+  findingId: string;
+  startOffset: number;
+  endOffset: number;
+  replacement: string;
+}
+
+export interface ChapterAiReviewFixResult {
+  traceId: string;
+  rulesVersion: string;
+  draftText: string;
+  applied: ChapterAiReviewFixApplied[];
 }
 
 export interface ChapterOptimizationPlanResult {
