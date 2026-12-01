@@ -6027,20 +6027,23 @@ export class ProjectsService implements OnModuleInit {
       const continuityFilter = input.continuityStateMode
         ? new ContinuityStateStreamFilter()
         : undefined;
+      let continuityProse = '';
       const sseResult = await this.readOrchestratorGenerateSseStream(
         response.data as NodeJS.ReadableStream,
         {
-          onStreamContent: input.streamToClient
-            ? (piece) => {
-                const visible = continuityFilter ? continuityFilter.push(piece) : piece;
-                if (visible) input.onContent?.(visible);
-              }
-            : undefined,
+          onStreamContent: (piece) => {
+            const visible = continuityFilter ? continuityFilter.push(piece) : piece;
+            if (continuityFilter) continuityProse += visible;
+            if (input.streamToClient && visible) input.onContent?.(visible);
+          },
           onStage: input.onStage,
         }
       );
       const filterEnd = continuityFilter?.finish();
-      if (filterEnd?.prose) input.onContent?.(filterEnd.prose);
+      if (filterEnd?.prose) {
+        continuityProse += filterEnd.prose;
+        if (input.streamToClient) input.onContent?.(filterEnd.prose);
+      }
 
       if (sseResult.errorMessage) {
         return { ok: false, segmentText: '', errorMessage: sseResult.errorMessage };
@@ -6058,9 +6061,7 @@ export class ProjectsService implements OnModuleInit {
         return { ok: false, segmentText: '', errorMessage: '未收到有效响应' };
       }
 
-      const visibleRaw = input.continuityStateMode
-        ? rawOutput.split('<continuity-state>', 1)[0]!.trimEnd()
-        : rawOutput;
+      const visibleRaw = continuityFilter ? continuityProse.trim() : rawOutput;
       const { segmentText } = parseSegmentOutput(visibleRaw);
       return { ok: true, segmentText, continuityStateTail: filterEnd?.tail };
     } catch (error) {

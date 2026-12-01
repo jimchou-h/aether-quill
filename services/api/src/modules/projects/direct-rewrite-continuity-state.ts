@@ -235,7 +235,14 @@ export class ContinuityStateStreamFilter {
     return emit;
   }
   finish(): { prose: string; tail: string } {
-    if (!this.inTail) return { prose: this.pending, tail: '' };
+    if (!this.inTail) {
+      const markerStart = this.pending.lastIndexOf('<');
+      const prose =
+        markerStart >= 0 && CONTINUITY_STATE_OPEN.startsWith(this.pending.slice(markerStart))
+          ? this.pending.slice(0, markerStart)
+          : this.pending;
+      return { prose, tail: '' };
+    }
     const close = this.tail.indexOf(CONTINUITY_STATE_CLOSE);
     return { prose: '', tail: close >= 0 ? this.tail.slice(0, close) : '' };
   }

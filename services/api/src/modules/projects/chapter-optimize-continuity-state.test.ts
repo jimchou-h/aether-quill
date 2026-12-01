@@ -143,6 +143,25 @@ test('direct segments retain evidenced state across a silent segment without exp
   assert.deepEqual(result.errors, []);
 });
 
+test('a truncated state marker does not leak into streamed or final prose', async () => {
+  const prose = ['A走进房间。', 'A脱下外套。', '两人继续交谈。', 'A伸手去取钥匙。'];
+  const result = await run(prose.join('\n\n'), [
+    completed(prose[0]!),
+    [
+      { event: 'content', data: prose[1] },
+      { event: 'content', data: '<conti' },
+      { event: 'content', data: 'nuity-sta' },
+      { event: 'end', traceId: 'body' },
+    ],
+    completed(prose[2]!),
+    completed(prose[3]!),
+  ]);
+
+  assert.equal(result.visible, prose.join('\n\n'));
+  assert.equal(result.finalDraftText, prose.join('\n\n'));
+  assert.deepEqual(result.errors, []);
+});
+
 test('an explicit anchored time jump downgrades volatile state before drafting', async () => {
   const content = ['A脱下外套。', '两人继续交谈。', '三天后，A来到车站。'].join('\n\n');
   const result = await run(
