@@ -380,6 +380,22 @@ function resetAiReview() {
   aiReviewFixRecord.value = null;
 }
 
+/** 读取当前项目规则版本；返回 undefined 表示本轮已被更新的请求取代。 */
+async function readCurrentRulesVersion(seq: number): Promise<string | null | undefined> {
+  try {
+    const settings = await apiClient.getSettings(props.projectId);
+    if (seq !== aiReviewSeq) {
+      return undefined;
+    }
+    return settings.chapterReviewRulesVersion ?? null;
+  } catch {
+    if (seq !== aiReviewSeq) {
+      return undefined;
+    }
+    return null;
+  }
+}
+
 async function runAiReview() {
   if (
     !props.chapter ||
@@ -416,17 +432,9 @@ async function runAiReview() {
       aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
       return;
     }
-    let currentRulesVersion: string | null = null;
-    try {
-      const settings = await apiClient.getSettings(props.projectId);
-      if (seq !== aiReviewSeq) {
-        return;
-      }
-      currentRulesVersion = settings.chapterReviewRulesVersion ?? null;
-    } catch {
-      if (seq !== aiReviewSeq) {
-        return;
-      }
+    const currentRulesVersion = await readCurrentRulesVersion(seq);
+    if (currentRulesVersion === undefined) {
+      return;
     }
     if (!draftStillCurrent()) {
       aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
@@ -462,6 +470,21 @@ async function runAiReview() {
     if (errorCodeOf(error) === AI_REVIEW_INVALID_CODE) {
       invalidateAiReviewList(message);
       return;
+    }
+    if (aiReviewRulesVersion.value) {
+      const currentRulesVersion = await readCurrentRulesVersion(seq);
+      if (currentRulesVersion === undefined) {
+        return;
+      }
+      if (
+        checkAiReviewRulesVersion({
+          resultVersion: aiReviewRulesVersion.value,
+          currentVersion: currentRulesVersion,
+        }) !== 'current'
+      ) {
+        invalidateAiReviewList(`${message} 上一轮清单已失效，请重新验收。`);
+        return;
+      }
     }
     aiReviewError.value = message;
   } finally {
