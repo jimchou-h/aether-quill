@@ -6,6 +6,7 @@ import {
   isAiReviewFindingLocatable,
   isAiReviewKeepValid,
   isAiReviewResultCurrent,
+  checkAiReviewRulesVersion,
   shiftAiReviewKeeps,
   splitKeptAiReviewFindings,
 } from './chapterAiReview';
@@ -204,4 +205,23 @@ test('changed rule content invalidates the keep so the finding is reported again
   );
   assert.equal(result.active.length, 1);
   assert.equal(result.skipped.length, 0);
+});
+
+test('checkAiReviewRulesVersion rejects a list produced under old rules', () => {
+  assert.equal(
+    checkAiReviewRulesVersion({ resultVersion: 'r1:abc', currentVersion: 'r1:abc' }),
+    'current'
+  );
+  assert.equal(
+    checkAiReviewRulesVersion({ resultVersion: 'r1:abc', currentVersion: 'r1:def' }),
+    'changed'
+  );
+  assert.equal(
+    checkAiReviewRulesVersion({ resultVersion: 'r1:abc', currentVersion: '' }),
+    'unknown'
+  );
+  assert.equal(
+    checkAiReviewRulesVersion({ resultVersion: 'r1:abc', currentVersion: null }),
+    'unknown'
+  );
 });

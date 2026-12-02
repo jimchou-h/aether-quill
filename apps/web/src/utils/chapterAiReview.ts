@@ -124,6 +124,19 @@ export function isAiReviewResultCurrent(input: {
   );
 }
 
+export type AiReviewRulesVersionState = 'current' | 'changed' | 'unknown';
+
+/** 规则版本变化或无法确认时，本轮清单不得作为当前结果展示。 */
+export function checkAiReviewRulesVersion(input: {
+  resultVersion: string;
+  currentVersion: string | null | undefined;
+}): AiReviewRulesVersionState {
+  if (!input.currentVersion) {
+    return 'unknown';
+  }
+  return input.resultVersion === input.currentVersion ? 'current' : 'changed';
+}
+
 /** 偏移与原文仍一致时才允许把清单项当作可执行定位。 */
 export function isAiReviewFindingLocatable(
   finding: AiReviewFindingRange,

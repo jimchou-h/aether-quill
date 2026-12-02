@@ -36,6 +36,7 @@ import { resolveChapterOptimizePrepProgress } from '../../utils/chapterOptimizeP
 import { shouldRenderOptimizeDiff } from '../../utils/chapterOptimizeDiff';
 import {
   canUndoAiReviewFix,
+  checkAiReviewRulesVersion,
   isAiReviewFindingLocatable,
   isAiReviewKeepValid,
   isAiReviewResultCurrent,
@@ -382,15 +383,42 @@ async function runAiReview() {
     if (seq !== aiReviewSeq) {
       return;
     }
-    if (
-      !isAiReviewResultCurrent({
+    const draftStillCurrent = () =>
+      isAiReviewResultCurrent({
         requestDraft: requestText,
         currentDraft: draftText.value,
         requestChapterNo,
         currentChapterNo: props.chapter?.chapterNo,
-      })
-    ) {
+      });
+    if (!draftStillCurrent()) {
       aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
+      return;
+    }
+    let currentRulesVersion: string | null = null;
+    try {
+      const settings = await apiClient.getSettings(props.projectId);
+      if (seq !== aiReviewSeq) {
+        return;
+      }
+      currentRulesVersion = settings.chapterReviewRulesVersion ?? null;
+    } catch {
+      if (seq !== aiReviewSeq) {
+        return;
+      }
+    }
+    if (!draftStillCurrent()) {
+      aiReviewError.value = '工作稿在验收期间已变化，本轮结果已丢弃，请重新验收。';
+      return;
+    }
+    const rulesVersionState = checkAiReviewRulesVersion({
+      resultVersion: result.rulesVersion,
+      currentVersion: currentRulesVersion,
+    });
+    if (rulesVersionState !== 'current') {
+      aiReviewError.value =
+        rulesVersionState === 'changed'
+          ? '验收期间项目验收规则已更新，本轮清单已过期，请重新验收。'
+          : '无法核对最新验收规则，本轮清单已丢弃，请重新验收。';
       return;
     }
     const keeps = aiReviewKeeps.value.filter((keep) => isAiReviewKeepValid(keep, requestText));
@@ -493,7 +521,19 @@ async function runAiReviewFix(findingIds: string[]) {
     if (seq !== aiReviewFixSeq) {
       return;
     }
-    aiReviewFixError.value = presentErrorFromCaught(error, 'AI 修复失败');
+    const message = presentErrorFromCaught(error, 'AI 修复失败');
+    if (message.includes('请重新验收')) {
+      aiReviewFindings.value = [];
+      aiReviewSkipped.value = [];
+      aiReviewUnverified.value = [];
+      aiReviewRan.value = false;
+      aiReviewDraftSnapshot.value = '';
+      aiReviewRulesVersion.value = '';
+      aiReviewError.value = '项目验收规则已更新，旧清单已失效，请重新验收。';
+      aiReviewFixError.value = '';
+      return;
+    }
+    aiReviewFixError.value = message;
   } finally {
     if (seq === aiReviewFixSeq) {
       aiReviewFixing.value = false;
