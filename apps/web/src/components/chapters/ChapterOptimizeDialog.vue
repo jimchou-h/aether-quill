@@ -337,6 +337,18 @@ function clearInterruptHandler() {
   }
 }
 
+/** 规则变化后上一轮清单不再可用，连同上轮的展示状态一起清除；保留决定由下次验收按签名过滤。 */
+function invalidateAiReviewList(message: string) {
+  aiReviewFindings.value = [];
+  aiReviewSkipped.value = [];
+  aiReviewUnverified.value = [];
+  aiReviewRan.value = false;
+  aiReviewStale.value = false;
+  aiReviewDraftSnapshot.value = '';
+  aiReviewRulesVersion.value = '';
+  aiReviewError.value = message;
+}
+
 function resetAiReview() {
   aiReviewSeq += 1;
   aiReviewFixSeq += 1;
@@ -415,10 +427,11 @@ async function runAiReview() {
       currentVersion: currentRulesVersion,
     });
     if (rulesVersionState !== 'current') {
-      aiReviewError.value =
+      invalidateAiReviewList(
         rulesVersionState === 'changed'
-          ? '验收期间项目验收规则已更新，本轮清单已过期，请重新验收。'
-          : '无法核对最新验收规则，本轮清单已丢弃，请重新验收。';
+          ? '验收期间项目验收规则已更新，上一轮清单已失效，请重新验收。'
+          : '无法核对最新验收规则，上一轮清单已失效，请重新验收。'
+      );
       return;
     }
     const keeps = aiReviewKeeps.value.filter((keep) => isAiReviewKeepValid(keep, requestText));
@@ -523,13 +536,7 @@ async function runAiReviewFix(findingIds: string[]) {
     }
     const message = presentErrorFromCaught(error, 'AI 修复失败');
     if (message.includes('请重新验收')) {
-      aiReviewFindings.value = [];
-      aiReviewSkipped.value = [];
-      aiReviewUnverified.value = [];
-      aiReviewRan.value = false;
-      aiReviewDraftSnapshot.value = '';
-      aiReviewRulesVersion.value = '';
-      aiReviewError.value = '项目验收规则已更新，旧清单已失效，请重新验收。';
+      invalidateAiReviewList('项目验收规则已更新，旧清单已失效，请重新验收。');
       aiReviewFixError.value = '';
       return;
     }
