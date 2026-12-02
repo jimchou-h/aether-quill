@@ -337,6 +337,16 @@ function clearInterruptHandler() {
   }
 }
 
+// 与 shared-types GenerationErrorCodes 的章节 AI 验收错误码对齐
+const AI_REVIEW_INVALID_CODE = 1341;
+const AI_REVIEW_FIX_STALE_CODE = 1343;
+
+function errorCodeOf(error: unknown): number | undefined {
+  return error && typeof error === 'object' && 'code' in error
+    ? ((error as { code?: number }).code ?? undefined)
+    : undefined;
+}
+
 /** 规则变化后上一轮清单不再可用，连同上轮的展示状态一起清除；保留决定由下次验收按签名过滤。 */
 function invalidateAiReviewList(message: string) {
   aiReviewFindings.value = [];
@@ -448,7 +458,12 @@ async function runAiReview() {
     if (seq !== aiReviewSeq) {
       return;
     }
-    aiReviewError.value = presentErrorFromCaught(error, 'AI 验收失败');
+    const message = presentErrorFromCaught(error, 'AI 验收失败');
+    if (errorCodeOf(error) === AI_REVIEW_INVALID_CODE) {
+      invalidateAiReviewList(message);
+      return;
+    }
+    aiReviewError.value = message;
   } finally {
     if (seq === aiReviewSeq) {
       aiReviewRunning.value = false;
@@ -535,8 +550,8 @@ async function runAiReviewFix(findingIds: string[]) {
       return;
     }
     const message = presentErrorFromCaught(error, 'AI 修复失败');
-    if (message.includes('请重新验收')) {
-      invalidateAiReviewList('项目验收规则已更新，旧清单已失效，请重新验收。');
+    if (errorCodeOf(error) === AI_REVIEW_FIX_STALE_CODE) {
+      invalidateAiReviewList('项目验收规则已更新或所选范围已失效，旧清单已失效，请重新验收。');
       aiReviewFixError.value = '';
       return;
     }

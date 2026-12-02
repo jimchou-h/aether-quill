@@ -290,7 +290,11 @@ http.interceptors.response.use(
         response.data = data.data;
       } else {
         // 错误响应，抛出错误
-        throw new Error(data.msg || 'Request failed');
+        const failure = new Error(data.msg || 'Request failed') as Error & { code?: number };
+        if (typeof data.code === 'number') {
+          failure.code = data.code;
+        }
+        throw failure;
       }
     }
     return response;
@@ -308,6 +312,9 @@ http.interceptors.response.use(
           '';
         if (serverMessage) {
           error.message = serverMessage;
+        }
+        if (typeof record.code === 'number' && Number.isInteger(record.code)) {
+          error.code = record.code;
         }
       } else if (typeof data === 'string' && data.trim()) {
         error.message = data.trim();
