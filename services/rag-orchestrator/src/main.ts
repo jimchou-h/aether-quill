@@ -53,6 +53,7 @@ import {
   type WritingStyleSample,
 } from '@aether-quill/config';
 import express from 'express';
+import { createCorsMiddleware } from './cors';
 import { VectorStore } from './retrieval/vector-store';
 import { Reranker } from './retrieval/reranker';
 import {
@@ -124,6 +125,7 @@ loadEnv();
 assertRagInfrastructureEnv('rag-orchestrator');
 assertGenerationProfileEnv('rag-orchestrator');
 const app = express();
+app.use(createCorsMiddleware());
 app.use(express.json({ limit: '25mb' }));
 app.use(observabilityMiddleware);
 
