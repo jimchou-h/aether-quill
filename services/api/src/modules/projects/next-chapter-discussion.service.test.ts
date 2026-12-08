@@ -8,6 +8,7 @@ import {
 import {
   NextChapterDiscussionService,
   resolveNextChapterNo,
+  shouldReusePreviousTopic,
   type NextChapterDiscussionGateway,
   type NextChapterDiscussionProjectsPort,
 } from './next-chapter-discussion.service';
@@ -216,6 +217,71 @@ describe('讨论材料', () => {
       sse: fakeSse().sse,
     });
     assert.doesNotMatch(switched[0]!.prompt, /蓝铜钥匙只能在水落时开启/);
+  });
+
+  it('只有指代式追问才沿用上一话题，点名新话题或章号不回带旧线索', () => {
+    const previousUserTurns = ['蓝铜钥匙为什么打不开门？'];
+    assert.equal(
+      shouldReusePreviousTopic({ question: '那上一次为什么没打开', previousUserTurns }),
+      true
+    );
+    assert.equal(shouldReusePreviousTopic({ question: '它后来怎么了', previousUserTurns }), true);
+    assert.equal(
+      shouldReusePreviousTopic({ question: '阿蘅这次为何沉默', previousUserTurns }),
+      false
+    );
+    assert.equal(
+      shouldReusePreviousTopic({ question: '玉簪的下落如何', previousUserTurns }),
+      false
+    );
+    assert.equal(
+      shouldReusePreviousTopic({ question: '回到第12章看看', previousUserTurns }),
+      false
+    );
+    assert.equal(shouldReusePreviousTopic({ question: '其他的呢', previousUserTurns }), false);
+    assert.equal(
+      shouldReusePreviousTopic({ question: '它后来怎么了', previousUserTurns: [] }),
+      false
+    );
+  });
+
+  it('切换话题后本轮无命中时不再用上一轮问题把旧线索带回来', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, SUMMARY_12, '旧仓库正文'),
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+      retrieveDiscussionEntryHits: async (_projectId, query) =>
+        query.includes('钥匙')
+          ? [
+              {
+                chapterNo: 12,
+                kind: 'open_thread' as const,
+                field: 'openThreads' as const,
+                text: '蓝铜钥匙只能在水落时开启',
+                fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+                score: 0.8,
+              },
+            ]
+          : [],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '玉簪的下落如何',
+      targetChapterNo: 120,
+      history: [{ role: 'user', content: '蓝铜钥匙为什么打不开门？' }],
+      sse: fakeSse().sse,
+    });
+
+    assert.doesNotMatch(captured[0]!.prompt, /【历史线索·已写事实】/);
+    assert.deepEqual(
+      (captured[0]!.context.discussionEvidence as { recalledChapterNos: number[] })
+        .recalledChapterNos,
+      []
+    );
   });
 
   it('语义记忆章节数设为0时跳过自动召回，但点名章号仍可读', async () => {

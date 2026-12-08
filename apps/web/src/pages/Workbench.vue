@@ -39,6 +39,7 @@ import {
   buildDiscussionTargetChangeNotice,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
+  resolveServerDiscussionTarget,
 } from '../utils/discussionTarget';
 import '../components/workbench/workbench-tokens.css';
 
@@ -135,9 +136,21 @@ function closeDiscussion(): void {
   rememberDiscussionTarget();
 }
 
-function toggleDiscussion(): void {
+async function toggleDiscussion(): Promise<void> {
   if (!discussionOpen.value) {
-    const resolved = lockDiscussionTarget();
+    // 本地列表可能落后于其它入口：先锁本地目标，再用服务端目标校正，
+    // 避免重开后仍向已保存的章发起讨论。
+    let resolved = lockDiscussionTarget();
+    try {
+      const target = await apiClient.getNextChapterDiscussionTarget(projectId.value);
+      resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
+      if (discussionTargetChapterNo.value !== resolved) {
+        discussionTargetChapterNo.value = resolved;
+        sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
+      }
+    } catch {
+      // 服务端不可用时沿用本地待写章，发送时服务端仍会拒绝过期目标。
+    }
     const notice = buildDiscussionTargetChangeNotice(lastDiscussionTargetNo.value, resolved);
     discussionOpen.value = true;
     if (notice) {

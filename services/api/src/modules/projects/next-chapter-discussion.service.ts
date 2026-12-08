@@ -207,6 +207,30 @@ const RECENT_SUMMARY_COUNT = 3;
 const PRIOR_TAIL_CHARS = 600;
 const DISCUSSION_MAX_CHARS = 5_000;
 
+/** 省略式追问的指代标记（「那上一次…」「它后来…」）；「其他」等词不算。 */
+const ANAPHORA_RE = /(?<!其)(?:它|他|她)|(?:这事|此事|上述|上面|刚才|上一次|上次|后来|那么|然后)/u;
+
+/**
+ * 本轮无召回时是否用上一轮问题补足检索：
+ * 只有指代式追问才沿用上一话题；点名新话题或点名章号后不再回带旧线索。
+ */
+export function shouldReusePreviousTopic(input: {
+  question: string;
+  previousUserTurns: string[];
+}): boolean {
+  if (input.previousUserTurns.length === 0) {
+    return false;
+  }
+  const question = String(input.question ?? '').trim();
+  if (!question) {
+    return false;
+  }
+  if (extractExplicitChapterNo(question) !== null) {
+    return false;
+  }
+  return ANAPHORA_RE.test(question);
+}
+
 @Injectable()
 export class NextChapterDiscussionService {
   constructor(
@@ -322,8 +346,12 @@ export class NextChapterDiscussionService {
       .filter((message) => message.role === 'user')
       .map((message) => message.content)
       .slice(-2);
-    if (recall.chapters.length === 0 && previousUserTurns.length > 0) {
-      // 追问常省略话题实体（「那它当时为什么没反应」），本轮没有命中时用上一轮话题补足检索。
+    if (
+      recall.chapters.length === 0 &&
+      shouldReusePreviousTopic({ question: input.question, previousUserTurns })
+    ) {
+      // 指代式追问常省略话题实体（「那它当时为什么没反应」），本轮没有命中时用上一轮话题补足检索；
+      // 点名的其它话题或章号自成锚点，不能借旧问题把上一话题的线索带回来。
       recall = await recallWith([queryText, ...previousUserTurns].join('\n'));
     }
 

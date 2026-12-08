@@ -39,6 +39,7 @@ import {
   type KnowledgeDocForPersonaInject,
 } from './appearing-persona-injection';
 import { recallCrossChapterMemory, type ContextEventCard } from './cross-chapter-memory';
+import { isDiscussionHitRewrittenByContent } from '@aether-quill/config';
 
 export type NarrativeContextMeta = {
   prior_chapter_tail_injected: boolean;
@@ -105,6 +106,42 @@ export type NarrativeContextBuildResult = {
 function formatPriorPoolEntry(ch: PriorChapterPickResult): string {
   const label = ch.usedExcerptFallback ? '（正文摘录）' : '';
   return `第${ch.chapterNo}章 ${ch.title}${label}: ${ch.summary}`;
+}
+
+const OPEN_THREAD_LINE_RE = /^\s*未收线\s*[：:]\s*(.*)$/u;
+
+/**
+ * 三行摘要的「未收线」只有在当前正文仍能核实才注入。
+ * 整章正文被替换后摘要可能滞后，旧伏笔不能经由【近期章节摘要】重新进入正文 Prompt。
+ */
+export function filterStaleOpenThreadsFromSummary(summary: string, content?: string): string {
+  const text = String(summary ?? '');
+  const body = String(content ?? '');
+  if (!body.trim()) {
+    return text;
+  }
+  const lines = text.split(/\r?\n/u);
+  let changed = false;
+  const next = lines.map((line) => {
+    const match = line.match(OPEN_THREAD_LINE_RE);
+    if (!match) {
+      return line;
+    }
+    const clauses = match[1]
+      .split(/[；;]/u)
+      .map((clause) => clause.trim())
+      .filter((clause) => clause.length > 0 && clause !== '无');
+    if (clauses.length === 0) {
+      return line;
+    }
+    const alive = clauses.filter((clause) => !isDiscussionHitRewrittenByContent(clause, body));
+    if (alive.length === clauses.length) {
+      return line;
+    }
+    changed = true;
+    return `未收线：${alive.length > 0 ? alive.join('；') : '无'}`;
+  });
+  return changed ? next.join('\n') : text;
 }
 
 function resolveAppearingNames(input: NarrativeContextBuildInput): string[] {
@@ -246,7 +283,11 @@ export async function buildNarrativeContextText(
     }
   }
   if (prior.length > 0) {
-    sections.push(`【近期章节摘要】\n${prior.map(formatPriorPoolEntry).join('\n')}`);
+    const verified = prior.map((ch) => {
+      const summary = filterStaleOpenThreadsFromSummary(ch.summary, ch.content);
+      return summary === ch.summary ? ch : { ...ch, summary };
+    });
+    sections.push(`【近期章节摘要】\n${verified.map(formatPriorPoolEntry).join('\n')}`);
   }
 
   // §3b 讨论来源：已复核的历史依据，按章号与近期摘要/语义记忆去重。

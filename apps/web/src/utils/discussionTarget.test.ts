@@ -4,6 +4,7 @@ import {
   buildDiscussionTargetChangeNotice,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
+  resolveServerDiscussionTarget,
 } from './discussionTarget';
 
 describe('下一章讨论目标章', () => {
@@ -43,6 +44,22 @@ describe('下一章讨论目标章', () => {
       }),
       4
     );
+  });
+
+  it('重开面板时以服务端目标为准，本地章节滞后也不会沿用已保存的章', () => {
+    // 本地仍显示到第 3 章；另一入口已保存第 4 章，服务端目标为第 5 章。
+    const staleLocal = [{ chapterNo: 1 }, { chapterNo: 2 }, { chapterNo: 3 }];
+    assert.equal(resolveServerDiscussionTarget(5, staleLocal), 5);
+    // 服务端目标与本地一致时保持不变。
+    assert.equal(resolveServerDiscussionTarget(4, staleLocal), 4);
+  });
+
+  it('服务端目标不可用或无效时回退本地待写章', () => {
+    const chapters = [{ chapterNo: 1 }, { chapterNo: 2 }];
+    assert.equal(resolveServerDiscussionTarget(null, chapters), 3);
+    assert.equal(resolveServerDiscussionTarget(undefined, chapters), 3);
+    assert.equal(resolveServerDiscussionTarget(0, chapters), 3);
+    assert.equal(resolveServerDiscussionTarget(Number.NaN, chapters), 3);
   });
 
   it('重开面板目标章变化时给出提示，未变化或首次打开不提示', () => {

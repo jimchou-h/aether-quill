@@ -23,6 +23,21 @@ export function resolveDiscussionTarget(input: {
   return Number.isFinite(locked) && locked === next ? locked : next;
 }
 
+/**
+ * 重开面板时以服务端目标为准：其它入口可能已保存新章，本地章节列表会滞后。
+ * 服务端目标有效时直接采用，请求失败（传 null）或值无效时回退本地待写章。
+ */
+export function resolveServerDiscussionTarget(
+  serverTargetChapterNo: number | null | undefined,
+  chapters: DiscussionChapterRef[]
+): number {
+  const server = Math.trunc(Number(serverTargetChapterNo));
+  if (Number.isFinite(server) && server > 0) {
+    return server;
+  }
+  return nextUnsavedChapterNo(chapters);
+}
+
 /** 重开面板后目标章发生变化时的提示文案；未变化或首次打开返回 null。 */
 export function buildDiscussionTargetChangeNotice(
   previous: number | null,

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   pickDiscussionEntryHitsFromSearchRows,
+  pickDiscussionEntryHitsWithRefill,
   pickMemoryChapterSummariesFromSearchRows,
 } from './chapter-summary-memory';
 
@@ -184,6 +185,76 @@ test('过期索引先按当前指纹过滤，再按章计数取用', () => {
     [...new Set(hits.map((hit) => hit.chapterNo))].sort((a, b) => a - b),
     [1, 2, 3, 4, 5]
   );
+});
+
+test('首屏被过期行占满时继续扩容，后面的有效旧章仍能召回', async () => {
+  // 前 35 条高分结果全部过期，5 条有效章排在后面；首屏 limit=20 时看不到它们。
+  const stale = Array.from({ length: 35 }, (_, index) =>
+    entryRow({
+      chapterNo: 40 + index,
+      text: `过期线索${index}`,
+      fingerprint: 'expired',
+      score: 0.9,
+    })
+  );
+  const fresh = Array.from({ length: 5 }, (_, index) =>
+    entryRow({
+      chapterNo: 1 + index,
+      text: `有效线索${index}`,
+      fingerprint: `f${1 + index}`,
+      score: 0.3,
+    })
+  );
+  const rows = [...stale, ...fresh];
+  const chapterFingerprints: Record<string, string> = {};
+  for (let chapterNo = 1; chapterNo <= 5; chapterNo += 1) {
+    chapterFingerprints[String(chapterNo)] = `f${chapterNo}`;
+  }
+  for (let chapterNo = 40; chapterNo <= 74; chapterNo += 1) {
+    chapterFingerprints[String(chapterNo)] = 'current-but-different';
+  }
+
+  const limits: number[] = [];
+  const hits = await pickDiscussionEntryHitsWithRefill(
+    async (limit) => {
+      limits.push(limit);
+      return rows.slice(0, limit);
+    },
+    { targetChapterNo: 120, maxCount: 5, minScore: 0.2, chapterFingerprints }
+  );
+
+  assert.ok(limits.length > 1, '应触发扩容重查');
+  assert.deepEqual(
+    [...new Set(hits.map((hit) => hit.chapterNo))].sort((a, b) => a - b),
+    [1, 2, 3, 4, 5]
+  );
+});
+
+test('有效章数已达标或结果不足一页时不再扩容', async () => {
+  const fresh = Array.from({ length: 5 }, (_, index) =>
+    entryRow({
+      chapterNo: 1 + index,
+      text: `有效线索${index}`,
+      fingerprint: `f${1 + index}`,
+      score: 0.5,
+    })
+  );
+  const chapterFingerprints: Record<string, string> = {};
+  for (let chapterNo = 1; chapterNo <= 5; chapterNo += 1) {
+    chapterFingerprints[String(chapterNo)] = `f${chapterNo}`;
+  }
+
+  let calls = 0;
+  const hits = await pickDiscussionEntryHitsWithRefill(
+    async (limit) => {
+      calls += 1;
+      return fresh.slice(0, limit);
+    },
+    { targetChapterNo: 120, maxCount: 5, minScore: 0.2, chapterFingerprints }
+  );
+
+  assert.equal(calls, 1);
+  assert.equal(new Set(hits.map((hit) => hit.chapterNo)).size, 5);
 });
 
 test('同一线索新旧索引并存时保留当前版本', () => {

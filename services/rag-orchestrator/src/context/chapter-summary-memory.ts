@@ -350,6 +350,36 @@ export function pickDiscussionEntryHitsFromSearchRows(
     .flatMap(([, hits]) => hits.sort((a, b) => b.score - a.score));
 }
 
+/**
+ * 逐页扩容召回：过期索引或同章重复条目可能占满首屏，此时继续翻页直到
+ * 有效章数达标、页未取满或达到上限，避免旧的过期行把有效旧章挡在筛选之外。
+ */
+export async function pickDiscussionEntryHitsWithRefill(
+  fetchRows: (limit: number) => Promise<unknown[]>,
+  opts: {
+    targetChapterNo: number;
+    maxCount: number;
+    minScore?: number;
+    chapterFingerprints?: Record<string, string>;
+  }
+): Promise<DiscussionSemanticHit[]> {
+  const maxCount = Math.max(0, Math.trunc(opts.maxCount));
+  if (maxCount === 0) {
+    return [];
+  }
+  const maxLimit = maxCount * 32 + 32;
+  let limit = Math.min(maxCount * 3 + 5, maxLimit);
+  for (;;) {
+    const rows = await fetchRows(limit);
+    const picked = pickDiscussionEntryHitsFromSearchRows(rows, opts);
+    const distinctChapters = new Set(picked.map((hit) => hit.chapterNo)).size;
+    if (distinctChapters >= maxCount || rows.length < limit || limit >= maxLimit) {
+      return picked;
+    }
+    limit = Math.min(limit * 2, maxLimit);
+  }
+}
+
 /** 描述性指代（如「落潮后才能打开水闸的那件东西」）走分条向量召回。 */
 export async function retrieveDiscussionEntryHits(
   projectId: string,
@@ -375,20 +405,21 @@ export async function retrieveDiscussionEntryHits(
       return [];
     }
     await ensureProjectChunkCollection(client, collection, vector.length);
-    const res = await client.search(collection, {
-      vector,
-      limit: opts.maxCount * 3 + 5,
-      with_payload: true,
-      filter: {
-        must: [{ key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } }],
-      },
-    });
-    const rows = Array.isArray(res)
-      ? res
-      : res && typeof res === 'object' && 'points' in res
-        ? ((res as { points?: unknown }).points as unknown[])
-        : [];
-    return pickDiscussionEntryHitsFromSearchRows(rows, opts);
+    return await pickDiscussionEntryHitsWithRefill(async (limit) => {
+      const res = await client.search(collection, {
+        vector,
+        limit,
+        with_payload: true,
+        filter: {
+          must: [{ key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } }],
+        },
+      });
+      return Array.isArray(res)
+        ? res
+        : res && typeof res === 'object' && 'points' in res
+          ? ((res as { points?: unknown }).points as unknown[])
+          : [];
+    }, opts);
   } catch (error) {
     console.error(`Discussion entry retrieve failed for ${projectId}:`, error);
     return [];
