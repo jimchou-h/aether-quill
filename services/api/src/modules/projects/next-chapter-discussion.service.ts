@@ -75,6 +75,8 @@ export interface NextChapterDiscussionProjectsPort {
   getWritingStyleGuide?(projectId: string): ProjectWritingStyleGuide | undefined;
   /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
   getPersonaCardsByIds?(projectId: string, cardIds: string[]): DiscussionPersonaCardSource[];
+  /** 当前项目的角色卡标识与名称；仅供已鉴权的选择器与编排器排除使用。 */
+  listPersonaCardOptions?(projectId: string): Array<{ id: string; title: string }>;
   resolveProjectSystemPromptText(projectId: string): string;
   /** 项目已发布的下一章讨论任务提示词；未发布时回退仓库默认。 */
   resolveTaskSystemPrompt?(projectId: string, templateKey: string): string | undefined;
@@ -114,6 +116,8 @@ export interface NextChapterDiscussionGenerationResult {
   errorMessage?: string;
   completed?: boolean;
   finishReason?: string | null;
+  /** 生成链路确认后的角色卡带入报告；缺省表示本轮无法确认是否入模。 */
+  personaCards?: DiscussionPersonaCardReportItem[];
 }
 
 export interface NextChapterDiscussionGateway {
@@ -161,6 +165,7 @@ export class OrchestratorNextChapterDiscussionGateway implements NextChapterDisc
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
       completed: result.completed,
       finishReason: result.finishReason,
+      ...(result.personaCards ? { personaCards: result.personaCards } : {}),
     };
   }
 
@@ -217,6 +222,8 @@ function summaryText(chapter: NextChapterDiscussionChapter): string {
 const RECENT_SUMMARY_COUNT = 3;
 const PRIOR_TAIL_CHARS = 600;
 const DISCUSSION_MAX_CHARS = 5_000;
+/** 话题链回溯的提问轮数：足以跨过多轮追问回到引入该话题的那一轮。 */
+const TOPIC_CHAIN_MAX_TURNS = 6;
 
 /** 省略式追问的指代标记（「那上一次…」「它后来…」）；「其他」「那么」等词不算。 */
 const ANAPHORA_RE = /(?<!其)(?:它|他|她)|(?:这事|此事|上述|上面|刚才|上一次|上次|后来)/u;
@@ -434,6 +441,35 @@ export function shouldReusePreviousTopic(input: {
   return !mentionsUnseenTopic(question, input.previousUserTurns);
 }
 
+function substantiveTopicTokens(turns: string[]): Set<string> {
+  return new Set(
+    turns.flatMap((turn) => tokenizeDiscussionQuery(turn)).filter(isSubstantiveTopicToken)
+  );
+}
+
+/**
+ * 当前话题链：从本轮问题往回追溯，只保留「指代式承接上一轮」的提问。
+ * 中途换过话题后，旧话题的提问落在链外，旧方向与旧线索不得再被当成当前讨论对象。
+ * 不按「共享话题词」并链：两轮都提到「伏笔」这类通用词就会被误判成同一话题，
+ * 反而把已换掉的旧话题重新接回当前方向。
+ */
+export function resolveDiscussionTopicChain(input: {
+  question: string;
+  previousUserTurns: string[];
+}): string[] {
+  const chain: string[] = [];
+  let current = String(input.question ?? '').trim();
+  for (let index = input.previousUserTurns.length - 1; index >= 0; index -= 1) {
+    const turn = String(input.previousUserTurns[index] ?? '').trim();
+    if (!turn || !shouldReusePreviousTopic({ question: current, previousUserTurns: [turn] })) {
+      break;
+    }
+    chain.unshift(turn);
+    current = turn;
+  }
+  return chain;
+}
+
 @Injectable()
 export class NextChapterDiscussionService {
   constructor(
@@ -510,32 +546,36 @@ export class NextChapterDiscussionService {
     const previousUserTurns = (input.history ?? [])
       .filter((message) => message.role === 'user')
       .map((message) => message.content)
-      .slice(-2);
-    // 指代式追问优先复用当前讨论对象（已选方向 + 上一轮），不依赖本轮字面命中。
-    const reuseTopic = shouldReusePreviousTopic({
+      // 话题链要能一路回溯到引入该话题的那一轮：窗口太短会把锚点轮挤出链外。
+      .slice(-TOPIC_CHAIN_MAX_TURNS);
+    // 当前话题链之外的提问属于已被换掉的话题：旧方向与旧线索不再参与本轮。
+    const topicChainTurns = resolveDiscussionTopicChain({
       question: input.question,
       previousUserTurns,
     });
-    const substantiveTokens = (turns: string[]) =>
-      new Set(
-        turns.flatMap((turn) => tokenizeDiscussionQuery(turn)).filter(isSubstantiveTopicToken)
-      );
-    const currentTopicTokens = substantiveTokens([input.question]);
-    const previousTopicTokens = substantiveTokens(previousUserTurns);
-    // 已选方向也只按实质话题词参与检索：普通措辞重合不能把上轮方向带回本轮。
-    const directionTopicTokens = substantiveTokens(direction ? [direction] : []);
+    const olderUserTurns = previousUserTurns.slice(
+      0,
+      previousUserTurns.length - topicChainTurns.length
+    );
+    const questionTopicTokens = substantiveTopicTokens([input.question]);
+    const currentTopicTokens = substantiveTopicTokens([input.question, ...topicChainTurns]);
+    const olderTopicTokens = substantiveTopicTokens(olderUserTurns);
+    // 已选方向只按实质话题词参与检索：普通措辞重合不能把上轮方向带回本轮。
+    const directionTopicTokens = substantiveTopicTokens(direction ? [direction] : []);
     const directionRelevant = [...currentTopicTokens].some((token) =>
       directionTopicTokens.has(token)
     );
+    // 换话题发生在链的起点：链首（或本轮问题）与更早的提问没有共同话题词即为换话题。
+    const chainAnchorTokens =
+      topicChainTurns.length > 0 ? substantiveTopicTokens(topicChainTurns) : questionTopicTokens;
     const explicitTopicSwitch =
-      previousUserTurns.length > 0 &&
-      !reuseTopic &&
-      ![...currentTopicTokens].some((token) => previousTopicTokens.has(token));
+      olderUserTurns.length > 0 &&
+      ![...chainAnchorTokens].some((token) => olderTopicTokens.has(token));
     const queryText = [
       input.question,
       ...relatedHistory,
-      ...(directionRelevant || reuseTopic ? [direction] : []),
-      ...(reuseTopic ? previousUserTurns : []),
+      ...(directionRelevant ? [direction] : []),
+      ...topicChainTurns,
     ]
       .filter(Boolean)
       .join('\n');
@@ -588,7 +628,7 @@ export class NextChapterDiscussionService {
           })),
         targetChapterNo: input.targetChapterNo,
         queryText: query,
-        selectedDirection: directionRelevant || reuseTopic ? direction : '',
+        selectedDirection: directionRelevant ? direction : '',
         autoMemoryCount: memoryCount,
         maxChars: DISCUSSION_MAX_CHARS,
         semanticHits,
@@ -620,7 +660,7 @@ export class NextChapterDiscussionService {
         }
         const tokens = tokenizeDiscussionQuery(chapter.summary);
         const relatedToNewTopic = tokens.some((token) => currentTopicTokens.has(token));
-        const relatedToOldTopic = tokens.some((token) => previousTopicTokens.has(token));
+        const relatedToOldTopic = tokens.some((token) => olderTopicTokens.has(token));
         return relatedToNewTopic || !relatedToOldTopic;
       })
       .flatMap((chapter) => {
@@ -677,6 +717,10 @@ export class NextChapterDiscussionService {
           ? (this.projects.getPersonaCardsByIds?.(input.projectId, requestedCardIds) ?? [])
           : [],
     });
+    // 编排器据此把当前项目的角色卡从通用检索证据中排除；旧索引与旧上下文都不得再带入卡正文。
+    const personaCardDocumentIds = (this.projects.listPersonaCardOptions?.(input.projectId) ?? [])
+      .map((option) => option.id.trim())
+      .filter(Boolean);
 
     return {
       chapters,
@@ -687,9 +731,19 @@ export class NextChapterDiscussionService {
       historicalEvidence,
       explicitChapterMaterials,
       // Prompt 组装沿用检索的同一判断：被判为无关的旧方向不得再作为本轮当前指示。
-      relevantDirection: directionRelevant || reuseTopic ? direction : '',
+      relevantDirection: directionRelevant ? direction : '',
       personaCards,
+      personaCardDocumentIds,
     };
+  }
+
+  /** 已鉴权的角色卡选择器数据源：只返回标识与名称，不返回卡片内容。 */
+  listPersonaCardOptions(projectId: string, userId: string): Array<{ id: string; title: string }> {
+    this.projects.checkAccess(projectId, userId);
+    return (this.projects.listPersonaCardOptions?.(projectId) ?? []).map((option) => ({
+      id: option.id,
+      title: option.title,
+    }));
   }
 
   async streamDiscussion(input: {
@@ -754,6 +808,11 @@ export class NextChapterDiscussionService {
           selectedCount: materials.recall.meta.selectedCount,
           budgetTruncated: materials.historicalTruncated,
         },
+        // 报告由生成链路确认后才回报：编排器在模型调用成功结束的事件里原样回传。
+        discussionPersonaCardReport: materials.personaCards.report,
+        ...(materials.personaCardDocumentIds.length > 0
+          ? { discussionPersonaCardDocumentIds: materials.personaCardDocumentIds }
+          : {}),
       },
       callbacks: {
         onStart: (traceId) => {
@@ -775,7 +834,7 @@ export class NextChapterDiscussionService {
         chapterNo: input.targetChapterNo,
         completed: false,
         error: result.errorMessage,
-        personaCards: materials.personaCards.report,
+        // 生成链路未确认：不得回报任何带入结果，界面按暂无结果处理。
       });
       return;
     }
@@ -785,7 +844,7 @@ export class NextChapterDiscussionService {
       chapterNo: input.targetChapterNo,
       completed: result.completed === true,
       finishReason: result.finishReason ?? null,
-      personaCards: materials.personaCards.report,
+      ...(result.personaCards ? { personaCards: result.personaCards } : {}),
     });
   }
 
@@ -802,7 +861,8 @@ export class NextChapterDiscussionService {
     outlineText: string;
     goal: string;
     evidenceRefs: DiscussionEvidenceRef[];
-    personaCards: DiscussionPersonaCardReportItem[];
+    /** 生成链路确认后的带入报告；缺省表示无法确认是否入模。 */
+    personaCards?: DiscussionPersonaCardReportItem[];
     traceId: string;
     completed: boolean;
   }> {
@@ -841,6 +901,10 @@ export class NextChapterDiscussionService {
         chapterNo: input.targetChapterNo,
         organizeOutline: true,
         omitNextChapterHead: true,
+        discussionPersonaCardReport: materials.personaCards.report,
+        ...(materials.personaCardDocumentIds.length > 0
+          ? { discussionPersonaCardDocumentIds: materials.personaCardDocumentIds }
+          : {}),
       },
       maxTokens: DISCUSSION_OUTLINE_MAX_OUTPUT_TOKENS,
     });
@@ -856,7 +920,7 @@ export class NextChapterDiscussionService {
       outlineText,
       goal: (materials.relevantDirection || input.question).trim().slice(0, 500),
       evidenceRefs,
-      personaCards: materials.personaCards.report,
+      ...(result.personaCards ? { personaCards: result.personaCards } : {}),
       traceId: result.traceId,
       // 达到输出上限时保留已生成草案，由前端提示「大纲未完整生成」并允许重试。
       completed: result.completed !== false && result.finishReason !== 'length',

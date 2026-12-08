@@ -75,6 +75,8 @@ paths:
     $ref: './paths/projects/editor-chat-stream.yaml'
   /api/projects/{id}/next-chapter-discussion/target:
     $ref: './paths/projects/next-chapter-discussion-target.yaml'
+  /api/projects/{id}/next-chapter-discussion/persona-cards:
+    $ref: './paths/projects/next-chapter-discussion-persona-cards.yaml'
   /api/projects/{id}/next-chapter-discussion/stream:
     $ref: './paths/projects/next-chapter-discussion-stream.yaml'
   /api/projects/{id}/next-chapter-discussion/outline:
@@ -3703,7 +3705,8 @@ components:
             type: string
           description: |
             作者手动勾选的角色卡（项目知识库中 docType=persona_card 的文档）标识。省略与空数组
-            等效：本轮不带入任何角色卡。服务端按标识去重并从当前项目读取最新内容。
+            等效：本轮不带入任何角色卡。服务端按标识去重并从当前项目读取最新内容；同一人物的
+            多张不同卡片各自独立带入，不按人物或标题合并。标题行、区块头与分隔符都计入预算。
     NextChapterDiscussionPersonaCardReport:
       type: object
       required:
@@ -3726,13 +3729,12 @@ components:
           type: string
           enum:
             - budget
-            - duplicate
             - unavailable
-          description: 未带入原因；budget=超出本轮角色卡预算，duplicate=与已带入卡片重复，unavailable=已删除或不可读。
+          description: 未带入原因；budget=超出本轮角色卡预算，unavailable=已删除或不可读。
         chars:
           type: integer
           minimum: 0
-          description: 实际进入最终模型请求的字符数。
+          description: 实际进入最终模型请求的该卡片区块字符数（含标题行）。
     NextChapterDiscussionEvidenceRef:
       type: object
       required:
@@ -3784,6 +3786,9 @@ components:
           type: string
         goal:
           type: string
+          description: |
+            本章目标：与当前话题相关的已选方向，否则为本轮问题。采纳大纲时必须原样使用，
+            不得回退到面板里可能已过期的旧方向。
         traceId:
           type: string
         completed:

@@ -89,6 +89,13 @@ export class NextChapterDiscussionController {
     return this.discussion.getDiscussionTarget(id, req.user?.userId ?? '');
   }
 
+  /** 角色卡选择器数据源：经项目鉴权后只返回标识与名称。 */
+  @UseGuards(JwtAuthGuard)
+  @Get(':id/next-chapter-discussion/persona-cards')
+  listPersonaCards(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
+    return { cards: this.discussion.listPersonaCardOptions(id, req.user?.userId ?? '') };
+  }
+
   @UseGuards(JwtAuthGuard)
   @HttpCode(200)
   @Post(':id/next-chapter-discussion/stream')

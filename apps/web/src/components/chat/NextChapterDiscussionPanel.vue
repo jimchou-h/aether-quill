@@ -259,6 +259,7 @@ import {
   listPersonaCardOptions,
   type DiscussionPersonaCardOption,
 } from '../../utils/discussionPersonaCards';
+import { resolveAdoptGoal } from '../../utils/discussionAdoptGoal';
 import {
   canApplyDiscussionRestore,
   isDiscussionWriteReady,
@@ -332,6 +333,7 @@ const chat = useNextChapterDiscussion({
         : {}),
       outlineDraft: snapshot.outlineDraft,
       ...(snapshot.editedOutline !== undefined ? { editedOutline: snapshot.editedOutline } : {}),
+      outlineGoal: snapshot.outlineGoal ?? '',
       evidenceRefs: snapshot.evidenceRefs,
       updatedAt: new Date().toISOString(),
     });
@@ -395,7 +397,8 @@ async function loadPersonaOptions(projectId: string): Promise<void> {
   const token = ++personaLoadToken;
   personaLoadError.value = false;
   try {
-    const response = await apiClient.documents.list(projectId);
+    // 走已做项目鉴权的专用接口：通用文档列表既不校验项目成员，也会带回卡片内容。
+    const response = await apiClient.listNextChapterPersonaCards(projectId);
     if (token !== personaLoadToken) {
       return;
     }
@@ -434,6 +437,7 @@ async function restoreSession(
       selectedPersonaCardIds: restored?.selectedPersonaCardIds ?? [],
       outlineDraft: restored?.outlineDraft ?? '',
       ...(restored?.editedOutline !== undefined ? { editedOutline: restored.editedOutline } : {}),
+      outlineGoal: restored?.outlineGoal ?? '',
       evidenceRefs: restored?.evidenceRefs ?? [],
     });
     sessionStatus.value = 'ready';
@@ -525,7 +529,8 @@ function adopt() {
   }
   emit('adopt', {
     outlineText: editableOutline.value.trim(),
-    goal: direction.value,
+    // 目标以整理接口返回的为准：面板里的旧方向可能已与当前话题无关。
+    goal: resolveAdoptGoal({ outlineGoal: chat.outlineGoal.value, messages: messages.value }),
     evidenceRefs: chat.evidenceRefs.value.map((ref) => ({
       ...ref,
       hits: [...ref.hits],

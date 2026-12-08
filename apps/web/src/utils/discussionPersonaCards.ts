@@ -1,5 +1,4 @@
 import type { DiscussionPersonaCardReportItem } from '../services/api';
-import { normalizeDocumentList } from './personaCardLink';
 
 /** 单轮可勾选的角色卡数量上限，与 OpenAPI maxItems 及服务端一致。 */
 export const DISCUSSION_PERSONA_CARD_MAX_COUNT = 12;
@@ -10,7 +9,7 @@ export interface DiscussionPersonaCardOption {
 }
 
 const STATUSES = new Set(['included', 'partial', 'excluded']);
-const REASONS = new Set(['budget', 'duplicate', 'unavailable']);
+const REASONS = new Set(['budget', 'unavailable']);
 
 const STATUS_TEXT: Record<DiscussionPersonaCardReportItem['status'], string> = {
   included: '完整带入',
@@ -20,7 +19,6 @@ const STATUS_TEXT: Record<DiscussionPersonaCardReportItem['status'], string> = {
 
 const REASON_TEXT: Record<NonNullable<DiscussionPersonaCardReportItem['reason']>, string> = {
   budget: '超出本轮预算',
-  duplicate: '与已带入卡片重复',
   unavailable: '卡片不可用',
 };
 
@@ -71,14 +69,28 @@ export function normalizePersonaCardReport(raw: unknown): DiscussionPersonaCardR
   return out;
 }
 
-/** 只取卡片标识与显示名称：内容由服务端按勾选读取最新版本。 */
+/**
+ * 选项来自已做项目鉴权的接口，只含标识与名称；
+ * 卡片内容由服务端按勾选读取最新版本，不经通用文档列表下发。
+ */
 export function listPersonaCardOptions(payload: unknown): DiscussionPersonaCardOption[] {
-  return normalizeDocumentList(payload)
-    .filter((doc) => (doc.docType ?? 'other') === 'persona_card' && String(doc.id ?? '').trim())
-    .map((doc) => ({
-      id: String(doc.id),
-      title: String(doc.title ?? '').trim() || '未命名角色卡',
-    }));
+  const cards =
+    payload && typeof payload === 'object' && Array.isArray((payload as { cards?: unknown }).cards)
+      ? ((payload as { cards: unknown[] }).cards ?? [])
+      : [];
+  const out: DiscussionPersonaCardOption[] = [];
+  for (const raw of cards) {
+    if (!raw || typeof raw !== 'object') {
+      continue;
+    }
+    const card = raw as Record<string, unknown>;
+    const id = String(card.id ?? '').trim();
+    if (!id || out.some((option) => option.id === id)) {
+      continue;
+    }
+    out.push({ id, title: String(card.title ?? '').trim() || '未命名角色卡' });
+  }
+  return out;
 }
 
 export function formatPersonaCardReport(

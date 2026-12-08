@@ -21,6 +21,8 @@ export interface NextChapterDiscussionSessionRecord {
   outlineDraft: string;
   /** 作者在面板里手改后的大纲；刷新时优先恢复，避免被 AI 原稿覆盖。 */
   editedOutline?: string;
+  /** 整理接口返回的本章目标；采纳时以它为准。 */
+  outlineGoal?: string;
   evidenceRefs: DiscussionEvidenceRef[];
   updatedAt: string;
 }
@@ -97,6 +99,8 @@ export function normalizeNextChapterDiscussionRecord(
     ...(typeof candidate.editedOutline === 'string'
       ? { editedOutline: candidate.editedOutline }
       : {}),
+    // 目标缺失或类型不对一律归一化为空串：采纳侧退回当前话题的最后一问。
+    outlineGoal: typeof candidate.outlineGoal === 'string' ? candidate.outlineGoal : '',
     evidenceRefs,
     updatedAt: typeof candidate.updatedAt === 'string' ? candidate.updatedAt : '',
   };

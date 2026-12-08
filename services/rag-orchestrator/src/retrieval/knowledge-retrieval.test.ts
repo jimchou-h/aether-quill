@@ -660,4 +660,56 @@ describe('讨论模板的角色卡证据滤除', () => {
     );
     assert.ok(all.evidenceText.includes('祠堂守夜人'));
   });
+
+  it('文档被改成角色卡后，即使旧索引的 chunk 元数据仍是普通文档也必须排除', async () => {
+    const chunks = [
+      {
+        id: 'c1',
+        documentId: 'd1',
+        content: '周鸣：祠堂守夜人',
+        embedding: [],
+        // 旧索引还没刷新：类型仍是普通文档，只有权威标识能识别它是角色卡。
+        metadata: { doc_type: 'world_setting', docTitle: '周鸣' },
+      },
+      {
+        id: 'c2',
+        documentId: 'd2',
+        content: '河埠的船票仍无人认领',
+        embedding: [],
+        metadata: { doc_type: 'world_setting', docTitle: '河埠' },
+      },
+    ] as ChunkWithEmbedding[];
+    const vectorStore = {
+      invalidateProject: () => undefined,
+      retrieve: async () => chunks,
+    };
+    const reranker = { rerank: (_q: string, rows: ChunkWithEmbedding[]) => rows };
+
+    const kept = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '周鸣',
+      {
+        enrichFullDocuments: false,
+        excludePersonaCardDocs: true,
+        excludePersonaCardDocumentIds: ['d1'],
+      }
+    );
+    assert.ok(!kept.evidenceText.includes('祠堂守夜人'));
+    assert.deepEqual(
+      kept.chunks.map((chunk) => chunk.documentId),
+      ['d2']
+    );
+
+    // 未下发权威标识时保持原有行为：按 chunk 元数据判断。
+    const withoutIds = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '周鸣',
+      { enrichFullDocuments: false, excludePersonaCardDocs: true }
+    );
+    assert.ok(withoutIds.evidenceText.includes('祠堂守夜人'));
+  });
 });

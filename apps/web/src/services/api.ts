@@ -155,7 +155,7 @@ export interface DiscussionPersonaCardReportItem {
   cardId: string;
   title?: string;
   status: 'included' | 'partial' | 'excluded';
-  reason?: 'budget' | 'duplicate' | 'unavailable';
+  reason?: 'budget' | 'unavailable';
   chars: number;
 }
 
@@ -1318,6 +1318,14 @@ export const apiClient = {
   async getNextChapterDiscussionTarget(projectId: string) {
     const response = await http.get(`/api/projects/${projectId}/next-chapter-discussion/target`);
     return this.unwrapPayload<NextChapterDiscussionTarget>(response.data);
+  },
+
+  /** 角色卡选择器数据源：经项目鉴权后只返回标识与名称，不含卡片内容。 */
+  async listNextChapterPersonaCards(projectId: string) {
+    const response = await http.get(
+      `/api/projects/${projectId}/next-chapter-discussion/persona-cards`
+    );
+    return this.unwrapPayload<{ cards: Array<{ id: string; title: string }> }>(response.data);
   },
 
   async streamNextChapterDiscussion(

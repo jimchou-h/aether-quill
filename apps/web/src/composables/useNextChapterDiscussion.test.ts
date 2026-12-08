@@ -285,6 +285,75 @@ describe('下一章讨论边界回归', () => {
   });
 });
 
+describe('采纳大纲的本章目标', () => {
+  it('整理返回的目标随会话保存，刷新后恢复，切会话后清空', async () => {
+    const api: NextChapterDiscussionApi = {
+      ...makeApi().api,
+      async organizeNextChapterOutline() {
+        return { outlineText: '大纲', goal: '让周鸣当众改口', evidenceRefs: [] };
+      },
+    };
+    const snapshots: Array<{ outlineGoal?: string }> = [];
+    const chat = useNextChapterDiscussion({
+      projectId: 'p1',
+      targetChapterNo: 4,
+      api,
+      onSnapshot: (snapshot) => snapshots.push(snapshot),
+    });
+    await chat.organize('整理成章节大纲');
+    assert.equal(chat.outlineGoal.value, '让周鸣当众改口');
+    assert.equal(snapshots[snapshots.length - 1]?.outlineGoal, '让周鸣当众改口');
+
+    const restored = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+    restored.hydrate({
+      messages: [],
+      selectedDirection: '先看看蓝铜钥匙',
+      outlineDraft: '大纲',
+      outlineGoal: '让周鸣当众改口',
+      evidenceRefs: [],
+    });
+    // 采纳时以服务端整理出的目标为准，不回退面板里的旧方向。
+    assert.equal(restored.outlineGoal.value, '让周鸣当众改口');
+    restored.detach();
+    assert.equal(restored.outlineGoal.value, '');
+  });
+
+  it('整理失败时保留上一版目标', async () => {
+    let shouldFail = false;
+    const api: NextChapterDiscussionApi = {
+      ...makeApi().api,
+      async organizeNextChapterOutline() {
+        if (shouldFail) {
+          throw new Error('整理失败');
+        }
+        return { outlineText: '第一版大纲', goal: '第一版目标', evidenceRefs: [] };
+      },
+    };
+    const chat = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+    await chat.organize('整理成章节大纲');
+    assert.equal(chat.outlineGoal.value, '第一版目标');
+
+    shouldFail = true;
+    assert.equal(await chat.organize('整理成章节大纲'), null);
+    assert.equal(chat.outlineGoal.value, '第一版目标');
+  });
+
+  it('旧存档没有目标时保持为空，由采纳侧退回当前话题的最后一问', () => {
+    const chat = useNextChapterDiscussion({
+      projectId: 'p1',
+      targetChapterNo: 4,
+      api: makeApi().api,
+    });
+    chat.hydrate({
+      messages: [{ role: 'user', content: '先看看第118章，周鸣为什么改口' }],
+      selectedDirection: '先看看蓝铜钥匙',
+      outlineDraft: '大纲',
+      evidenceRefs: [],
+    });
+    assert.equal(chat.outlineGoal.value, '');
+  });
+});
+
 describe('手动勾选角色卡', () => {
   const includedReport = [{ cardId: 'c1', title: '周鸣', status: 'included' as const, chars: 800 }];
 

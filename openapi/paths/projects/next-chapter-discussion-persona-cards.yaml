@@ -1,0 +1,54 @@
+get:
+  tags:
+    - Projects
+  summary: List persona card options for the next chapter discussion
+  description: |
+    Returns only the identifier and display name of the current project's persona cards, for the
+    in-panel picker. Callers must be project members: the generic document list route is not used
+    because it neither verifies project membership nor withholds card content. Card content is read
+    server-side from the selected identifiers at request time.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    '200':
+      description: Persona card identifiers and names
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                required:
+                  - cards
+                properties:
+                  cards:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - title
+                      properties:
+                        id:
+                          type: string
+                        title:
+                          type: string
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

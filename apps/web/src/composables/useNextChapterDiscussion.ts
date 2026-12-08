@@ -15,6 +15,8 @@ export interface NextChapterDiscussionSnapshot {
   selectedPersonaCardIds?: string[];
   outlineDraft: string;
   editedOutline?: string;
+  /** 整理接口返回的本章目标；采纳时以它为准，不回退面板里可能已过期的旧方向。 */
+  outlineGoal?: string;
   evidenceRefs: DiscussionEvidenceRef[];
 }
 
@@ -79,6 +81,8 @@ export function useNextChapterDiscussion(input: {
   const outlinePersonaCards = shallowRef<DiscussionPersonaCardReportItem[] | null>(null);
   const outlineDraft = ref('');
   const editedOutline = ref('');
+  /** 整理接口返回的本章目标；空串表示未知（老存档），采纳侧退回当前话题的最后一问。 */
+  const outlineGoal = ref('');
   const evidenceRefs = shallowRef<DiscussionEvidenceRef[]>([]);
 
   let generation = 0;
@@ -91,6 +95,7 @@ export function useNextChapterDiscussion(input: {
       selectedPersonaCardIds: selectedPersonaCardIds.value,
       outlineDraft: outlineDraft.value,
       editedOutline: editedOutline.value,
+      outlineGoal: outlineGoal.value,
       evidenceRefs: evidenceRefs.value,
     };
   }
@@ -123,6 +128,7 @@ export function useNextChapterDiscussion(input: {
     outlineDraft.value = restored.outlineDraft ?? '';
     // 作者手改优先于 AI 原稿，否则刷新会把编辑内容冲掉。
     editedOutline.value = restored.editedOutline ?? restored.outlineDraft ?? '';
+    outlineGoal.value = String(restored.outlineGoal ?? '').trim();
     evidenceRefs.value = restored.evidenceRefs ?? [];
     emitSnapshot();
   }
@@ -139,6 +145,7 @@ export function useNextChapterDiscussion(input: {
     outlinePersonaCards.value = null;
     outlineDraft.value = '';
     editedOutline.value = '';
+    outlineGoal.value = '';
     evidenceRefs.value = [];
     streaming.value = false;
     organizing.value = false;
@@ -297,6 +304,7 @@ export function useNextChapterDiscussion(input: {
       }
       outlineDraft.value = result.outlineText;
       editedOutline.value = result.outlineText;
+      outlineGoal.value = String(result.goal ?? '').trim();
       evidenceRefs.value = result.evidenceRefs ?? [];
       outlinePersonaCards.value = Array.isArray(result.personaCards) ? result.personaCards : null;
       if (result.completed === false) {
@@ -332,6 +340,7 @@ export function useNextChapterDiscussion(input: {
     outlinePersonaCards: readonly(outlinePersonaCards),
     outlineDraft: readonly(outlineDraft),
     editedOutline: readonly(editedOutline),
+    outlineGoal: readonly(outlineGoal),
     evidenceRefs: readonly(evidenceRefs),
     hasMessages: computed(() => messages.value.length > 0),
     hydrate,

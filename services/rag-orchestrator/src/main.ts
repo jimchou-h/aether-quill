@@ -81,6 +81,11 @@ import {
 } from './retrieval/knowledge-retrieval';
 import { mergeTitleAndVectorEvidence } from './retrieval/hybrid-knowledge-merge';
 import { resolveKnowledgeDocTypeForRetrieval } from './retrieval/knowledge-doc-type';
+import {
+  readDiscussionPersonaCardDocumentIds,
+  readDiscussionPersonaCardReport,
+  resolveDiscussionPersonaCardConfirmation,
+} from './retrieval/discussion-persona-card-report';
 import { GenerationService, GenerationContext } from './generation/generation.service';
 import { bindClientDisconnectAbort } from './generation/client-disconnect-abort';
 import { assembleSystemMessageContent } from './generation/system-prompt.util';
@@ -1164,6 +1169,11 @@ app.post('/api/generate', async (req, res) => {
   const useStructuredChapterKb = structuredChapterNo > 0;
   /** 讨论类任务：角色卡只按作者勾选注入，通用检索不再回带角色卡证据。 */
   const excludePersonaCardEvidence = shouldExcludePersonaCardEvidence(tk);
+  // 权威角色卡标识：文档刚被改成角色卡时，旧索引与缓存的项目上下文都识别不到，必须按标识排除。
+  const discussionPersonaCardDocumentIds = readDiscussionPersonaCardDocumentIds(extra);
+  const excludedPersonaCardDocumentIds = new Set(discussionPersonaCardDocumentIds);
+  // 待确认的带入报告：只有模型调用成功结束后才回传给 API 与界面。
+  const discussionPersonaCardReport = readDiscussionPersonaCardReport(extra);
   const chapterScopedEmbeddingQuery = resolveChapterScopedEmbeddingQuery(
     projectCtx,
     draftChapterFromTask,
@@ -1223,7 +1233,9 @@ app.post('/api/generate', async (req, res) => {
         // 讨论类任务只按作者勾选注入角色卡：通用检索的角色卡不进入普通证据。
         const retrievalKnowledgeDocuments = excludePersonaCardEvidence
           ? (projectCtx.knowledgeDocuments ?? []).filter(
-              (doc) => resolveKnowledgeDocTypeForRetrieval(doc) !== 'persona_card'
+              (doc) =>
+                resolveKnowledgeDocTypeForRetrieval(doc) !== 'persona_card' &&
+                !excludedPersonaCardDocumentIds.has(String(doc.id ?? '').trim())
             )
           : (projectCtx.knowledgeDocuments ?? []);
         const personaCards = listPersonaCardsFromKnowledgeDocs(
@@ -1274,6 +1286,7 @@ app.post('/api/generate', async (req, res) => {
               enrichFullDocuments: true,
               embeddingQuery: vectorQuery,
               excludePersonaCardDocs: excludePersonaCardEvidence,
+              excludePersonaCardDocumentIds: discussionPersonaCardDocumentIds,
             }
           );
         } catch (vectorError) {
@@ -1312,6 +1325,7 @@ app.post('/api/generate', async (req, res) => {
             apiBaseUrl: API_BASE_URL,
             enrichFullDocuments: true,
             excludePersonaCardDocs: excludePersonaCardEvidence,
+            excludePersonaCardDocumentIds: discussionPersonaCardDocumentIds,
             ...(chapterScopedEmbeddingQuery !== undefined
               ? { embeddingQuery: chapterScopedEmbeddingQuery }
               : {
@@ -1552,6 +1566,11 @@ app.post('/api/generate', async (req, res) => {
           // 可选完成元数据：旧调用忽略即可；严格调用据此判定非空内容是否真的收束
           completed: true,
           finishReason: trace.finishReason ?? null,
+          // 模型调用已成功结束：此时才确认作者勾选的角色卡确实进了本次请求。
+          ...resolveDiscussionPersonaCardConfirmation({
+            report: discussionPersonaCardReport,
+            modelCallSucceeded: true,
+          }),
         });
       }
       res.end();
@@ -1574,6 +1593,10 @@ app.post('/api/generate', async (req, res) => {
         content: result,
         usage: trace.usage,
         retrievedEvidence,
+        ...resolveDiscussionPersonaCardConfirmation({
+          report: discussionPersonaCardReport,
+          modelCallSucceeded: true,
+        }),
       });
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Generation failed';

@@ -7,6 +7,7 @@ import {
 } from '@aether-quill/config';
 import {
   NextChapterDiscussionService,
+  resolveDiscussionTopicChain,
   resolveNextChapterNo,
   shouldReusePreviousTopic,
   type NextChapterDiscussionGateway,
@@ -57,6 +58,11 @@ function makeGateway() {
     templateKey: string;
     maxTokens?: number;
   }> = [];
+  // 模拟编排器：模型调用成功结束后才在结果里回传角色卡报告。
+  const confirmedReport = (context: Record<string, unknown>) => {
+    const report = context.discussionPersonaCardReport;
+    return Array.isArray(report) ? { personaCards: report as never } : {};
+  };
   const gateway: NextChapterDiscussionGateway = {
     async generateText(input) {
       captured.push({
@@ -65,7 +71,12 @@ function makeGateway() {
         templateKey: input.templateKey,
         maxTokens: input.maxTokens,
       });
-      return { ok: true, text: '本章目标：回到河埠。\n关键场景：铜门夜探。', traceId: 'trace-1' };
+      return {
+        ok: true,
+        text: '本章目标：回到河埠。\n关键场景：铜门夜探。',
+        traceId: 'trace-1',
+        ...confirmedReport(input.context),
+      };
     },
     async streamGeneration(input) {
       captured.push({
@@ -79,6 +90,7 @@ function makeGateway() {
         text: '第二个方向更稳，但揭晓留到下一章。',
         traceId: 'trace-2',
         completed: true,
+        ...confirmedReport(input.context),
       };
     },
   };
@@ -1435,8 +1447,8 @@ describe('正文生成前的来源复核', () => {
 
 describe('手动勾选角色卡', () => {
   const cards = [
-    { id: 'c1', title: '周鸣', content: '周鸣：祠堂守夜人', personaId: 'p1' },
-    { id: 'c2', title: '沈砚', content: '沈砚：旧仓库出身', personaId: 'p2' },
+    { id: 'c1', title: '周鸣', content: '周鸣：祠堂守夜人' },
+    { id: 'c2', title: '沈砚', content: '沈砚：旧仓库出身' },
   ];
 
   it('讨论与整理大纲都带入勾选卡片，并各自回报实际带入结果', async () => {
@@ -1478,7 +1490,7 @@ describe('手动勾选角色卡', () => {
     assert.match(organize.captured[0]!.prompt, /周鸣：祠堂守夜人/);
     assert.ok(!organize.captured[0]!.prompt.includes('沈砚：旧仓库出身'));
     assert.deepEqual(
-      result.personaCards.map((item) => [item.cardId, item.status]),
+      (result.personaCards ?? []).map((item) => [item.cardId, item.status]),
       [['c1', 'included']]
     );
   });
@@ -1518,7 +1530,7 @@ describe('手动勾选角色卡', () => {
     });
     assert.match(first.captured[0]!.prompt, /祠堂守夜人/);
 
-    current = [{ id: 'c1', title: '周鸣', content: '周鸣：已离开祠堂', personaId: 'p1' }];
+    current = [{ id: 'c1', title: '周鸣', content: '周鸣：已离开祠堂' }];
     const second = makeGateway();
     await new NextChapterDiscussionService(port, second.gateway).streamDiscussion({
       projectId: 'p1',
@@ -1534,9 +1546,7 @@ describe('手动勾选角色卡', () => {
 
   it('卡片不可用时报告不可用且不泄露名称，超预算时按节选带入', async () => {
     const { port } = makePorts({
-      getPersonaCardsByIds: () => [
-        { id: 'c1', title: '周鸣', content: '周'.repeat(2_000), personaId: 'p1' },
-      ],
+      getPersonaCardsByIds: () => [{ id: 'c1', title: '周鸣', content: '周'.repeat(2_000) }],
     });
     const { gateway, captured } = makeGateway();
     const { sse, events } = fakeSse();
@@ -1562,5 +1572,338 @@ describe('手动勾选角色卡', () => {
     assert.equal(report[1]?.status, 'excluded');
     assert.equal(report[1]?.reason, 'unavailable');
     assert.equal(report[1]?.title, undefined);
+  });
+
+  it('同一人物的两张不同卡片都要带入，不得按人物或标题去重', async () => {
+    const samePersona = [
+      { id: 'c1', title: '周鸣', content: '周鸣：祠堂守夜人' },
+      { id: 'c3', title: '周鸣', content: '周鸣：少年时随父迁居河埠' },
+    ];
+    const { port } = makePorts({ getPersonaCardsByIds: () => samePersona });
+    const { gateway, captured } = makeGateway();
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '周鸣接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1', 'c3'],
+      sse,
+    });
+    assert.match(captured[0]!.prompt, /祠堂守夜人[\s\S]*少年时随父迁居河埠/);
+    assert.deepEqual(
+      (
+        events.find((event) => event.event === 'end')?.personaCards as Array<{ cardId: string }>
+      ).map((item) => item.cardId),
+      ['c1', 'c3']
+    );
+  });
+
+  it('请求上下文携带待确认报告与当前项目的角色卡标识', async () => {
+    const { port } = makePorts({
+      getPersonaCardsByIds: () => cards,
+      listPersonaCardOptions: () => [
+        { id: 'c1', title: '周鸣' },
+        { id: 'c2', title: '沈砚' },
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他们接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse: fakeSse().sse,
+    });
+    const context = captured[0]!.context;
+    assert.deepEqual(
+      (context.discussionPersonaCardReport as Array<{ cardId: string; status: string }>).map(
+        (item) => [item.cardId, item.status]
+      ),
+      [['c1', 'included']]
+    );
+    // 编排器据此把角色卡从通用检索证据里排除，旧索引与旧上下文都不得再带入卡正文。
+    assert.deepEqual(context.discussionPersonaCardDocumentIds, ['c1', 'c2']);
+
+    const withoutOptions = makePorts({ getPersonaCardsByIds: () => cards });
+    const second = makeGateway();
+    await new NextChapterDiscussionService(withoutOptions.port, second.gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他们接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse: fakeSse().sse,
+    });
+    assert.equal('discussionPersonaCardDocumentIds' in second.captured[0]!.context, false);
+  });
+
+  it('生成链路未确认时不回报任何带入结果', async () => {
+    const { port } = makePorts({ getPersonaCardsByIds: () => cards });
+    const failing = {
+      async generateText() {
+        return { ok: false, text: '', traceId: 't-fail', errorMessage: '编排器连接失败' };
+      },
+      async streamGeneration(input: { callbacks: { onError?: (message: string) => void } }) {
+        input.callbacks.onError?.('编排器连接失败');
+        return { ok: false, text: '', traceId: 't-fail', errorMessage: '编排器连接失败' };
+      },
+    };
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, failing).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他们接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse,
+    });
+    const end = events.find((event) => event.event === 'end');
+    assert.equal(end?.completed, false);
+    // 模型调用 0 次时界面必须按「暂无结果」处理，不能显示完整带入。
+    assert.equal('personaCards' in (end ?? {}), false);
+
+    await assert.rejects(
+      () =>
+        new NextChapterDiscussionService(port, failing).organizeOutline({
+          projectId: 'p1',
+          userId: 'u1',
+          question: '整理成章节大纲',
+          targetChapterNo: 4,
+          personaCardIds: ['c1'],
+        }),
+      /整理章节大纲失败|编排器连接失败/
+    );
+  });
+
+  it('生成成功但编排器未回传报告时同样不回报', async () => {
+    const { port } = makePorts({ getPersonaCardsByIds: () => cards });
+    const silent = {
+      async generateText() {
+        return { ok: true, text: '本章目标：回到河埠', traceId: 't-silent' };
+      },
+      async streamGeneration(input: { callbacks: { onContent?: (piece: string) => void } }) {
+        input.callbacks.onContent?.('回答');
+        return { ok: true, text: '回答', traceId: 't-silent', completed: true };
+      },
+    };
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, silent).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他们接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse,
+    });
+    assert.equal('personaCards' in (events.find((event) => event.event === 'end') ?? {}), false);
+  });
+
+  it('选择器数据源经项目鉴权后只返回标识与名称', () => {
+    const { port } = makePorts({
+      listPersonaCardOptions: () => [{ id: 'c1', title: '周鸣' }],
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    assert.deepEqual(service.listPersonaCardOptions('p1', 'u1'), [{ id: 'c1', title: '周鸣' }]);
+
+    const denied = makePorts({
+      checkAccess: () => {
+        throw new Error('FORBIDDEN');
+      },
+      listPersonaCardOptions: () => [{ id: 'c1', title: '周鸣' }],
+    });
+    assert.throws(
+      () =>
+        new NextChapterDiscussionService(denied.port, makeGateway().gateway).listPersonaCardOptions(
+          'p1',
+          'u2'
+        ),
+      /FORBIDDEN/
+    );
+  });
+});
+
+describe('换话题后的指代追问', () => {
+  const KEY_SUMMARY = [
+    '情节：沈砚在仓底收好钥匙。',
+    '人物：沈砚。',
+    '未收线：蓝铜钥匙会在落潮时开启。',
+  ].join('\n');
+  const ZHOU_SUMMARY = [
+    '情节：周鸣在祠堂改口，承认自己撒了谎。',
+    '人物：周鸣（动摇）。',
+    '未收线：周鸣改口的真实原因未明。',
+  ].join('\n');
+
+  function makeSwitchedPorts() {
+    return makePorts({
+      getChapters: () => [
+        chapter(117, KEY_SUMMARY, '仓底正文'),
+        chapter(118, ZHOU_SUMMARY, '祠堂正文'),
+        chapter(119, SUMMARY_119, '回程正文'),
+      ],
+      retrieveDiscussionEntryHits: async (_projectId, query) => {
+        const hits: Array<Record<string, unknown>> = [];
+        if (query.includes('蓝铜') || query.includes('钥匙')) {
+          hits.push({
+            chapterNo: 117,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '蓝铜钥匙会在落潮时开启',
+            fingerprint: chapterSummaryFingerprint(KEY_SUMMARY),
+            score: 0.9,
+          });
+        }
+        if (query.includes('周鸣')) {
+          hits.push({
+            chapterNo: 118,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '周鸣改口的真实原因未明',
+            fingerprint: chapterSummaryFingerprint(ZHOU_SUMMARY),
+            score: 0.85,
+          });
+        }
+        return hits as never;
+      },
+    });
+  }
+
+  const history = [
+    { role: 'user' as const, content: '先看看蓝铜钥匙' },
+    { role: 'assistant' as const, content: '第117章留下了钥匙的线索。' },
+    { role: 'user' as const, content: '先看看第118章，周鸣为什么改口' },
+    { role: 'assistant' as const, content: '周鸣在祠堂承认自己撒了谎。' },
+  ];
+
+  it('话题链只回溯到换话题之前，旧话题的提问落在链外', () => {
+    assert.deepEqual(
+      resolveDiscussionTopicChain({
+        question: '他后来怎么了',
+        previousUserTurns: ['先看看蓝铜钥匙', '先看看第118章，周鸣为什么改口'],
+      }),
+      ['先看看第118章，周鸣为什么改口']
+    );
+    assert.deepEqual(
+      resolveDiscussionTopicChain({
+        question: '他后来怎么了',
+        previousUserTurns: ['先看看第118章，周鸣为什么改口', '那他为什么改口'],
+      }),
+      ['先看看第118章，周鸣为什么改口', '那他为什么改口']
+    );
+    assert.deepEqual(
+      resolveDiscussionTopicChain({ question: '他后来怎么了', previousUserTurns: [] }),
+      []
+    );
+  });
+
+  it('再追问「他后来怎么了」时，旧方向与旧线索都不得复现', async () => {
+    const { port } = makeSwitchedPorts();
+    const discussion = makeGateway();
+    await new NextChapterDiscussionService(port, discussion.gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他后来怎么了',
+      selectedDirection: '先看看蓝铜钥匙',
+      targetChapterNo: 120,
+      history,
+      sse: fakeSse().sse,
+    });
+    const prompt = discussion.captured[0]!.prompt;
+    assert.doesNotMatch(prompt, /【已选方向】/);
+    assert.doesNotMatch(prompt, /【近期章节摘要·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.doesNotMatch(prompt, /【历史线索·已写事实】[\s\S]*蓝铜钥匙/);
+    // 追问仍要围绕当前话题对象（周鸣）取证。
+    assert.match(prompt, /第118章[\s\S]*周鸣改口/);
+
+    const organize = makeGateway();
+    const result = await new NextChapterDiscussionService(port, organize.gateway).organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他后来怎么了',
+      selectedDirection: '先看看蓝铜钥匙',
+      targetChapterNo: 120,
+      history,
+    });
+    assert.doesNotMatch(organize.captured[0]!.prompt, /【选中方向】/);
+    // 整理大纲 Prompt 的对话历史排在材料之后：按第117章的证据原文判断旧线索未回流。
+    assert.doesNotMatch(organize.captured[0]!.prompt, /蓝铜钥匙会在落潮时开启/);
+    assert.doesNotMatch(result.goal, /蓝铜钥匙/);
+  });
+
+  it('话题链内的追问仍可沿用上一轮对象与方向', async () => {
+    const { port } = makeSwitchedPorts();
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他后来怎么了',
+      selectedDirection: '让周鸣在祠堂当众改口',
+      targetChapterNo: 120,
+      history,
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.match(prompt, /【已选方向】[\s\S]*周鸣/);
+    assert.match(prompt, /第118章[\s\S]*周鸣改口/);
+  });
+
+  it('连续多轮指代追问仍回到话题引入轮，当前方向与该章线索不被丢掉', () => {
+    assert.deepEqual(
+      resolveDiscussionTopicChain({
+        question: '他后来怎么了',
+        previousUserTurns: ['先看看第118章，周鸣为什么改口', '那他为什么改口', '后来呢'],
+      }),
+      ['先看看第118章，周鸣为什么改口', '那他为什么改口', '后来呢']
+    );
+  });
+
+  it('多轮追问时，当前方向与话题引入轮的线索仍然带入', async () => {
+    const { port } = makeSwitchedPorts();
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他后来怎么了',
+      selectedDirection: '让周鸣在祠堂当众改口',
+      targetChapterNo: 120,
+      history: [
+        ...history,
+        { role: 'user' as const, content: '那他为什么改口' },
+        { role: 'assistant' as const, content: '他在祠堂里被问住了。' },
+        { role: 'user' as const, content: '后来呢' },
+        { role: 'assistant' as const, content: '他答应第二天给出说法。' },
+      ],
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.match(prompt, /【已选方向】[\s\S]*周鸣/);
+    assert.match(prompt, /第118章[\s\S]*周鸣改口/);
+  });
+
+  it('多轮追问也不能把换话题之前的旧方向与旧线索带回来', async () => {
+    const { port } = makeSwitchedPorts();
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他后来怎么了',
+      selectedDirection: '先看看蓝铜钥匙',
+      targetChapterNo: 120,
+      history: [
+        ...history,
+        { role: 'user' as const, content: '那他为什么改口' },
+        { role: 'assistant' as const, content: '他在祠堂里被问住了。' },
+        { role: 'user' as const, content: '后来呢' },
+        { role: 'assistant' as const, content: '他答应第二天给出说法。' },
+      ],
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.doesNotMatch(prompt, /【已选方向】/);
+    assert.doesNotMatch(prompt, /【近期章节摘要·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.doesNotMatch(prompt, /【历史线索·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.match(prompt, /第118章[\s\S]*周鸣改口/);
   });
 });

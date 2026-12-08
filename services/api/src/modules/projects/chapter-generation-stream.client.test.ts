@@ -146,3 +146,60 @@ test('旧调用兼容：end 不带新增字段时不报错，completed=true / fi
     }
   );
 });
+
+test('角色卡带入报告：只有 end 事件带回才透传，断流与错误都不带回', async () => {
+  const report = [
+    { cardId: 'c1', title: '周鸣', status: 'included', chars: 800 },
+    { cardId: 'c2', status: 'excluded', reason: 'budget', chars: 0 },
+  ];
+  await withSseServer(
+    (res) => {
+      res.write(sse({ event: 'start', traceId: 't6' }));
+      res.write(sse({ event: 'content', data: '回答' }));
+      res.write(sse({ event: 'end', traceId: 't6', completed: true, personaCards: report }));
+      res.end();
+    },
+    async (url) => {
+      const result = await callClient(url);
+      assert.deepEqual(result.personaCards, report);
+    }
+  );
+
+  await withSseServer(
+    (res) => {
+      res.write(sse({ event: 'start', traceId: 't7' }));
+      res.write(sse({ event: 'content', data: '半截回答' }));
+      res.end();
+    },
+    async (url) => {
+      const result = await callClient(url);
+      assert.equal(result.personaCards, undefined);
+    }
+  );
+
+  await withSseServer(
+    (res) => {
+      res.write(sse({ event: 'start', traceId: 't8' }));
+      res.write(sse({ event: 'error', data: '模型调用失败' }));
+      res.end();
+    },
+    async (url) => {
+      const result = await callClient(url);
+      assert.equal(result.personaCards, undefined);
+      assert.match(result.errorMessage ?? '', /模型调用失败/);
+    }
+  );
+
+  await withSseServer(
+    (res) => {
+      res.write(sse({ event: 'content', data: '回答' }));
+      res.write(sse({ event: 'end', traceId: 't9', completed: true, personaCards: [] }));
+      res.end();
+    },
+    async (url) => {
+      const result = await callClient(url);
+      // 空报告表示确认未带入，不能在透传时丢掉。
+      assert.deepEqual(result.personaCards, []);
+    }
+  );
+});

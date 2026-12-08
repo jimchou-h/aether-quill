@@ -590,6 +590,11 @@ export async function retrieveKnowledgeForDraft(
     enrichFullDocuments?: boolean;
     /** 命中角色卡的 chunk 不进入普通证据（讨论类任务只用作者勾选的卡片）。 */
     excludePersonaCardDocs?: boolean;
+    /**
+     * 权威角色卡文档标识：文档被改成角色卡而旧索引仍是普通类型时，
+     * 仅靠 chunk 元数据识别不到，必须按标识排除。
+     */
+    excludePersonaCardDocumentIds?: string[];
   }
 ): Promise<KnowledgeRetrievalResult> {
   const trimmed = query.trim();
@@ -610,8 +615,17 @@ export async function retrieveKnowledgeForDraft(
     ...(embedOpt !== undefined ? { embeddingQuery: embedOpt } : {}),
   });
   const rerankedAll = reranker.rerank(trimmed, retrieved, topN);
+  const excludedDocumentIds = new Set(
+    (options?.excludePersonaCardDocumentIds ?? [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean)
+  );
   const reranked = options?.excludePersonaCardDocs
-    ? rerankedAll.filter((chunk) => !isPersonaCardChunk(chunk))
+    ? rerankedAll.filter(
+        (chunk) =>
+          !isPersonaCardChunk(chunk) &&
+          !excludedDocumentIds.has(String(chunk.documentId ?? '').trim())
+      )
     : rerankedAll;
 
   const shouldEnrich = options?.enrichFullDocuments !== false && Boolean(options?.apiBaseUrl);

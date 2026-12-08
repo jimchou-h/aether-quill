@@ -1141,11 +1141,20 @@ export class ProjectsService implements OnModuleInit {
       }));
   }
 
+  /** 讨论角色卡选择器：只返回当前项目的角色卡标识与名称，不返回内容。 */
+  listPersonaCardOptions(projectId: string): Array<{ id: string; title: string }> {
+    this.getProjectOrThrow(projectId);
+    return this.documentsService
+      .findAll(projectId)
+      .filter((doc) => doc.docType === 'persona_card')
+      .map((doc) => ({ id: doc.id, title: doc.title }));
+  }
+
   /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
   getPersonaCardsByIds(
     projectId: string,
     cardIds: string[]
-  ): Array<{ id: string; title: string; content: string; personaId: string | null }> {
+  ): Array<{ id: string; title: string; content: string }> {
     this.getProjectOrThrow(projectId);
     const wanted = new Set(cardIds);
     if (wanted.size === 0) {
@@ -1158,7 +1167,6 @@ export class ProjectsService implements OnModuleInit {
         id: doc.id,
         title: doc.title,
         content: doc.content,
-        personaId: doc.personaId ?? null,
       }));
   }
 

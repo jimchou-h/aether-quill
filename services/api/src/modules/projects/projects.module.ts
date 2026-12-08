@@ -174,6 +174,7 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
             projects.getWorkbenchDiscussionState(projectId, chapterNo),
           getPersonaCardsByIds: (projectId, cardIds) =>
             projects.getPersonaCardsByIds(projectId, cardIds),
+          listPersonaCardOptions: (projectId) => projects.listPersonaCardOptions(projectId),
           retrieveDiscussionEntryHits: (projectId, query, opts) =>
             projects.retrieveDiscussionEntryHits(projectId, query, opts),
           resolveProjectSystemPromptText: (projectId) =>

@@ -108,6 +108,7 @@ it('normalizeNextChapterDiscussionRecord keeps author edited outline', () => {
       selectedDirection: '',
       outlineDraft: 'AI 原稿',
       editedOutline: '作者手改',
+      outlineGoal: '让周鸣当众改口',
       evidenceRefs: [],
       updatedAt: '2026-12-08T00:00:00.000Z',
     },
@@ -115,6 +116,28 @@ it('normalizeNextChapterDiscussionRecord keeps author edited outline', () => {
   );
   assert.equal(record?.editedOutline, '作者手改');
   assert.equal(record?.outlineDraft, 'AI 原稿');
+  assert.equal(record?.outlineGoal, '让周鸣当众改口');
+});
+
+it('旧存档没有目标字段时归一化为空串，非字符串目标同样丢弃', () => {
+  const legacy = normalizeNextChapterDiscussionRecord(
+    { messages: [], selectedDirection: '', outlineDraft: '', evidenceRefs: [], updatedAt: '' },
+    'u:p:2'
+  );
+  assert.equal(legacy?.outlineGoal, '');
+
+  const bogus = normalizeNextChapterDiscussionRecord(
+    {
+      messages: [],
+      selectedDirection: '',
+      outlineDraft: '',
+      outlineGoal: { text: 'x' },
+      evidenceRefs: [],
+      updatedAt: '',
+    },
+    'u:p:2'
+  );
+  assert.equal(bogus?.outlineGoal, '');
 });
 
 describe('角色卡勾选与带入报告的存档', () => {

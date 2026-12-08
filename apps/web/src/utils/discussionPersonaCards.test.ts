@@ -46,6 +46,13 @@ describe('角色卡带入报告', () => {
     ]);
   });
 
+  it('服务端已废弃的 duplicate 原因不再被接受', () => {
+    const report = normalizePersonaCardReport([
+      { cardId: 'c1', status: 'excluded', reason: 'duplicate', chars: 0 },
+    ]);
+    assert.equal(report?.[0]?.reason, undefined);
+  });
+
   it('空报告与未知报告文案不同', () => {
     assert.equal(formatPersonaCardReport([]), '本次未带入角色卡');
     assert.equal(formatPersonaCardReport(undefined), '暂无结果');
@@ -62,20 +69,29 @@ describe('角色卡带入报告', () => {
 });
 
 describe('角色卡选项', () => {
-  it('只返回角色卡的标识与名称', () => {
+  it('只取已鉴权接口返回的标识与名称', () => {
     const options = listPersonaCardOptions({
-      data: [
-        { id: 'c1', title: '周鸣', docType: 'persona_card', content: '正文内容' },
+      cards: [
+        { id: 'c1', title: '周鸣', content: '正文内容' },
         { id: 'c2', title: '世界观', docType: 'world_setting' },
-        { id: '', title: '空标识', docType: 'persona_card' },
+        { id: '', title: '空标识' },
       ],
     });
-    assert.deepEqual(options, [{ id: 'c1', title: '周鸣' }]);
+    assert.deepEqual(options, [
+      { id: 'c1', title: '周鸣' },
+      { id: 'c2', title: '世界观' },
+    ]);
   });
 
   it('名称缺失时使用占位名称', () => {
-    assert.deepEqual(listPersonaCardOptions([{ id: 'c1', docType: 'persona_card' }]), [
+    assert.deepEqual(listPersonaCardOptions({ cards: [{ id: 'c1' }] }), [
       { id: 'c1', title: '未命名角色卡' },
     ]);
+  });
+
+  it('响应不是对象或没有 cards 时返回空列表', () => {
+    assert.deepEqual(listPersonaCardOptions(undefined), []);
+    assert.deepEqual(listPersonaCardOptions({}), []);
+    assert.deepEqual(listPersonaCardOptions({ cards: 'nope' }), []);
   });
 });

@@ -13,8 +13,11 @@ post:
     card. Each `data:` line is JSON with `event` of `start` | `content` | `end` | `error`;
     `end.completed=false` marks an incomplete reply that the client must show as retryable rather
     than a finished answer. `end.personaCards` reports which selected cards actually entered the
-    final model request (included / partial / excluded with reason); a missing report means the
-    client cannot confirm injection.
+    final model request (included / partial / excluded with reason), and is present only after the
+    generation chain confirms a successful model call; a missing report means the client cannot
+    confirm injection and must show "暂无结果" instead of asserting that cards were injected.
+    Persona cards are also excluded from general retrieval by identifier, so a document that was
+    just converted into a persona card cannot re-enter through a stale index.
   security:
     - BearerAuth: []
   parameters:

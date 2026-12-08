@@ -62,6 +62,14 @@ export async function streamPipelineGeneration(input: {
   completed?: boolean;
   /** 供应商结束原因（stop / length / content_filter …）；断流时为 null。 */
   finishReason?: string | null;
+  /** 上游在模型调用成功结束后回传的角色卡带入报告；缺省表示无法确认。 */
+  personaCards?: Array<{
+    cardId: string;
+    title?: string;
+    status: 'included' | 'partial' | 'excluded';
+    reason?: 'budget' | 'unavailable';
+    chars: number;
+  }>;
 }> {
   if (input.signal?.aborted) {
     return { ok: false, text: '', traceId: '', errorMessage: 'aborted', aborted: true };
@@ -102,6 +110,15 @@ export async function streamPipelineGeneration(input: {
   let retrievedEvidence = '';
   let completed = false;
   let finishReason: string | null = null;
+  let personaCards:
+    | Array<{
+        cardId: string;
+        title?: string;
+        status: 'included' | 'partial' | 'excluded';
+        reason?: 'budget' | 'unavailable';
+        chars: number;
+      }>
+    | undefined;
 
   await new Promise<void>((resolve, reject) => {
     const stream = response.data as NodeJS.ReadableStream;
@@ -161,6 +178,7 @@ export async function streamPipelineGeneration(input: {
           retrievedEvidence?: string;
           completed?: boolean;
           finishReason?: string | null;
+          personaCards?: unknown;
         };
         try {
           event = JSON.parse(dataPart);
@@ -197,6 +215,9 @@ export async function streamPipelineGeneration(input: {
             if (typeof event.finishReason === 'string' || event.finishReason === null) {
               finishReason = event.finishReason;
             }
+            if (Array.isArray(event.personaCards)) {
+              personaCards = event.personaCards as NonNullable<typeof personaCards>;
+            }
             break;
         }
       }
@@ -222,12 +243,22 @@ export async function streamPipelineGeneration(input: {
       aborted: true,
       completed,
       finishReason,
+      ...(personaCards ? { personaCards } : {}),
     };
   }
 
   const text = accumulated.trim();
   if (errorMessage) {
-    return { ok: false, text, traceId, errorMessage, retrievedEvidence, completed, finishReason };
+    return {
+      ok: false,
+      text,
+      traceId,
+      errorMessage,
+      retrievedEvidence,
+      completed,
+      finishReason,
+      ...(personaCards ? { personaCards } : {}),
+    };
   }
   if (!text) {
     return {
@@ -238,9 +269,18 @@ export async function streamPipelineGeneration(input: {
       retrievedEvidence,
       completed,
       finishReason,
+      ...(personaCards ? { personaCards } : {}),
     };
   }
-  return { ok: true, text, traceId, retrievedEvidence, completed, finishReason };
+  return {
+    ok: true,
+    text,
+    traceId,
+    retrievedEvidence,
+    completed,
+    finishReason,
+    ...(personaCards ? { personaCards } : {}),
+  };
 }
 
 export async function generatePipelinePlainText(input: {
