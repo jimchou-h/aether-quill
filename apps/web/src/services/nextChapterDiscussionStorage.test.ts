@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  createNextChapterDiscussionIdbStorage,
   nextChapterDiscussionSessionKey,
   normalizeNextChapterDiscussionRecord,
   trimDiscussionMessages,
@@ -49,6 +50,25 @@ describe('下一章讨论本地会话', () => {
     assert.equal(record.messages[1]?.incomplete, true);
     assert.equal(record.outlineDraft, '本章目标');
     assert.equal(record.evidenceRefs.length, 1);
+  });
+
+  it('查无记录返回 null，读取失败向上抛出以便界面重试', async () => {
+    const noop = async () => undefined;
+    const empty = createNextChapterDiscussionIdbStorage(async () => ({
+      get: async () => undefined,
+      put: noop,
+      delete: noop,
+    }));
+    assert.equal(await empty.load('u1:p1:4'), null);
+
+    const broken = createNextChapterDiscussionIdbStorage(async () => ({
+      get: async () => {
+        throw new Error('INDEXEDDB_DENIED');
+      },
+      put: noop,
+      delete: noop,
+    }));
+    await assert.rejects(() => broken.load('u1:p1:4'), /INDEXEDDB_DENIED/);
   });
 
   it('只保留最近有限条消息', () => {

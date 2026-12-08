@@ -167,6 +167,7 @@ import {
   type NextChapterDiscussionSessionRecord,
 } from '../../services/nextChapterDiscussionStorage';
 import {
+  canApplyDiscussionRestore,
   isDiscussionWriteReady,
   shouldPersistDiscussionSnapshot,
   type DiscussionSessionStatus,
@@ -262,7 +263,8 @@ async function restoreSession(
   sessionStatus.value = 'loading';
   try {
     const restored = await storage.load(savedKey);
-    if (token !== restoreToken || detached || restored?.key !== savedKey) {
+    // 没有存档是正常空会话，必须继续开放写入；读取失败会走 catch。
+    if (token !== restoreToken || detached || !canApplyDiscussionRestore(restored?.key, savedKey)) {
       return;
     }
     chat.hydrate({

@@ -87,29 +87,29 @@ export function normalizeNextChapterDiscussionRecord(
   };
 }
 
-export function createNextChapterDiscussionIdbStorage(): NextChapterDiscussionStorage {
-  let dbPromise: Promise<IDBPDatabase> | null = null;
-  const openDatabase = () => {
-    dbPromise ??= openDB(NEXT_CHAPTER_DISCUSSION_DB_NAME, NEXT_CHAPTER_DISCUSSION_DB_VERSION, {
+export function createNextChapterDiscussionIdbStorage(
+  open: () => Promise<Pick<IDBPDatabase, 'get' | 'put' | 'delete'>> = () =>
+    openDB(NEXT_CHAPTER_DISCUSSION_DB_NAME, NEXT_CHAPTER_DISCUSSION_DB_VERSION, {
       upgrade(db) {
         if (!db.objectStoreNames.contains(NEXT_CHAPTER_DISCUSSION_STORE)) {
           db.createObjectStore(NEXT_CHAPTER_DISCUSSION_STORE, { keyPath: 'key' });
         }
       },
-    });
+    })
+): NextChapterDiscussionStorage {
+  let dbPromise: Promise<Pick<IDBPDatabase, 'get' | 'put' | 'delete'>> | null = null;
+  const openDatabase = () => {
+    dbPromise ??= open();
     return dbPromise;
   };
 
   return {
+    // 查无记录返回 null；打开或读取失败必须抛出，界面才能区分空会话与读取失败。
     async load(key) {
-      try {
-        return normalizeNextChapterDiscussionRecord(
-          await (await openDatabase()).get(NEXT_CHAPTER_DISCUSSION_STORE, key),
-          key
-        );
-      } catch {
-        return null;
-      }
+      return normalizeNextChapterDiscussionRecord(
+        await (await openDatabase()).get(NEXT_CHAPTER_DISCUSSION_STORE, key),
+        key
+      );
     },
     async save(record) {
       try {

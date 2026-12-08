@@ -383,6 +383,65 @@ describe('讨论材料', () => {
     assert.match(prompt, /第16章[\s\S]*周鸣改口/);
   });
 
+  it('换话题后，已选方向也不得按普通措辞把旧线索带回 Prompt', async () => {
+    const KEY_SUMMARY = [
+      '情节：沈砚在仓底收好钥匙。',
+      '人物：沈砚。',
+      '未收线：蓝铜钥匙会在落潮时开启。',
+    ].join('\n');
+    const ZHOU_SUMMARY = [
+      '情节：周鸣在祠堂改口，承认自己撒了谎。',
+      '人物：周鸣（动摇）。',
+      '未收线：周鸣改口的真实原因未明。',
+    ].join('\n');
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(117, KEY_SUMMARY, '仓底正文'),
+        chapter(118, ZHOU_SUMMARY, '祠堂正文'),
+        chapter(119, SUMMARY_119, '回程正文'),
+      ],
+      retrieveDiscussionEntryHits: async (_projectId, query) => {
+        const hits: Array<Record<string, unknown>> = [];
+        if (query.includes('蓝铜') || query.includes('钥匙')) {
+          hits.push({
+            chapterNo: 117,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '蓝铜钥匙会在落潮时开启',
+            fingerprint: chapterSummaryFingerprint(KEY_SUMMARY),
+            score: 0.9,
+          });
+        }
+        if (query.includes('周鸣')) {
+          hits.push({
+            chapterNo: 118,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '周鸣改口的真实原因未明',
+            fingerprint: chapterSummaryFingerprint(ZHOU_SUMMARY),
+            score: 0.85,
+          });
+        }
+        return hits as never;
+      },
+    });
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '先看看第118章，周鸣为什么改口',
+      selectedDirection: '先看看蓝铜钥匙',
+      targetChapterNo: 120,
+      history: [{ role: 'user', content: '先看看蓝铜钥匙' }],
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.doesNotMatch(prompt, /【近期章节摘要·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.doesNotMatch(prompt, /【历史线索·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.doesNotMatch(prompt, /【作者点名的前文·已写事实】[\s\S]*蓝铜钥匙/);
+    assert.match(prompt, /第118章[\s\S]*周鸣改口/);
+  });
+
   it('过期旧章先过滤再按章计数，不挤掉有效候选', async () => {
     const KEY_SUMMARY = [
       '情节：沈砚在仓底收好钥匙。',

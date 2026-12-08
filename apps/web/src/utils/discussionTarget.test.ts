@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildDiscussionTargetChangeNotice,
+  canApplyDiscussionRestore,
   isDiscussionTargetReady,
   isDiscussionTargetResponseCurrent,
   isDiscussionWriteReady,
@@ -107,6 +108,13 @@ describe('下一章讨论目标章', () => {
       isDiscussionTargetResponseCurrent({ ...base, currentUserId: 'u2', open: true }),
       false
     );
+  });
+
+  it('查无存档可按空会话继续，只有取到其它键的记录才丢弃', () => {
+    assert.equal(canApplyDiscussionRestore(null, 'u1:p1:4'), true);
+    assert.equal(canApplyDiscussionRestore(undefined, 'u1:p1:4'), true);
+    assert.equal(canApplyDiscussionRestore('u1:p1:4', 'u1:p1:4'), true);
+    assert.equal(canApplyDiscussionRestore('u1:p1:3', 'u1:p1:4'), false);
   });
 
   it('目标章确认后仍要等旧会话读取完成才开放写入', () => {

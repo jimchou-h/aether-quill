@@ -497,9 +497,6 @@ export class NextChapterDiscussionService {
         )
       );
     const direction = String(input.selectedDirection ?? '').trim();
-    const directionRelevant =
-      Boolean(direction) &&
-      [...questionTokens].some((token) => token.length >= 2 && direction.includes(token));
     const previousUserTurns = (input.history ?? [])
       .filter((message) => message.role === 'user')
       .map((message) => message.content)
@@ -515,6 +512,11 @@ export class NextChapterDiscussionService {
       );
     const currentTopicTokens = substantiveTokens([input.question]);
     const previousTopicTokens = substantiveTokens(previousUserTurns);
+    // 已选方向也只按实质话题词参与检索：普通措辞重合不能把上轮方向带回本轮。
+    const directionTopicTokens = substantiveTokens(direction ? [direction] : []);
+    const directionRelevant = [...currentTopicTokens].some((token) =>
+      directionTopicTokens.has(token)
+    );
     const explicitTopicSwitch =
       previousUserTurns.length > 0 &&
       !reuseTopic &&

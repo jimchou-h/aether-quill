@@ -80,6 +80,14 @@ export function isDiscussionTargetResponseCurrent(input: {
 
 export type DiscussionSessionStatus = 'idle' | 'loading' | 'ready' | 'error';
 
+/** 查无记录（null/undefined）是合法空会话；只有取到其它 key 的记录才丢弃。 */
+export function canApplyDiscussionRestore(
+  restoredKey: string | null | undefined,
+  savedKey: string
+): boolean {
+  return !restoredKey || restoredKey === savedKey;
+}
+
 /**
  * 发送、整理与采纳必须同时满足：目标章已由服务端确认，且本地旧会话已读取完成。
  * 账号未知时读取不会开始，状态保持 loading，因此写入始终被挡住。
