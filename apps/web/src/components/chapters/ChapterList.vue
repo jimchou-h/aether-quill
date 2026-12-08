@@ -4,6 +4,12 @@ import type { ChapterItem, ChapterStructuredInfo } from '../../services/api';
 import { isPersonaKeywordSupplement } from '../../utils/structured-matching';
 import { formatChapterTabTitle } from '../../utils/chapterTabLabel';
 import { chapterLockActionLabel } from '../../utils/chapterLock';
+import {
+  chapterSummaryVersion,
+  isValidChapterSummaryForm,
+  parseChapterSummaryForm,
+  type ChapterSummaryForm,
+} from '../../utils/chapterSummaryForm';
 
 const props = defineProps<{
   chapters: ChapterItem[];
@@ -15,6 +21,9 @@ const props = defineProps<{
   savingChapterNo: number | null;
   parsingStructuredChapterNo: number | null;
   lockingChapterNo: number | null;
+  summarySavingChapterNo?: number | null;
+  summaryEditingChapterNo?: number | null;
+  summaryFormError?: string;
 }>();
 
 const emit = defineEmits<{
@@ -27,6 +36,17 @@ const emit = defineEmits<{
   parseStructured: [chapterNo: number];
   delete: [chapterNo: number];
   toggleLock: [chapterNo: number];
+  saveSummary: [
+    payload: {
+      chapterNo: number;
+      plot: string;
+      characters: string;
+      openThreads: string;
+      token: number;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    },
+  ];
 }>();
 
 const showDeleteConfirm = ref(false);
@@ -56,6 +76,15 @@ const editContent = ref('');
 const localError = ref('');
 const showMoreActions = ref(false);
 
+const summaryEditing = ref(false);
+/** 表单实际归属的章号；切换章节后不允许再用旧的 A 章内容保存到 B 章。 */
+const summaryFormChapterNo = ref<number | null>(null);
+const summaryForm = ref<ChapterSummaryForm>({ plot: '', characters: '', openThreads: '' });
+/** 打开表单时锁定的摘要版本；提交时不再读取可能已被刷新的章节数据。 */
+const summaryFormVersion = ref('');
+const summaryFormChapterUpdatedAt = ref('');
+let summarySaveToken = 0;
+
 const searchQuery = ref('');
 const jumpToChapterNo = ref('');
 const chapterTabsRef = ref<HTMLElement | null>(null);
@@ -84,6 +113,9 @@ function formatTime(value: string) {
 }
 
 function summarySourceText(source?: ChapterItem['summarySource']) {
+  if (source === 'manual') {
+    return '人工摘要';
+  }
   if (source === 'llm') {
     return '语义摘要';
   }
@@ -160,6 +192,90 @@ function handleSave(chapterNo: number) {
   localError.value = '';
   emit('save', { chapterNo, title, content });
 }
+
+async function startEditSummary() {
+  if (!selectedChapter.value) {
+    return;
+  }
+  const openedChapter = selectedChapter.value;
+  summaryForm.value = parseChapterSummaryForm(openedChapter.summary);
+  summaryFormVersion.value = (await chapterSummaryVersion(openedChapter.summary)) ?? '';
+  summaryFormChapterUpdatedAt.value = openedChapter.updatedAt ?? '';
+  summaryEditing.value = true;
+  summaryFormChapterNo.value = openedChapter.chapterNo;
+}
+
+function cancelEditSummary() {
+  summaryEditing.value = false;
+  summaryFormChapterNo.value = null;
+  summaryFormVersion.value = '';
+  summaryFormChapterUpdatedAt.value = '';
+  summaryForm.value = { plot: '', characters: '', openThreads: '' };
+}
+
+async function saveSummary() {
+  const editingNo = summaryFormChapterNo.value;
+  if (editingNo == null) {
+    return;
+  }
+  const editingChapter = props.chapters.find((chapter) => chapter.chapterNo === editingNo);
+  if (
+    !editingChapter ||
+    !summaryFormVersion.value ||
+    !isValidChapterSummaryForm(summaryForm.value)
+  ) {
+    localError.value = '请填写完整的情节、人物与未收线';
+    return;
+  }
+  if (editingNo !== props.selectedChapterNo) {
+    localError.value = '摘要已切换到其他章节，请重新打开要编辑的章节';
+    cancelEditSummary();
+    return;
+  }
+  localError.value = '';
+  summarySaveToken += 1;
+  emit('saveSummary', {
+    chapterNo: editingNo,
+    plot: summaryForm.value.plot.trim(),
+    characters: summaryForm.value.characters.trim(),
+    openThreads: summaryForm.value.openThreads.trim(),
+    token: summarySaveToken,
+    expectedVersion: summaryFormVersion.value,
+    expectedChapterUpdatedAt: summaryFormChapterUpdatedAt.value,
+  });
+}
+
+watch(
+  () => props.selectedChapterNo,
+  (nextChapterNo) => {
+    if (summaryEditing.value && summaryFormChapterNo.value !== nextChapterNo) {
+      cancelEditSummary();
+      localError.value = '已切换章节，未保存的摘要修改已丢弃';
+    }
+  }
+);
+
+watch(
+  () => props.summaryEditingChapterNo,
+  (value) => {
+    if (value && value === selectedChapter.value?.chapterNo && !summaryEditing.value) {
+      void startEditSummary();
+    }
+  }
+);
+
+watch(
+  () => props.summarySavingChapterNo,
+  (value, previous) => {
+    if (
+      previous === selectedChapter.value?.chapterNo &&
+      value === null &&
+      !props.summaryFormError
+    ) {
+      cancelEditSummary();
+    }
+  }
+);
 
 function handleJumpToChapter() {
   const chapterNo = parseInt(jumpToChapterNo.value, 10);
@@ -504,11 +620,67 @@ defineExpose({ clearEditing, getPendingEdit });
         </header>
 
         <section class="chapter-section">
-          <h5 class="section-title">摘要</h5>
-          <p class="summary-text">{{ selectedChapter.summary || '暂无摘要' }}</p>
-          <p v-if="selectedChapter.summaryUpdatedAt" class="summary-meta">
-            摘要更新于 {{ formatTime(selectedChapter.summaryUpdatedAt) }}
-          </p>
+          <div class="summary-heading">
+            <h5 class="section-title">摘要</h5>
+            <button
+              type="button"
+              class="aq-btn aq-btn-ghost summary-edit-trigger"
+              data-testid="summary-edit"
+              @click="startEditSummary"
+            >
+              编辑摘要
+            </button>
+          </div>
+          <div v-if="summaryEditing" class="summary-editor">
+            <div class="aq-field-group">
+              <label class="aq-field-label" for="summary-plot-field">情节</label>
+              <input
+                id="summary-plot-field"
+                v-model="summaryForm.plot"
+                class="aq-field-input"
+                data-testid="summary-plot"
+              />
+            </div>
+            <div class="aq-field-group">
+              <label class="aq-field-label" for="summary-characters-field">人物</label>
+              <input
+                id="summary-characters-field"
+                v-model="summaryForm.characters"
+                class="aq-field-input"
+                data-testid="summary-characters"
+              />
+            </div>
+            <div class="aq-field-group">
+              <label class="aq-field-label" for="summary-threads-field">伏笔</label>
+              <input
+                id="summary-threads-field"
+                v-model="summaryForm.openThreads"
+                class="aq-field-input"
+                data-testid="summary-open-threads"
+              />
+            </div>
+            <p v-if="summaryFormError" class="summary-error" role="alert">{{ summaryFormError }}</p>
+            <div class="summary-actions">
+              <button type="button" class="aq-btn aq-btn-ghost" @click="cancelEditSummary">
+                取消
+              </button>
+              <button
+                type="button"
+                class="aq-btn aq-btn-primary"
+                data-testid="summary-save"
+                :disabled="props.summarySavingChapterNo === selectedChapter.chapterNo"
+                @click="saveSummary"
+              >
+                保存摘要
+              </button>
+            </div>
+          </div>
+          <template v-else>
+            <p class="summary-text">{{ selectedChapter.summary || '暂无摘要' }}</p>
+            <p v-if="selectedChapter.summaryUpdatedAt" class="summary-meta">
+              摘要更新于 {{ formatTime(selectedChapter.summaryUpdatedAt) }}
+            </p>
+          </template>
         </section>
 
         <section
@@ -1187,5 +1359,52 @@ defineExpose({ clearEditing, getPendingEdit });
 
 .modal-delete {
   padding: 0.5rem 1rem;
+}
+
+.summary-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.4rem;
+}
+
+.summary-edit-trigger {
+  font-size: 0.78rem;
+}
+
+.summary-editor {
+  display: flex;
+  flex-direction: column;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm, 8px);
+  background: var(--aq-surface-muted);
+}
+
+.summary-editor .aq-field-group {
+  margin-bottom: 0.7rem;
+}
+
+.summary-editor .aq-field-group:last-of-type {
+  margin-bottom: 0;
+}
+
+.summary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--aq-border);
+}
+
+.summary-error {
+  margin: 0.3rem 0 0;
+  padding-left: 0.6rem;
+  border-left: 3px solid var(--aq-danger);
+  color: var(--aq-danger);
+  font-size: 0.8rem;
 }
 </style>

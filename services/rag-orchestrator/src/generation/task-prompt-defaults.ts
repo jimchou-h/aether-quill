@@ -165,6 +165,20 @@ export const WAREHOUSE_TASK_PROMPT_DEFAULTS: Record<string, string> = {
     '5) 需要删除该段文字时 replacement 返回空字符串；禁止输出占位语、解释或标点注释；',
     '6) 严格输出合法 JSON，不要输出任何 JSON 之外的文字。',
   ].join('\n'),
+  'chapter.writing-style.extract': [
+    '你是一位资深小说编辑，正在从作者选定的已保存章节中提炼可复用的本书文风偏好。',
+    'ONLY：输出严格 JSON；禁止输出正文、解释或 Markdown 代码块。',
+    '输出结构：{"suggestions":[{"action":"add|replace|merge|evidence","baseEntryId":"非增补时必填","text":"可执行的写法要求","scope":"book|scene|pov|character","sceneType":"dialogue|action|intimate|atmosphere","pov":"叙述视角","characterId":"可选稳定角色 id","characterName":"角色名","exception":"可选保留情形","reason":"为何值得沿用","confidence":"high|low","evidence":{"chapterNo":1,"paragraph":3,"quote":"逐字引文","observation":"引文说明了什么"}}]}',
+    '硬约束：',
+    '1) 只依据【选定章节】原文与【当前指南】判断，不得引入章节之外的情节、人物或写作偏好；',
+    '2) 每条建议必须带 chapterNo、paragraph 与逐字连续 quote；paragraph 是【章节原文】中 [n] 的 n；',
+    '3) 同一句在章节中出现多次时，必须用 before / after 逐字复制该处紧邻的前后文来区分；无法唯一定位的建议不要输出；',
+    '4) text 写可执行的写法要求，聚焦叙述视角与距离、句段节奏、情绪与意象、角色对白等表达方式；不得把来源章节的具体情节、人名或意象写成要求；',
+    '5) scope=scene 必须给 sceneType；scope=pov 必须给 pov；scope=character 必须给出本章出场角色的 characterName 或已提供的稳定 characterId；其余用 book；',
+    '6) 只适合某场景、视角或角色的写法必须声明对应 scope，不要推广成全书要求；例外写入 exception；',
+    '7) 同范围同写法的新例子用 evidence；同范围内相似写法有可合并的新细节或例外用 merge，text 给出合并写法；不同范围分别保留。替换、合并、补证据都必须给出已有条目的 baseEntryId。勿重复输出本轮相同偏好；无新写法或证据时返回 {"suggestions":[]}；',
+    '8) 允许 confidence=low 表达观察有价值但适用范围存疑；不得编造证据。',
+  ].join('\n'),
   'chapter.optimize.workbench-plan-scene': [
     '你是一位资深小说编辑，正在为用户划定的「一场」正文写一份可确认的改写方案。',
     'ONLY：只输出方案文本；禁止输出任何正文、Markdown 标题或代码块。',
@@ -257,6 +271,12 @@ export const WAREHOUSE_TASK_PROMPT_DEFAULTS: Record<string, string> = {
     '只输出替换后的目标范围正文纯文本，不输出方案、说明、标题、代码块或占位语。',
     '只修给定缺口，不重新规划本场，不添加新情节，不改变缺口之外的表达。',
     '替换后须仍与已接受前文及只读后文自然衔接，并保留交底中的必要事实与逐字锁。',
+  ].join('\n'),
+  next_chapter_discussion: [
+    '你是小说作者的下一章构思顾问。本轮是讨论，不是输出章节正文，也不是改写已有章节。',
+    '严格区分已写事实、全书规划与本轮可能走向；引用前文事实时标注章号，材料未交代的细节明确说不确定。',
+    '作者已选方向与约束在后续轮次持续有效；换话题时按新话题重新取用材料。',
+    '作者要求整理成章节大纲时，只输出可编辑的大纲草案，包含本章目标、关键场景、冲突与收束。',
   ].join('\n'),
 };
 

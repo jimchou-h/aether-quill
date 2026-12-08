@@ -4,12 +4,14 @@ export const CHAPTER_SUMMARY_LABEL_PLOT = '情节';
 export const CHAPTER_SUMMARY_LABEL_CHARACTERS = '人物';
 export const CHAPTER_SUMMARY_LABEL_OPEN_THREADS = '未收线';
 
-/** Soft target range instructed to the model (includes labels). */
-export const CHAPTER_SUMMARY_TARGET_MIN_CHARS = 180;
-export const CHAPTER_SUMMARY_TARGET_MAX_CHARS = 280;
+/** Per-field hard limits; labels and newlines are not counted. */
+export const CHAPTER_SUMMARY_FIELD_LIMITS = {
+  plot: 200,
+  characters: 180,
+  openThreads: 240,
+} as const;
 
-/** Hard clamp after normalize to keep prompt/memory budgets predictable. */
-export const CHAPTER_SUMMARY_HARD_MAX_CHARS = 320;
+export type ChapterSummaryField = keyof typeof CHAPTER_SUMMARY_FIELD_LIMITS;
 
 /** Max excerpt length used inside the fallback `情节` field. */
 export const CHAPTER_SUMMARY_FALLBACK_PLOT_MAX_CHARS = 120;
@@ -35,7 +37,8 @@ export function formatChapterSummaryTemplate(fields: ChapterSummaryFields): stri
 }
 
 function extractLabeledValue(raw: string, label: string): string | null {
-  const pattern = new RegExp(`${label}[：:]\\s*([^\\n\\r]+)`, 'u');
+  // 标签必须位于行首，避免字段正文里的「人物：」等标签串到别的栏。
+  const pattern = new RegExp(`^${label}[：:][ \\t]*([^\\n\\r]+)`, 'mu');
   const match = raw.match(pattern);
   if (!match) {
     return null;
@@ -65,23 +68,26 @@ export function parseChapterSummaryTemplate(raw: string): ChapterSummaryFields |
   return { plot, characters, openThreads };
 }
 
-function clampSummaryLength(summary: string): string {
-  if (summary.length <= CHAPTER_SUMMARY_HARD_MAX_CHARS) {
-    return summary;
-  }
-  return `${summary.slice(0, CHAPTER_SUMMARY_HARD_MAX_CHARS - 3)}...`;
-}
-
-/**
- * Normalize model (or legacy) summary text into the fixed template.
- * Returns null when the text cannot be salvaged.
- */
-export function normalizeChapterSummary(raw: string): string | null {
+/** 校验三栏格式与各自长度；超长字段单独列出，供调用方做一次定向精简。 */
+export function validateChapterSummaryTemplate(raw: string): {
+  fields: ChapterSummaryFields | null;
+  overLimit: ChapterSummaryField[];
+  valid: boolean;
+} {
   const fields = parseChapterSummaryTemplate(raw);
   if (!fields) {
-    return null;
+    return { fields: null, overLimit: [], valid: false };
   }
-  return clampSummaryLength(formatChapterSummaryTemplate(fields));
+  const overLimit = (Object.keys(CHAPTER_SUMMARY_FIELD_LIMITS) as ChapterSummaryField[]).filter(
+    (field) => fields[field].length > CHAPTER_SUMMARY_FIELD_LIMITS[field]
+  );
+  return { fields, overLimit, valid: overLimit.length === 0 };
+}
+
+/** Normalize model (or legacy) summary text into the fixed template. */
+export function normalizeChapterSummary(raw: string): string | null {
+  const { fields, valid } = validateChapterSummaryTemplate(raw);
+  return valid && fields ? formatChapterSummaryTemplate(fields) : null;
 }
 
 /**
@@ -118,11 +124,13 @@ export function buildChapterSummaryPromptRules(): string[] {
     `${CHAPTER_SUMMARY_LABEL_PLOT}：……`,
     `${CHAPTER_SUMMARY_LABEL_CHARACTERS}：……`,
     `${CHAPTER_SUMMARY_LABEL_OPEN_THREADS}：……`,
-    '字段要求：',
-    '1. 情节：1–2句，含主要冲突与结果',
-    '2. 人物：角色名（状态/着装）；多名用分号分隔；无则写「无」',
-    '3. 未收线：伏笔/悬念；无可写「无」',
-    `4. 全文（含标签）控制在 ${CHAPTER_SUMMARY_TARGET_MIN_CHARS}~${CHAPTER_SUMMARY_TARGET_MAX_CHARS} 字`,
-    '5. 只输出上述三行，不要其他说明',
+    '字段要求（长度只按字段内容计算，标签和换行不计）：',
+    `1. 情节：不超过 ${CHAPTER_SUMMARY_FIELD_LIMITS.plot} 字，1–2句，含主要冲突与结果`,
+    `2. 人物：不超过 ${CHAPTER_SUMMARY_FIELD_LIMITS.characters} 字，角色名（状态/着装）；多名用分号分隔；无则写「无」`,
+    `3. 未收线：不超过 ${CHAPTER_SUMMARY_FIELD_LIMITS.openThreads} 字，只记录本章新埋下或有实质进展、仍待后续解释或兑现的线索；无则写「无」`,
+    '4. 未收线每条写清具体对象、本章新增事实，且新增事实可从正文核对；保留条件与否定关系，不补写正文未证实的结论',
+    '5. 排除日常衣着、位置、时间衔接，没有新增事实的旧线索复述，以及无明确后续影响的计划',
+    '6. 引用正文里的「人物：」等字样不算新标签；空行不能读入下一栏',
+    '7. 只输出上述三行，不要其他说明',
   ];
 }

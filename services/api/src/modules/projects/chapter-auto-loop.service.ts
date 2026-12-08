@@ -12,10 +12,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { emptyWritingStyleGuide, sanitizeWritingStyleGuide } from '@aether-quill/config';
 import {
   streamPipelineGeneration,
   generatePipelinePlainText,
 } from './chapter-generation-stream.client';
+import { buildFrozenWritingStyleGuide } from './writing-style-guide.util';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 import { resolveUpstreamFailureMessage } from './orchestrator-error.util';
 import {
   CHAPTER_AUTO_LOOP_DRAFT_TEMPLATE_KEY,
@@ -194,6 +197,15 @@ export class ChapterAutoLoopService {
         ? existingSession.baseUpdatedAt
         : chapter.updatedAt.toISOString();
     const traceId = makeOptimizationId('auto-loop');
+    // 文风指南在开跑时冻结；续跑沿用会话里的冻结值。
+    // 旧会话没有该字段时补显式空冻结，避免续跑途中拾取新保存的指南。
+    const writingStyleGuide: FrozenWritingStyleGuideBlock =
+      resumeRequested && existingSession
+        ? (existingSession.writingStyleGuide ?? { version: 0, entryIds: [], block: '' })
+        : buildFrozenWritingStyleGuide(
+            sanitizeWritingStyleGuide(settings.writingStyleGuide ?? emptyWritingStyleGuide()),
+            CHAPTER_AUTO_LOOP_DRAFT_TEMPLATE_KEY
+          );
     const { names: appearingCharacters, block: personaBlock } = this.resolveLoopPersonas({
       projectId,
       chapterNo,
@@ -246,6 +258,7 @@ export class ChapterAutoLoopService {
         errorMessage: input.errorMessage,
         resume: input.resume,
         promptLabCalls: [...promptLabCalls],
+        writingStyleGuide,
         createdAt: current?.createdAt ?? existingSession?.createdAt ?? now,
         updatedAt: now,
       });
@@ -277,6 +290,7 @@ export class ChapterAutoLoopService {
         ),
         output: input.output,
         frozenRetrievedEvidence: input.frozenRetrievedEvidence,
+        ...(kind === 'rewrite' ? { writingStyleGuide } : {}),
         createdAt: new Date().toISOString(),
       };
       promptLabCalls.push(call);
@@ -372,6 +386,7 @@ export class ChapterAutoLoopService {
             prompt,
             templateKey: CHAPTER_AUTO_LOOP_DRAFT_TEMPLATE_KEY,
             maxTokens: resolveAutoLoopSegmentMaxTokens(input.originalParagraph),
+            writingStyleGuide,
             context: {
               task: CHAPTER_AUTO_LOOP_DRAFT_TEMPLATE_KEY,
               chapterNo,
@@ -513,6 +528,7 @@ export class ChapterAutoLoopService {
         prompt: replay.prompt,
         templateKey: replay.templateKey,
         systemPromptOverride: replay.systemPromptOverride,
+        writingStyleGuide: replay.writingStyleGuide,
         context: {
           ...replay.context,
           chapterNo,

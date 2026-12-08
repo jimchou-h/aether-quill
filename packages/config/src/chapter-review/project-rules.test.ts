@@ -80,9 +80,6 @@ test('rules version is stable, order independent, and ignores disabled rules', (
   assert.equal(version, computeChapterReviewRulesVersion([b, a]));
   assert.equal(version, computeChapterReviewRulesVersion([a, b]));
   assert.notEqual(version, computeChapterReviewRulesVersion([a]));
-  assert.notEqual(
-    version,
-    computeChapterReviewRulesVersion([a, { ...b, example: '补充示例' }])
-  );
+  assert.notEqual(version, computeChapterReviewRulesVersion([a, { ...b, example: '补充示例' }]));
   assert.match(version, /^r1:[0-9a-f]{16}$/);
 });

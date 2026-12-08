@@ -218,6 +218,10 @@ const SCENE_TYPE_LABELS: Record<WritingStyleSampleSceneType, string> = {
   atmosphere: '心理氛围',
 };
 
+export function formatWritingStyleSampleSceneType(sceneType: WritingStyleSampleSceneType): string {
+  return SCENE_TYPE_LABELS[sceneType] ?? sceneType;
+}
+
 export function buildStyleSamplePromptBlock(samples: WritingStyleSample[]): string {
   if (samples.length === 0) {
     return '';

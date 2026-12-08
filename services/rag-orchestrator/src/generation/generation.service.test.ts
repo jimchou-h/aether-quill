@@ -6,6 +6,7 @@ import {
   buildUserMessage,
 } from './generation-prompt-assembler';
 import { GLOBAL_SYSTEM_DEFAULT_TEXT, isLegacySingleUserPrompt } from './system-prompt.util';
+import { GenerationService, isUtilityGenerationTruncated } from './generation.service';
 
 describe('isLegacySingleUserPrompt', () => {
   it('defaults to false', () => {
@@ -110,4 +111,27 @@ describe('generation prompt assembly', () => {
       }
     }
   });
+});
+
+describe('chapter summary refine prompt', () => {
+  it('keeps passed fields and only asks to shorten the over-limit one', () => {
+    const service = new GenerationService();
+    const prompt = service.buildChapterSummaryRefinePrompt({
+      chapterNo: 3,
+      title: '旧仓库',
+      content: '正文',
+      originalSummary: '情节：很长的情节\n人物：沈砚（受伤）\n未收线：蓝铜钥匙在涨潮时试开失败',
+      retryFields: ['plot'],
+    });
+    assert.match(prompt, /需要精简的栏位：plot/);
+    assert.match(prompt, /人物：沈砚（受伤）/);
+    assert.match(prompt, /蓝铜钥匙在涨潮时试开失败/);
+    assert.match(prompt, /不得增减行、改标签/);
+  });
+});
+
+it('length finish reason means truncated even without usage data', () => {
+  assert.equal(isUtilityGenerationTruncated({ finishReason: 'length' }, 1024), true);
+  assert.equal(isUtilityGenerationTruncated({ finishReason: 'stop' }, 1024), false);
+  assert.equal(isUtilityGenerationTruncated({ usage: { completionTokens: 1024 } }, 1024), true);
 });

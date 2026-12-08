@@ -38,6 +38,7 @@ const STUB_MATERIALS: ChapterRefinementMaterialsProvider = {
       writing: { tier: 'writing', provider: 'deepseek', model: 'deepseek-chat', temperature: 0.7 },
       utility: { tier: 'utility', provider: 'deepseek', model: 'deepseek-chat', temperature: 0.7 },
     },
+    writingStyleGuide: { version: 0, entryIds: [], block: '' },
     referenceMaterials: STUB_REFERENCE_MATERIALS,
   }),
 };
@@ -698,6 +699,7 @@ test('6.1 创建 run 冻结 trace id 与模板版本，运行详情可追溯', a
           temperature: 0.5,
         },
       },
+      writingStyleGuide: { version: 0, entryIds: [], block: '' },
       referenceMaterials: STUB_REFERENCE_MATERIALS,
     }),
   };
@@ -753,6 +755,7 @@ test('6.1 discard 墓碑保留 trace id 但清空冻结模板版本', async () =
           temperature: 0.5,
         },
       },
+      writingStyleGuide: { version: 0, entryIds: [], block: '' },
       referenceMaterials: STUB_REFERENCE_MATERIALS,
     }),
   };

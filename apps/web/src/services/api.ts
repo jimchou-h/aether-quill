@@ -133,6 +133,8 @@ export interface SseCallbacks {
     meta?: { finalText?: string; contentSafety?: ContentSafetyScanResult }
   ) => void;
   onError?: (error: string) => void;
+  /** 采纳的讨论来源已有部分失效，提示作者来源变化 */
+  onSourcesChanged?: (message: string) => void;
 }
 
 export type SseStreamOptions = { signal?: AbortSignal };
@@ -147,6 +149,36 @@ export interface EditorChatEndEvent {
   chapterNo?: number;
   completed: boolean;
   guidance: boolean;
+}
+
+export interface DiscussionHistoryMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  incomplete?: boolean;
+}
+
+export interface DiscussionEvidenceRef {
+  chapterNo: number;
+  field: 'openThreads' | 'characters';
+  kind: 'open_thread' | 'character';
+  fingerprint: string;
+  hits: string[];
+  contentVersion?: string;
+  semantic?: boolean;
+  outlineDigest?: string;
+}
+
+export interface NextChapterDiscussionTarget {
+  targetChapterNo: number;
+  outlineSummary: string;
+  memoryCount: number;
+}
+
+export interface NextChapterDiscussionEndEvent {
+  traceId: string;
+  chapterNo?: number;
+  completed: boolean;
+  error?: string;
 }
 
 async function ensureAuthToken(): Promise<string> {
@@ -468,7 +500,7 @@ export const apiClient = {
 
   async upsertChapter(
     projectId: string,
-    payload: { chapterNo: number; title: string; content: string }
+    payload: { chapterNo: number; title: string; content: string; createOnly?: boolean }
   ) {
     const response = await http.post(`/api/projects/${projectId}/knowledge/chapters`, payload);
     return this.unwrapPayload<ChapterUpsertResult>(response.data);
@@ -608,9 +640,18 @@ export const apiClient = {
     return this.unwrapPayload<StructuredInfoParseResult>(response.data);
   },
 
-  async createChapterSummaryJob(projectId: string, chapterNo: number) {
+  async createChapterSummaryJob(
+    projectId: string,
+    chapterNo: number,
+    payload: {
+      confirmReplace?: boolean;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    } = {}
+  ) {
     const response = await http.post(
-      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/summarize`
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/summarize`,
+      payload
     );
     return this.unwrapPayload<SummaryJob>(response.data);
   },
@@ -741,6 +782,28 @@ export const apiClient = {
       `/api/projects/${projectId}/writing-style-samples/${sampleId}`
     );
     return this.unwrapPayload<{ id: string }>(response.data);
+  },
+
+  async getWritingStyleGuide(projectId: string) {
+    const response = await http.get(`/api/projects/${projectId}/writing-style-guide`);
+    return this.unwrapPayload<ProjectWritingStyleGuide>(response.data);
+  },
+
+  async saveWritingStyleGuide(projectId: string, payload: WritingStyleGuideUpdate) {
+    const response = await http.put(`/api/projects/${projectId}/writing-style-guide`, payload);
+    return this.unwrapPayload<ProjectWritingStyleGuide>(response.data);
+  },
+
+  async extractWritingStyleGuide(
+    projectId: string,
+    chapterNos: number[],
+    chapterVersions?: Array<{ chapterNo: number; contentHash?: string; updatedAt?: string }>
+  ) {
+    const response = await http.post(`/api/projects/${projectId}/writing-style-guide/extract`, {
+      chapterNos,
+      ...(chapterVersions?.length ? { chapterVersions } : {}),
+    });
+    return this.unwrapPayload<WritingStyleGuideExtractResult>(response.data);
   },
 
   // Auth API
@@ -991,6 +1054,8 @@ export const apiClient = {
               title: string;
               summary: string;
               structuredMatchingText?: string;
+              contentHash?: string;
+              updatedAt?: string;
             }
           >();
           for (const chapter of workspace.knowledge.chapters) {
@@ -1004,6 +1069,8 @@ export const apiClient = {
               title: chapter.title,
               summary: chapter.summary || chapter.content.slice(0, 160),
               structuredMatchingText: resolveEffectiveStructuredMatchingText(structured),
+              ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+              ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
             });
           }
           for (const [key, draft] of Object.entries(
@@ -1055,6 +1122,7 @@ export const apiClient = {
         selectedRelationMemory: buildRelationMemoryBlock(selectedEvents),
         usedRelationEvents: selectedEvents,
         personas: buildPersonasContextPayload(workspace.personas),
+        writingStyleGuide: workspace.settings.writingStyleGuide,
       }),
     });
 
@@ -1234,6 +1302,135 @@ export const apiClient = {
     );
   },
 
+  async getNextChapterDiscussionTarget(projectId: string) {
+    const response = await http.get(`/api/projects/${projectId}/next-chapter-discussion/target`);
+    return this.unwrapPayload<NextChapterDiscussionTarget>(response.data);
+  },
+
+  async streamNextChapterDiscussion(
+    projectId: string,
+    payload: {
+      question: string;
+      targetChapterNo: number;
+      history?: DiscussionHistoryMessage[];
+      selectedDirection?: string;
+    },
+    callbacks: {
+      onContent?: (text: string) => void;
+      onEnd?: (event: NextChapterDiscussionEndEvent) => void;
+      onError?: (message: string) => void;
+    },
+    options?: SseStreamOptions
+  ): Promise<void> {
+    const baseURL = getApiBaseURL();
+    await requestAuthorizedSse(
+      `${baseURL}/api/projects/${projectId}/next-chapter-discussion/stream`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+      'segments',
+      (dataPart) => {
+        try {
+          const event = JSON.parse(dataPart) as {
+            event?: 'start' | 'content' | 'end' | 'error';
+            data?: string;
+            traceId?: string;
+            chapterNo?: number;
+            completed?: boolean;
+            error?: string;
+          };
+          switch (event.event) {
+            case 'content':
+              callbacks.onContent?.((event.data || '').replace(/\\n/g, '\n'));
+              break;
+            case 'end':
+              callbacks.onEnd?.({
+                traceId: event.traceId || '',
+                chapterNo: event.chapterNo,
+                completed: event.completed === true,
+                ...(event.error ? { error: event.error } : {}),
+              });
+              break;
+            case 'error':
+              callbacks.onError?.(event.data || event.error || '讨论请求失败');
+              break;
+          }
+        } catch {
+          // skip malformed SSE lines
+        }
+      }
+    );
+  },
+
+  async organizeNextChapterOutline(
+    projectId: string,
+    payload: {
+      question: string;
+      targetChapterNo: number;
+      history?: DiscussionHistoryMessage[];
+      selectedDirection?: string;
+    }
+  ) {
+    const response = await http.post(
+      `/api/projects/${projectId}/next-chapter-discussion/outline`,
+      payload
+    );
+    return this.unwrapPayload<{
+      outlineText: string;
+      goal: string;
+      evidenceRefs: DiscussionEvidenceRef[];
+      traceId?: string;
+    }>(response.data);
+  },
+
+  async adoptDiscussionOutline(
+    projectId: string,
+    payload: {
+      targetChapterNo: number;
+      outlineText: string;
+      goal: string;
+      evidenceRefs: DiscussionEvidenceRef[];
+      overwrite?: boolean;
+    }
+  ) {
+    const response = await http.post(
+      `/api/projects/${projectId}/next-chapter-discussion/adopt`,
+      payload
+    );
+    return this.unwrapPayload<{
+      targetChapterNo: number;
+      outlineId: string;
+      evidenceRefs: DiscussionEvidenceRef[];
+    }>(response.data);
+  },
+
+  async updateChapterSummary(
+    projectId: string,
+    chapterNo: number,
+    payload: {
+      plot?: string;
+      characters?: string;
+      openThreads?: string;
+      summary?: string;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    }
+  ) {
+    const response = await http.put(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/summary`,
+      payload
+    );
+    return this.unwrapPayload<{
+      chapterNo: number;
+      summary: string;
+      summarySource: 'manual';
+      summaryVersion: string;
+      reindexStarted: boolean;
+    }>(response.data);
+  },
+
   async generateDraftSSE(
     projectId: string,
     task: {
@@ -1253,14 +1450,23 @@ export const apiClient = {
     },
     citations: CitationItem[],
     callbacks: SseCallbacks,
-    options?: SseStreamOptions
+    options?: SseStreamOptions,
+    discussionSources?: DiscussionEvidenceRef[],
+    fromDiscussion = false
   ): Promise<void> {
-    await this.syncProjectContext(projectId, {
-      selectedEventIds: task.selectedEventIds,
-    });
+    const useProjectApi = fromDiscussion;
+    if (!useProjectApi) {
+      await this.syncProjectContext(projectId, {
+        selectedEventIds: task.selectedEventIds,
+      });
+    }
 
     const ragBaseURL = getRagOrchestratorBaseURL();
-    const draftUrl = ragBaseURL ? `${ragBaseURL}/api/generate/draft` : '/api/generate/draft';
+    const draftUrl = useProjectApi
+      ? `/api/projects/${projectId}/discussion/generate-draft/stream`
+      : ragBaseURL
+        ? `${ragBaseURL}/api/generate/draft`
+        : '/api/generate/draft';
 
     await requestAuthorizedSse(
       draftUrl,
@@ -1273,23 +1479,33 @@ export const apiClient = {
           confirmedOutlineText: outline.confirmedOutlineText,
           outlineId: outline.outlineId,
           outlineTraceId: outline.outlineTraceId,
+          discussionSources: discussionSources ?? [],
+          selectedEventIds: task.selectedEventIds,
         }),
         signal: options?.signal,
       },
       'lines',
       (dataLine) => {
         try {
-          const data: SseEvent & {
+          const data = JSON.parse(dataLine) as {
             event: string;
+            traceId?: string;
+            chapterNo?: number;
+            data?: string;
+            citations?: CitationItem[];
+            consistencyNotes?: ConsistencyNote[];
+            usedRelationEvents?: UsedRelationEventItem[];
+            finalText?: string;
+            contentSafety?: ContentSafetyScanResult;
             taskKey?: string;
             stage?: string;
             message?: string;
             currentStep?: number;
             totalSteps?: number;
-          } = JSON.parse(dataLine);
+          };
           switch (data.event) {
             case 'start':
-              callbacks.onStart?.(data.traceId, data.chapterNo);
+              callbacks.onStart?.(data.traceId ?? '', data.chapterNo ?? 0);
               break;
             case 'retrieving':
             case 'building_prompt':
@@ -1312,17 +1528,20 @@ export const apiClient = {
                 });
               }
               break;
+            case 'sources_changed':
+              callbacks.onSourcesChanged?.(data.data || '部分讨论来源已变化');
+              break;
             case 'content_replace':
               callbacks.onContentReplace?.((data.data || '').replace(/\\n/g, '\n'));
               break;
             case 'content':
-              callbacks.onContent?.(data.data.replace(/\\n/g, '\n'));
+              callbacks.onContent?.((data.data ?? '').replace(/\\n/g, '\n'));
               break;
             case 'end':
               callbacks.onEnd?.(
-                data.traceId,
-                data.citations,
-                data.consistencyNotes,
+                data.traceId ?? '',
+                data.citations ?? [],
+                data.consistencyNotes ?? [],
                 data.usedRelationEvents || [],
                 {
                   finalText: data.finalText,
@@ -1331,7 +1550,7 @@ export const apiClient = {
               );
               break;
             case 'error':
-              callbacks.onError?.(data.data);
+              callbacks.onError?.(data.data ?? '生成失败');
               break;
           }
         } catch {
@@ -2346,13 +2565,14 @@ export function buildPersonasContextPayload(personas: PersonaItem[]) {
   }));
 }
 
-export type ChapterSummarySource = 'llm' | 'fallback';
+export type ChapterSummarySource = 'llm' | 'fallback' | 'manual';
 
 export interface ChapterItem {
   chapterNo: number;
   title: string;
   content: string;
   summary: string;
+  contentHash?: string;
   summarySource?: ChapterSummarySource;
   summaryUpdatedAt?: string;
   updatedAt: string;
@@ -2957,6 +3177,8 @@ export interface SummaryJob {
     chapterNo: number;
     summary: string;
     summarySource: ChapterSummarySource;
+    skipped?: boolean;
+    reason?: string;
   }>;
   createdAt: string;
   completedAt: string | null;
@@ -3123,6 +3345,15 @@ export interface WritingStyleSamplePatch {
   sourceChapterNo?: number | null;
   label?: string;
 }
+
+export type WritingStyleGuideScope = components['schemas']['WritingStyleGuideScope'];
+export type WritingStyleGuideEvidence = components['schemas']['WritingStyleGuideEvidence'];
+export type WritingStyleGuideEntry = components['schemas']['WritingStyleGuideEntry'];
+export type ProjectWritingStyleGuide = components['schemas']['ProjectWritingStyleGuide'];
+export type WritingStyleGuideUpdate = components['schemas']['WritingStyleGuideUpdate'];
+export type WritingStyleGuideSuggestion = components['schemas']['WritingStyleGuideSuggestion'];
+export type WritingStyleGuideExtractResult =
+  components['schemas']['WritingStyleGuideExtractResult'];
 
 export interface UsedRelationEventItem {
   id: string;

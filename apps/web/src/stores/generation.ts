@@ -4,6 +4,7 @@ import {
   apiClient,
   type CitationItem,
   type ConsistencyNote,
+  type DiscussionEvidenceRef,
   type GenerationPhase,
   type UsedRelationEventItem,
   type WriteChapterOutlineResult,
@@ -45,6 +46,10 @@ export const useGenerationStore = defineStore('generation', () => {
   const outlineTraceId = ref('');
   const outlineConfirmed = ref(false);
   const outlineErrorMessage = ref('');
+  /** 讨论采纳的大纲来源；正文生成时按当前大纲复核后带入。 */
+  const discussionEvidenceRefs = ref<DiscussionEvidenceRef[]>([]);
+  /** 由讨论生成的新章草稿：保存时要求目标章尚未被占用。 */
+  const fromDiscussion = ref(false);
 
   const isStreaming = computed(() => status.value === 'streaming');
   const isDone = computed(() => status.value === 'done');
@@ -78,6 +83,8 @@ export const useGenerationStore = defineStore('generation', () => {
     outlineTraceId.value = '';
     outlineConfirmed.value = false;
     outlineErrorMessage.value = '';
+    discussionEvidenceRefs.value = [];
+    fromDiscussion.value = false;
   }
 
   function reset() {
@@ -94,7 +101,28 @@ export const useGenerationStore = defineStore('generation', () => {
     if (outlineText.value !== value) {
       outlineText.value = value;
       invalidateOutlineConfirmation();
+      // 是否仍相关由项目后端在生成前按最终大纲统一复核，前端不提前丢弃引用。
     }
+  }
+
+  /** 采纳讨论草案：建立本章待确认大纲，不调用模型、不创建正文。 */
+  function adoptDiscussionOutline(input: {
+    chapterNo: number;
+    outlineText: string;
+    goal: string;
+    evidenceRefs: DiscussionEvidenceRef[];
+    outlineId?: string;
+  }) {
+    resetDraft();
+    outlineStatus.value = 'done';
+    outlineText.value = input.outlineText.trim();
+    outlineId.value = input.outlineId || `discussion-${input.chapterNo}`;
+    outlineTraceId.value = '';
+    outlineConfirmed.value = false;
+    outlineErrorMessage.value = '';
+    chapterNo.value = input.chapterNo;
+    discussionEvidenceRefs.value = input.evidenceRefs ?? [];
+    fromDiscussion.value = true;
   }
 
   function confirmOutline() {
@@ -198,6 +226,7 @@ export const useGenerationStore = defineStore('generation', () => {
     });
     draftAbortController?.abort();
     draftAbortController = new AbortController();
+    const sourceChanges: ConsistencyNote[] = [];
 
     try {
       await apiClient.generateDraftSSE(
@@ -247,11 +276,18 @@ export const useGenerationStore = defineStore('generation', () => {
               draftText.value = meta.finalText;
             }
             citations.value = cites;
-            consistencyNotes.value = notes;
+            // 生成前的来源变化提示必须活到收尾，不能被编排器终态告警覆盖。
+            consistencyNotes.value = [...sourceChanges, ...notes];
             usedRelationEvents.value = usedEvents;
             status.value = 'done';
             phasePanelCollapsed.value = true;
             completeAiTaskProgress(aiTaskProgress, '章节正文生成完成');
+          },
+          onSourcesChanged: (msg) => {
+            if (!sourceChanges.some((note) => note.message === msg)) {
+              sourceChanges.push({ level: 'warning', message: msg });
+              consistencyNotes.value = [...sourceChanges, ...consistencyNotes.value];
+            }
           },
           onError: (msg) => {
             errorMessage.value = presentError(msg);
@@ -259,7 +295,9 @@ export const useGenerationStore = defineStore('generation', () => {
             failAiTaskProgress(aiTaskProgress, msg, traceId.value || undefined);
           },
         },
-        { signal: draftAbortController.signal }
+        { signal: draftAbortController.signal },
+        outlineConfirmed.value ? discussionEvidenceRefs.value : [],
+        fromDiscussion.value
       );
     } catch (error) {
       if (isSseAbortError(error)) {
@@ -274,10 +312,10 @@ export const useGenerationStore = defineStore('generation', () => {
     }
   }
 
-  async function acceptDraft(projectId: string, chapterNoVal: number) {
+  async function acceptDraft(projectId: string, chapterNoVal: number): Promise<boolean> {
     if (!draftText.value.trim()) {
       errorMessage.value = presentError('草稿内容为空，无法接受');
-      return;
+      return false;
     }
 
     accepting.value = true;
@@ -286,12 +324,15 @@ export const useGenerationStore = defineStore('generation', () => {
         chapterNo: chapterNoVal,
         title: `第${chapterNoVal}章`,
         content: draftText.value,
+        ...(fromDiscussion.value ? { createOnly: true } : {}),
       });
     } catch (error) {
       errorMessage.value = presentErrorFromCaught(error, '接受草稿失败');
+      return false;
     } finally {
       accepting.value = false;
     }
+    return true;
   }
 
   return {
@@ -313,6 +354,8 @@ export const useGenerationStore = defineStore('generation', () => {
     outlineTraceId,
     outlineConfirmed,
     outlineErrorMessage,
+    discussionEvidenceRefs,
+    fromDiscussion,
     isStreaming,
     isDone,
     isError,
@@ -326,6 +369,7 @@ export const useGenerationStore = defineStore('generation', () => {
     invalidateOutlineConfirmation,
     setOutlineText,
     confirmOutline,
+    adoptDiscussionOutline,
     generateOutline,
     generate,
     interruptStreaming,

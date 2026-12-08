@@ -186,3 +186,40 @@ test('review / rewrite 模板 key 均被冻结，避免运行时 Settings 漂移
     assert.equal(typeof materials.templateTexts[key], 'string');
   }
 });
+
+test('文风指南随 run 冻结，所有已确认条目进入写作档块', () => {
+  const provider = createProvider({
+    settings: {
+      writingStyleGuide: {
+        version: 4,
+        updatedAt: '2026-11-01T00:00:00.000Z',
+        entries: [
+          {
+            id: 'guide-a',
+            text: '冲突段落用短句推进。',
+            scope: 'book',
+            source: 'manual',
+            createdAt: '2026-11-01T00:00:00.000Z',
+            updatedAt: '2026-11-01T00:00:00.000Z',
+          },
+          {
+            id: 'guide-b',
+            text: '第一人称保持贴近叙述。',
+            scope: 'pov',
+            pov: '第一人称',
+            source: 'manual',
+            createdAt: '2026-11-01T00:00:00.000Z',
+            updatedAt: '2026-11-01T00:00:00.000Z',
+          },
+        ],
+      },
+    },
+  });
+
+  const materials = provider.resolve('p1', 'u1', 1);
+
+  assert.equal(materials.writingStyleGuide.version, 4);
+  assert.deepEqual(materials.writingStyleGuide.entryIds, ['guide-a', 'guide-b']);
+  assert.match(materials.writingStyleGuide.block, /冲突段落用短句推进/);
+  assert.match(materials.writingStyleGuide.block, /第一人称保持贴近叙述/);
+});

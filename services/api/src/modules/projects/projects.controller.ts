@@ -269,10 +269,20 @@ export class ProjectsController {
   createSingleChapterSummaryJob(
     @Param('id') id: string,
     @Param('chapterNo') chapterNo: string,
+    @Body()
+    data: {
+      confirmReplace?: boolean;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    } = {},
     @Request() req: AuthenticatedRequest
   ) {
     const userId = req.user?.userId;
-    return this.projectsService.createSingleChapterSummaryJob(id, Number(chapterNo), userId);
+    return this.projectsService.createSingleChapterSummaryJob(id, Number(chapterNo), userId, {
+      confirmReplace: data?.confirmReplace === true,
+      expectedVersion: data?.expectedVersion,
+      expectedChapterUpdatedAt: data?.expectedChapterUpdatedAt,
+    });
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1319,14 +1329,42 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/writing-style-guide')
+  getWritingStyleGuide(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
+    return this.projectsService.getWritingStyleGuide(id, req.user?.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Put(':id/writing-style-guide')
+  saveWritingStyleGuide(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.saveWritingStyleGuide(id, body, req.user?.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/writing-style-guide/extract')
+  extractWritingStyleGuide(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.extractWritingStyleGuide(id, body, req.user?.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters')
   async upsertChapter(
     @Param('id') id: string,
-    @Body() data: { chapterNo: number; title: string; content: string },
+    @Body() data: { chapterNo: number; title: string; content: string; createOnly?: boolean },
     @Request() req: AuthenticatedRequest
   ) {
     const userId = req.user?.userId;
-    return this.projectsService.upsertChapter(id, data, userId);
+    return this.projectsService.upsertChapter(id, data, userId, {
+      createOnly: data?.createOnly === true,
+    });
   }
 
   @UseGuards(JwtAuthGuard)

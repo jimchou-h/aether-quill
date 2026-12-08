@@ -13,6 +13,7 @@ import type {
   RefinementWindowInspection,
   RefinementWriteUnit,
 } from './chapter-refinement.util';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 
 export const REFINEMENT_MAX_SOURCE_CHARS = 30000;
 export const REFINEMENT_MAX_INSTRUCTION_CHARS = 20000;
@@ -240,6 +241,8 @@ export interface RefinementSnapshot {
   creationTraceId?: string | null;
   /** F4：run 创建时冻结的实际参考材料（人物 / 知识 / 文风样本），续跑复用 */
   referenceMaterials?: RefinementFrozenReferenceMaterials | null;
+  /** run 创建时冻结的文风指南；仅写作档（rewrite / repair）下发 */
+  writingStyleGuide?: FrozenWritingStyleGuideBlock | null;
   resolvedPolicy: RefinementResolvedPolicy;
   frozenAt: string;
 }
@@ -662,6 +665,7 @@ export function tombstoneRefinementRun(
       // 墓碑仍保留创建 trace，用于支持侧追溯；不含凭据
       creationTraceId: record.snapshot.creationTraceId ?? null,
       referenceMaterials: null,
+      writingStyleGuide: null,
       resolvedPolicy: record.snapshot.resolvedPolicy,
       frozenAt: record.snapshot.frozenAt,
     },

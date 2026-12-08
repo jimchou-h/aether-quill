@@ -1,6 +1,6 @@
 import type { TaskPromptListItem } from '../services/api';
 
-export type TaskPromptGroupId = 'writing' | 'refinement';
+export type TaskPromptGroupId = 'writing' | 'refinement' | 'discussion';
 
 export interface TaskPromptGroupDefinition {
   id: TaskPromptGroupId;
@@ -21,6 +21,12 @@ export const TASK_PROMPT_GROUP_DEFINITIONS: TaskPromptGroupDefinition[] = [
     title: '智能精修',
     hint: '五个固定职责模板：诊断 / 规划 / 正文 / 检查 / 补修；发布只影响新运行',
     defaultOpen: true,
+  },
+  {
+    id: 'discussion',
+    title: '下一章讨论',
+    hint: '构思顾问：区分已写事实与规划，整理可编辑大纲草案',
+    defaultOpen: false,
   },
 ];
 
@@ -80,6 +86,9 @@ export function resolveTaskPromptGroupId(templateKey: string): TaskPromptGroupId
   if (key.startsWith('chapter.refinement.')) {
     return 'refinement';
   }
+  if (key === 'next_chapter_discussion') {
+    return 'discussion';
+  }
   return null;
 }
 
@@ -89,6 +98,7 @@ export function groupTaskPromptItems(
   const grouped: Record<TaskPromptGroupId, TaskPromptListItem[]> = {
     writing: [],
     refinement: [],
+    discussion: [],
   };
   for (const item of items) {
     const groupId = resolveTaskPromptGroupId(item.templateKey);

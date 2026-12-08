@@ -497,6 +497,95 @@ test('单场竖切：inspect→plan→rewrite→review 通过后产出完整候�
   assert.equal(result.checkpoint.coverage.processedChars, BASE_TEXT.length);
 });
 
+test('文风指南只随写作档（rewrite）下发，工具档不注入', async () => {
+  const frozenGuide = {
+    version: 3,
+    entryIds: ['guide-a'],
+    block: '【项目文风指南 v3】\n- [全书] 短句推进。',
+  };
+  const record = makeRecord();
+  record.snapshot.writingStyleGuide = frozenGuide;
+  const { gateway, requests } = makeGateway(
+    scriptByKey({
+      [CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY]: { text: INSPECT_OK },
+      [CHAPTER_REFINEMENT_PLAN_TEMPLATE_KEY]: { text: PLAN_REWRITE },
+      [CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY]: { text: REWRITE_OK },
+      [CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY]: { text: REVIEW_OK },
+    })
+  );
+
+  const { result } = await runEngine(gateway, record);
+
+  assert.equal(result.status, 'ready');
+  const guideByKey = new Map(
+    requests.map((request) => [request.templateKey, request.writingStyleGuide])
+  );
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_PLAN_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY), undefined);
+  assert.deepEqual(guideByKey.get(CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY), frozenGuide);
+});
+
+test('文风指南同样随修补阶段（repair）下发', async () => {
+  const frozenGuide = {
+    version: 3,
+    entryIds: ['guide-a'],
+    block: '【项目文风指南 v3】\n- [全书] 短句推进。',
+  };
+  const record = makeRecord();
+  record.snapshot.writingStyleGuide = frozenGuide;
+  let reviewCalls = 0;
+  const { gateway, requests } = makeGateway(
+    singleSceneScripts({
+      [CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY]: () => {
+        reviewCalls += 1;
+        return { text: reviewCalls === 1 ? REVIEW_BLOCKING : REVIEW_OK };
+      },
+      [CHAPTER_REFINEMENT_REPAIR_TEMPLATE_KEY]: () => ({ text: REWRITE_REPAIRED }),
+    })
+  );
+
+  const { result } = await runEngine(gateway, record);
+
+  assert.equal(result.status, 'ready');
+  assert.equal(result.checkpoint.unitRecovery?.repairCount, 1);
+  const guideByKey = new Map(
+    requests.map((request) => [request.templateKey, request.writingStyleGuide])
+  );
+  assert.deepEqual(guideByKey.get(CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY), frozenGuide);
+  assert.deepEqual(guideByKey.get(CHAPTER_REFINEMENT_REPAIR_TEMPLATE_KEY), frozenGuide);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_PLAN_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY), undefined);
+});
+
+test('精修写作档无指南时也发送显式空冻结，避免途中拾取新指南', async () => {
+  const record = makeRecord();
+  const { gateway, requests } = makeGateway(
+    scriptByKey({
+      [CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY]: { text: INSPECT_OK },
+      [CHAPTER_REFINEMENT_PLAN_TEMPLATE_KEY]: { text: PLAN_REWRITE },
+      [CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY]: { text: REWRITE_OK },
+      [CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY]: { text: REVIEW_OK },
+    })
+  );
+
+  const { result } = await runEngine(gateway, record);
+
+  assert.equal(result.status, 'ready');
+  const guideByKey = new Map(
+    requests.map((request) => [request.templateKey, request.writingStyleGuide])
+  );
+  assert.deepEqual(guideByKey.get(CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY), {
+    version: 0,
+    entryIds: [],
+    block: '',
+  });
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_PLAN_TEMPLATE_KEY), undefined);
+  assert.equal(guideByKey.get(CHAPTER_REFINEMENT_REVIEW_TEMPLATE_KEY), undefined);
+});
+
 test('决策为 keep 时不调用改写，候选逐码元等于冻结原文', async () => {
   const keepPlan = JSON.stringify({
     chapterIntent: '保持原样',

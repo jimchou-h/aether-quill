@@ -10,6 +10,8 @@ import {
 } from './chapter-optimize.util';
 import type { WritingStyleSample } from './writing-style-samples.util';
 import { sanitizeWritingStyleSamples } from './writing-style-samples.util';
+import type { ProjectWritingStyleGuide } from '@aether-quill/config';
+import { emptyWritingStyleGuide, sanitizeWritingStyleGuide } from '@aether-quill/config';
 import {
   clampContextExcerptMaxChars,
   clampOutlineMaxChars,
@@ -43,6 +45,7 @@ export type ProjectSettingsJsonExtensions = {
   contentSafetyCustomRules?: ProjectContentSafetyRule[];
   chapterReviewRules?: ProjectChapterReviewRule[];
   writingStyleSamples?: WritingStyleSample[];
+  writingStyleGuide?: ProjectWritingStyleGuide;
   generationWritingModel?: string | null;
   generationUtilityModel?: string | null;
   writingGenerationTemperature?: number | null;
@@ -75,6 +78,7 @@ export function pickProjectSettingsJsonExtensions(
     ...(Array.isArray(raw.writingStyleSamples)
       ? { writingStyleSamples: raw.writingStyleSamples }
       : {}),
+    ...(raw.writingStyleGuide !== undefined ? { writingStyleGuide: raw.writingStyleGuide } : {}),
     ...(raw.generationWritingModel !== undefined
       ? { generationWritingModel: raw.generationWritingModel }
       : {}),
@@ -137,6 +141,9 @@ export function applyProjectSettingsJsonExtensions<T extends ProjectSettingsJson
   if (Array.isArray(extensions.writingStyleSamples)) {
     target.writingStyleSamples = sanitizeWritingStyleSamples(extensions.writingStyleSamples);
   }
+  if (extensions.writingStyleGuide !== undefined) {
+    target.writingStyleGuide = sanitizeWritingStyleGuide(extensions.writingStyleGuide);
+  }
   if (extensions.generationWritingModel !== undefined) {
     target.generationWritingModel =
       extensions.generationWritingModel === null
@@ -198,6 +205,7 @@ export function serializeProjectSettingsForJsonMirror(settings: {
   contentSafetyCustomRules?: ProjectContentSafetyRule[];
   chapterReviewRules?: ProjectChapterReviewRule[];
   writingStyleSamples?: WritingStyleSample[];
+  writingStyleGuide?: ProjectWritingStyleGuide;
   generationWritingModel?: string | null;
   generationUtilityModel?: string | null;
   writingGenerationTemperature?: number | null;
@@ -239,6 +247,10 @@ export function serializeProjectSettingsForJsonMirror(settings: {
     writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map((item) => ({
       ...item,
     })),
+    writingStyleGuide: {
+      ...(settings.writingStyleGuide ?? emptyWritingStyleGuide()),
+      entries: [...(settings.writingStyleGuide?.entries ?? [])],
+    },
     ...(settings.generationWritingModel !== undefined
       ? { generationWritingModel: settings.generationWritingModel }
       : {}),
@@ -267,6 +279,7 @@ export const PROJECT_SETTINGS_JSON_EXTENSION_DEFAULTS = {
   contentSafetyCustomRules: [] as ProjectContentSafetyRule[],
   chapterReviewRules: [] as ProjectChapterReviewRule[],
   writingStyleSamples: [] as WritingStyleSample[],
+  writingStyleGuide: emptyWritingStyleGuide(),
   generationWritingModel: null as string | null,
   generationUtilityModel: null as string | null,
   writingGenerationTemperature: null as number | null,

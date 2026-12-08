@@ -309,6 +309,30 @@ export const chapterAiReviewFixTemplate: PromptTemplate = {
   content: 'AI 验收定点修复 system prompt（v1.0.0）',
 };
 
+/** 文风库-从章节提取指南（只输出结构化建议；引文由服务端核实） */
+export const chapterWritingStyleGuideExtractTemplate: PromptTemplate = {
+  id: 'chapter.writing-style.extract',
+  name: '文风库-从章节提取指南',
+  version: '1.1.0',
+  category: 'task',
+  status: 'published',
+  systemPromptText: [
+    '你是一位资深小说编辑，正在从作者选定的已保存章节中提炼可复用的本书文风偏好。',
+    'ONLY：输出严格 JSON；禁止输出正文、解释或 Markdown 代码块。',
+    '输出结构：{"suggestions":[{"action":"add|replace|merge|evidence","baseEntryId":"非增补时必填","text":"可执行的写法要求","scope":"book|scene|pov|character","sceneType":"dialogue|action|intimate|atmosphere","pov":"叙述视角","characterId":"可选稳定角色 id","characterName":"角色名","exception":"可选保留情形","reason":"为何值得沿用","confidence":"high|low","evidence":{"chapterNo":1,"paragraph":3,"quote":"逐字引文","observation":"引文说明了什么"}}]}',
+    '硬约束：',
+    '1) 只依据【选定章节】原文与【当前指南】判断，不得引入章节之外的情节、人物或写作偏好；',
+    '2) 每条建议必须带 chapterNo、paragraph 与逐字连续 quote；paragraph 是【章节原文】中 [n] 的 n；',
+    '3) 同一句在章节中出现多次时，必须用 before / after 逐字复制该处紧邻的前后文来区分；无法唯一定位的建议不要输出；',
+    '4) text 写可执行的写法要求，聚焦叙述视角与距离、句段节奏、情绪与意象、角色对白等表达方式；不得把来源章节的具体情节、人名或意象写成要求；',
+    '5) scope=scene 必须给 sceneType；scope=pov 必须给 pov；scope=character 必须给出本章出场角色的 characterName 或已提供的稳定 characterId；其余用 book；',
+    '6) 只适合某场景、视角或角色的写法必须声明对应 scope，不要推广成全书要求；例外写入 exception；',
+    '7) 同范围同写法的新例子用 evidence；同范围内相似写法有可合并的新细节或例外用 merge，text 给出合并写法；不同范围分别保留。替换、合并、补证据都必须给出已有条目的 baseEntryId。勿重复输出本轮相同偏好；无新写法或证据时返回 {"suggestions":[]}；',
+    '8) 允许 confidence=low 表达观察有价值但适用范围存疑；不得编造证据。',
+  ].join('\n'),
+  content: '文风库-从章节提取指南 system prompt（v1.1.0）',
+};
+
 /** 按场创编-范围方案（只产出方案；通过 RAG 基线前保持 draft） */
 export const chapterOptimizeWorkbenchPlanSceneTemplate: PromptTemplate = {
   id: 'chapter.optimize.workbench-plan-scene',
@@ -522,6 +546,22 @@ export const chapterRefinementRepairTemplate: PromptTemplate = {
   content: '智能精修-定点补修 system prompt（v1.0.0）',
 };
 
+/** 下一章讨论：只输出构思与大纲草案，不写正文、不改项目资料。 */
+export const nextChapterDiscussionTemplate: PromptTemplate = {
+  id: 'next_chapter_discussion',
+  name: '下一章讨论',
+  version: '1.0.0',
+  category: 'task',
+  status: 'draft',
+  systemPromptText: [
+    '你是小说作者的下一章构思顾问。本轮是讨论，不是输出章节正文，也不是改写已有章节。',
+    '严格区分已写事实、全书规划与本轮可能走向；引用前文事实时标注章号，材料未交代的细节明确说不确定。',
+    '作者已选方向与约束在后续轮次持续有效；换话题时按新话题重新取用材料。',
+    '作者要求整理成章节大纲时，只输出可编辑的大纲草案，包含本章目标、关键场景、冲突与收束。',
+  ].join('\n'),
+  content: '下一章讨论 system prompt（v1.0.0）',
+};
+
 /**
  * 模板键到模板对象的映射（AQ-112 + AQ-122）
  * orchestrator 在 /api/generate 收到 templateKey 时按此查找。
@@ -548,6 +588,7 @@ export const templateRegistry: Record<string, PromptTemplate> = {
   [chapterRefinementRepairTemplate.id]: chapterRefinementRepairTemplate,
   [writeChapterOutlineTemplate.id]: writeChapterOutlineTemplate,
   [writeChapterTaskTemplate.id]: writeChapterTaskTemplate,
+  [nextChapterDiscussionTemplate.id]: nextChapterDiscussionTemplate,
 };
 
 export function findTemplateByKey(key: string | undefined | null): PromptTemplate | undefined {

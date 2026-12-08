@@ -21,6 +21,8 @@ export interface GenerationContext {
   retrievedEvidence?: string;
   /** 文风样本参照块（【文风参照】），插入于检索证据与用户需求之间 */
   styleSampleBlock?: string;
+  /** 项目文风指南块（【项目文风指南】），仅用于表达方式，紧随文风样本之后 */
+  styleGuideBlock?: string;
   /**
    * F4：精修 run 冻结的参考材料（新模板专用合同）。
    *
@@ -74,6 +76,10 @@ export function buildUserMessage(context: GenerationContext, userPrompt: string)
   }
   if (styleSource?.trim()) {
     sections.push(styleSource.trim());
+  }
+  // 文风指南有自己的冻结通道（frozenWritingStyleGuide），不随参考材料一起被忽略
+  if (context.styleGuideBlock?.trim()) {
+    sections.push(context.styleGuideBlock.trim());
   }
 
   sections.push(`【任务输入】\n${userPrompt}`);

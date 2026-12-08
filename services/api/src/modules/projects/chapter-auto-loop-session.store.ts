@@ -15,6 +15,7 @@ import type {
 } from './chapter-auto-loop.engine';
 import { summarizeAutoLoopResume } from './chapter-auto-loop.engine';
 import type { AutoLoopPromptLabCall } from './chapter-auto-loop-prompt-lab';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 
 export const AUTO_LOOP_SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
@@ -40,6 +41,8 @@ export interface ChapterAutoLoopSession {
   resumeWindowTotal?: number;
   inProgressItems?: AutoLoopRoundResult['items'];
   promptLabCalls?: AutoLoopPromptLabCall[];
+  /** 开跑时冻结的文风指南；续跑复用，避免中途保存设置改变后续段落 */
+  writingStyleGuide?: FrozenWritingStyleGuideBlock;
   /** 仅服务端续跑使用，GET 时剥离 */
   resume?: AutoLoopResumeState;
   createdAt: Date;

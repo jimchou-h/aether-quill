@@ -37,6 +37,27 @@ test('passes through explicit error codes instead of collapsing by status', () =
   });
 });
 
+test('preserves explicit error identifier for client-side conflict handling', () => {
+  assert.deepEqual(
+    run(
+      new BadRequestException({
+        code: 1307,
+        msg: '工作台已有草稿',
+        error: 'WORKBENCH_DRAFT_CONFLICT',
+      })
+    ),
+    {
+      status: 400,
+      body: {
+        code: 1307,
+        msg: '工作台已有草稿',
+        error: 'WORKBENCH_DRAFT_CONFLICT',
+        data: null,
+      },
+    }
+  );
+});
+
 test('falls back to status mapping when no explicit code is present', () => {
   assert.deepEqual(run(new BadRequestException('参数无效')), {
     status: 400,

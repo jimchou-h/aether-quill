@@ -11,7 +11,10 @@
  */
 
 import { getEmbeddingProvider } from '@aether-quill/model-providers';
-import { getResolvedRagInfrastructureEnv } from '@aether-quill/config';
+import {
+  DISCUSSION_SUMMARY_ENTRY_DOC_TYPE,
+  getResolvedRagInfrastructureEnv,
+} from '@aether-quill/config';
 import { ChunkWithEmbedding } from './types';
 import {
   createQdrantClientFromEnv,
@@ -87,6 +90,10 @@ export class VectorStore {
         limit: topK,
         with_payload: true,
         score_threshold: minScore,
+        // 下一章讨论的分条索引与知识库 chunk 共用集合，不参与普通写作检索。
+        filter: {
+          must_not: [{ key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } }],
+        },
       });
 
       const rows = extractSearchPoints(res);

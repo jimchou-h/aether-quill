@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildFallbackChapterSummary,
+  mergeRefinedChapterSummaryFields,
   normalizeLlmChapterSummary,
   resolveChapterSummaryOnContentWrite,
   resolveChapterSummaryOnOptimizeApply,
@@ -119,6 +120,36 @@ test('resolveChapterSummaryOnOptimizeApply refreshes fallback when preserveSumma
   assert.equal(result.reindexSummaryVector, true);
 });
 
+test('resolveChapterSummaryOnContentWrite preserves manual summary', () => {
+  const updatedAt = new Date('2026-12-07T00:00:00.000Z');
+  const result = resolveChapterSummaryOnContentWrite({
+    content: '新的正文'.repeat(50),
+    existing: {
+      summary: '情节：人工纠正\n人物：甲\n未收线：钥匙',
+      summarySource: 'manual',
+      summaryUpdatedAt: updatedAt,
+    },
+  });
+  assert.equal(result.summary, '情节：人工纠正\n人物：甲\n未收线：钥匙');
+  assert.equal(result.summarySource, 'manual');
+  assert.equal(result.summaryUpdatedAt, updatedAt);
+});
+
+test('resolveChapterSummaryOnOptimizeApply preserves manual summary by default', () => {
+  const updatedAt = new Date('2026-12-07T00:00:00.000Z');
+  const result = resolveChapterSummaryOnOptimizeApply({
+    content: '改写后的正文',
+    existing: {
+      summary: '情节：人工纠正\n人物：甲\n未收线：钥匙',
+      summarySource: 'manual',
+      summaryUpdatedAt: updatedAt,
+    },
+  });
+  assert.equal(result.summarySource, 'manual');
+  assert.equal(result.summaryUpdatedAt, updatedAt);
+  assert.equal(result.reindexSummaryVector, false);
+});
+
 test('resolveChapterSummaryOnContentWrite uses fallback for new chapter', () => {
   const result = resolveChapterSummaryOnContentWrite({
     content: '首章正文',
@@ -126,4 +157,22 @@ test('resolveChapterSummaryOnContentWrite uses fallback for new chapter', () => 
   });
   assert.equal(result.summary, ['情节：首章正文', pendingFallbackTail].join('\n'));
   assert.equal(result.summarySource, 'fallback');
+});
+
+test('mergeRefinedChapterSummaryFields only replaces over-limit fields', () => {
+  const first = [
+    `情节：${'甲'.repeat(201)}`,
+    '人物：沈砚（受伤）',
+    '未收线：蓝铜钥匙在涨潮时试开失败',
+  ].join('\n');
+  const refined = [
+    `情节：${'乙'.repeat(180)}`,
+    '人物：沈砚（获救）',
+    '未收线：蓝铜钥匙在涨潮时试开失败',
+  ].join('\n');
+  const merged = mergeRefinedChapterSummaryFields(first, refined);
+  assert.ok(merged);
+  assert.ok(merged!.includes(`情节：${'乙'.repeat(180)}`));
+  assert.ok(merged!.includes('人物：沈砚（受伤）'));
+  assert.ok(merged!.includes('未收线：蓝铜钥匙在涨潮时试开失败'));
 });

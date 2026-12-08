@@ -86,3 +86,25 @@ test('F4 未冻结路由时不发送覆盖字段（不伪造路由）', async ()
     assert.equal('generationRouteOverride' in (context ?? {}), false);
   });
 });
+
+test('冻结的文风指南随请求下发到 orchestrator', async () => {
+  await withCapturingServer(async (url, captured) => {
+    const gateway = new OrchestratorRefinementGateway(() => url);
+    const writingStyleGuide = {
+      version: 3,
+      entryIds: ['guide-a'],
+      block: '【项目文风指南 v3】\n- [全书] 短句推进。',
+    };
+    await gateway.generate({
+      projectId: 'p1',
+      chapterNo: 3,
+      templateKey: 'chapter.refinement.rewrite',
+      systemPromptText: '冻结指导',
+      prompt: '改写这一段',
+      writingStyleGuide,
+      signal: new AbortController().signal,
+    });
+
+    assert.deepEqual(captured()?.writingStyleGuide, writingStyleGuide);
+  });
+});

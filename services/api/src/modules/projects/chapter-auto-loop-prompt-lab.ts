@@ -8,6 +8,7 @@ import {
   CHAPTER_AUTO_LOOP_DRAFT_TEMPLATE_KEY,
   CHAPTER_AUTO_LOOP_PLAN_TEMPLATE_KEY,
 } from './chapter-auto-loop.util';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 
 export type AutoLoopPromptLabKind = 'diagnose' | 'rewrite';
 
@@ -23,6 +24,8 @@ export interface AutoLoopPromptLabCall {
   taskPromptText: string;
   output: string;
   frozenRetrievedEvidence: string;
+  /** 改写快照记录本次实际使用的冻结指南，重跑时沿用同一版本 */
+  writingStyleGuide?: FrozenWritingStyleGuideBlock;
   createdAt: string;
 }
 
@@ -255,6 +258,7 @@ export function buildPromptLabReplayRequest(
     prompt: call.userPrompt,
     templateKey: call.templateKey,
     systemPromptOverride: taskPromptText.trim(),
+    ...(call.writingStyleGuide ? { writingStyleGuide: call.writingStyleGuide } : {}),
     context: {
       task: call.templateKey,
       frozenRetrievedEvidence: call.frozenRetrievedEvidence,

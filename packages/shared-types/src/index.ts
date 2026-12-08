@@ -433,6 +433,217 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/projects/{id}/writing-style-guide': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Get project writing style guide
+     * @description 返回作者已确认的项目文风指南。旧项目没有指南时返回 version=0 与空条目。
+     */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description Writing style guide */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Envelope'] & {
+              data?: components['schemas']['ProjectWritingStyleGuide'];
+            };
+          };
+        };
+        /** @description Unauthorized */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Project not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    /**
+     * Save project writing style guide
+     * @description 一次提交作者确认后的完整指南列表。baseVersion 与当前版本不一致时返回 1348。
+     */
+    put: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          'application/json': components['schemas']['WritingStyleGuideUpdate'];
+        };
+      };
+      responses: {
+        /** @description Saved writing style guide */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Envelope'] & {
+              data?: components['schemas']['ProjectWritingStyleGuide'];
+            };
+          };
+        };
+        /** @description Invalid request (1346) */
+        400: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Unauthorized */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Project not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Guide version conflict (1348) */
+        409: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/api/projects/{id}/writing-style-guide/extract': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Extract writing style guide suggestions from saved chapters
+     * @description 以作者选定的 1-3 章已保存正文为输入，结合当前指南生成可核实的增补或替换建议。
+     */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          'application/json': components['schemas']['WritingStyleGuideExtractRequest'];
+        };
+      };
+      responses: {
+        /** @description Extraction suggestions */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Envelope'] & {
+              data?: components['schemas']['WritingStyleGuideExtractResult'];
+            };
+          };
+        };
+        /** @description Invalid chapters or extraction budget exceeded (1346) */
+        400: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Unauthorized */
+        401: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Project not found */
+        404: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+        /** @description Extraction incomplete (1347) */
+        502: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/projects/{id}/workspace': {
     parameters: {
       query?: never;
@@ -2606,6 +2817,7 @@ export interface components {
       chapterReviewRules: components['schemas']['ProjectChapterReviewRule'][];
       /** @description 启用规则稳定哈希；规则变更后旧验收/修复清单据此失效 */
       chapterReviewRulesVersion: string;
+      writingStyleGuide: components['schemas']['ProjectWritingStyleGuide'];
       /** Format: date-time */
       updatedAt: string;
     };
@@ -2646,6 +2858,81 @@ export interface components {
       text: string;
       example?: string;
       enabled: boolean;
+    };
+    WritingStyleGuideScope: 'book' | 'scene' | 'pov' | 'character';
+    WritingStyleSampleSceneType: 'dialogue' | 'action' | 'intimate' | 'atmosphere';
+    WritingStyleGuideEvidence: {
+      chapterNo: number;
+      chapterTitle: string;
+      /** Format: date-time */
+      chapterUpdatedAt: string;
+      contentHash: string;
+      quote: string;
+      startOffset: number;
+      endOffset: number;
+      observation?: string;
+    };
+    WritingStyleGuideEntry: {
+      id: string;
+      text: string;
+      scope: components['schemas']['WritingStyleGuideScope'];
+      sceneType?: components['schemas']['WritingStyleSampleSceneType'];
+      pov?: string;
+      characterId?: string;
+      characterName?: string;
+      exception?: string;
+      source: 'extracted' | 'manual';
+      evidence?: components['schemas']['WritingStyleGuideEvidence'];
+      additionalEvidence?: components['schemas']['WritingStyleGuideEvidence'][];
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      updatedAt: string;
+    };
+    ProjectWritingStyleGuide: {
+      version: number;
+      entries: components['schemas']['WritingStyleGuideEntry'][];
+      /** Format: date-time */
+      updatedAt: string | null;
+    };
+    WritingStyleGuideUpdate: {
+      baseVersion: number;
+      entries: components['schemas']['WritingStyleGuideEntry'][];
+    };
+    WritingStyleGuideExtractRequest: {
+      chapterNos: number[];
+    };
+    WritingStyleGuideSuggestion: {
+      suggestionId: string;
+      action: 'add' | 'replace' | 'merge' | 'evidence';
+      baseEntryId?: string;
+      text: string;
+      scope: components['schemas']['WritingStyleGuideScope'];
+      sceneType?: components['schemas']['WritingStyleSampleSceneType'];
+      pov?: string;
+      characterId?: string;
+      characterName?: string;
+      exception?: string;
+      reason: string;
+      confidence: 'high' | 'low';
+      evidence: components['schemas']['WritingStyleGuideEvidence'];
+    };
+    WritingStyleGuideExtractResult: {
+      traceId: string;
+      guideVersion: number;
+      chapters: Array<{
+        chapterNo: number;
+        title: string;
+        /** Format: date-time */
+        updatedAt: string;
+        contentHash: string;
+      }>;
+      suggestions: components['schemas']['WritingStyleGuideSuggestion'][];
+      unverified: Array<{
+        chapterNo?: number | null;
+        quote: string;
+        reason: string;
+      }>;
     };
     ChapterAiReviewRequest: {
       draftText: string;

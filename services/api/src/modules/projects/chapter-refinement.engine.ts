@@ -753,6 +753,17 @@ export class OrchestratedRefinementEngine implements ChapterRefinementEngine {
           retrievalInstruction: snapshot.instruction.slice(0, 500),
           signal: callController.signal,
           ...(frozenRoute ? { modelRoute: frozenRoute } : {}),
+          // 文风指南只给写作档（rewrite / repair）；工具档不注入。
+          // 旧 run 没有快照字段时补发显式空冻结，避免在途任务拾取中途保存的新指南。
+          ...(writingStage
+            ? {
+                writingStyleGuide: snapshot.writingStyleGuide ?? {
+                  version: 0,
+                  entryIds: [],
+                  block: '',
+                },
+              }
+            : {}),
           // F4：把冻结的实际参考材料（人物 / 知识 / 文风样本）随请求下发
           ...(snapshot.referenceMaterials
             ? { frozenReferenceMaterials: snapshot.referenceMaterials }

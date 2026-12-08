@@ -12,6 +12,7 @@ import PromptVersionHistory from '../components/settings/PromptVersionHistory.vu
 import WritingStatsPanel from '../components/settings/WritingStatsPanel.vue';
 import WritingStyleSampleManager from '../components/settings/WritingStyleSampleManager.vue';
 import ProjectChapterReviewRulesEditor from '../components/settings/ProjectChapterReviewRulesEditor.vue';
+import ProjectWritingStyleGuideManager from '../components/settings/ProjectWritingStyleGuideManager.vue';
 import { presentErrorFromCaught } from '../utils/pageFeedback';
 
 const route = useRoute();
@@ -78,7 +79,8 @@ watch(
       <WritingStatsPanel :project-id="projectId" />
       <OutlineSummaryEditor :project-id="projectId" />
       <ProjectGenerationPreferences :project-id="projectId" />
-      <ProjectChapterReviewRulesEditor :project-id="projectId" />
+      <ProjectWritingStyleGuideManager :key="projectId" :project-id="projectId" />
+      <ProjectChapterReviewRulesEditor :key="projectId" :project-id="projectId" />
       <WritingStyleSampleManager :project-id="projectId" />
       <SystemPromptEditor :project-id="projectId" />
       <TaskPromptSection :project-id="projectId" />

@@ -86,6 +86,7 @@ const STUB_MATERIALS: ChapterRefinementMaterialsProvider = {
       },
       utility: { tier: 'utility', provider: 'deepseek', model: 'deepseek-chat', temperature: 0.7 },
     },
+    writingStyleGuide: { version: 0, entryIds: [], block: '' },
     referenceMaterials: {
       materials: [],
       promptText: '',

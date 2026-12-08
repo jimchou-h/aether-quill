@@ -112,3 +112,15 @@ test('GET 公开会话带回 promptLabCalls，不带 resume', () => {
   assert.equal(publicSession.promptLabCalls?.[0]?.id, 'lab-diagnose-1');
   assert.equal('resume' in publicSession, false);
 });
+
+test('冻结的文风指南随会话保存并可读回', () => {
+  clearAutoLoopSessionsForTest();
+  const writingStyleGuide = {
+    version: 4,
+    entryIds: ['guide-a'],
+    block: '【项目文风指南 v4】\n- [全书] 短句推进。',
+  };
+  putAutoLoopSession(makeSession({ writingStyleGuide }));
+  const loaded = getAutoLoopSession('p1', 7, 'u1');
+  assert.deepEqual(loaded?.writingStyleGuide, writingStyleGuide);
+});

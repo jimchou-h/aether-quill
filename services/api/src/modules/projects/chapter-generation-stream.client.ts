@@ -43,6 +43,8 @@ export async function streamPipelineGeneration(input: {
   maxTokens?: number;
   context: Record<string, unknown>;
   systemPromptOverride?: string;
+  /** 多调用任务开跑时冻结的文风指南，随每次上游调用下发 */
+  writingStyleGuide?: { version: number; entryIds: string[]; block: string };
   callbacks: PipelineOrchestratorStreamCallbacks;
   /** 前端 SSE 断开时传入，用于取消 axios 与销毁上游流 */
   signal?: AbortSignal;
@@ -77,6 +79,7 @@ export async function streamPipelineGeneration(input: {
         maxTokens: input.maxTokens,
         context: input.context,
         ...(input.systemPromptOverride ? { systemPromptOverride: input.systemPromptOverride } : {}),
+        ...(input.writingStyleGuide ? { writingStyleGuide: input.writingStyleGuide } : {}),
       },
       {
         responseType: 'stream',
@@ -249,6 +252,7 @@ export async function generatePipelinePlainText(input: {
   maxTokens?: number;
   timeoutMs?: number;
   systemPromptOverride?: string;
+  writingStyleGuide?: { version: number; entryIds: string[]; block: string };
   signal?: AbortSignal;
 }): Promise<string> {
   if (input.signal?.aborted) {
@@ -265,6 +269,7 @@ export async function generatePipelinePlainText(input: {
         maxTokens: input.maxTokens,
         context: input.context,
         ...(input.systemPromptOverride ? { systemPromptOverride: input.systemPromptOverride } : {}),
+        ...(input.writingStyleGuide ? { writingStyleGuide: input.writingStyleGuide } : {}),
       },
       {
         timeout: input.timeoutMs ?? 180000,

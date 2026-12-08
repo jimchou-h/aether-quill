@@ -92,6 +92,12 @@ export const GenerationErrorCodes = {
   ChapterAiReviewFixIncomplete: 1344,
   /** 同一工作稿已有验收在进行中 */
   ChapterAiReviewInProgress: 1345,
+  /** 文风指南请求无效、来源章节不可用或超出提取预算 */
+  ChapterWritingStyleGuideInvalid: 1346,
+  /** 文风指南提取未完成：上游失败、截断或引文无法核实 */
+  ChapterWritingStyleGuideIncomplete: 1347,
+  /** 文风指南版本冲突 */
+  ChapterWritingStyleGuideConflict: 1348,
 } as const;
 
 /**
@@ -174,6 +180,9 @@ export function getHttpStatusCode(errorCode: ErrorCode): number {
     if (errorCode === 1343) return 400;
     if (errorCode === 1344) return 502;
     if (errorCode === 1345) return 409;
+    if (errorCode === 1346) return 400;
+    if (errorCode === 1347) return 502;
+    if (errorCode === 1348) return 409;
     if (errorCode === 1311) return 504;
     if (errorCode === 1313) return 500;
     if (errorCode === 1317) return 413;
@@ -259,6 +268,9 @@ export function getErrorMessage(errorCode: ErrorCode): string {
     1343: 'Chapter AI review fix selection stale or conflicting',
     1344: 'Chapter AI review fix incomplete',
     1345: 'Chapter AI review already in progress',
+    1346: 'Writing style guide request invalid',
+    1347: 'Writing style guide extraction incomplete',
+    1348: 'Writing style guide version conflict',
     // Config errors
     1400: 'Prompt config not found',
     1401: 'System prompt text required',

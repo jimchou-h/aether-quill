@@ -1,6 +1,11 @@
-import { buildFallbackChapterSummary, normalizeChapterSummary } from '@aether-quill/config';
+import {
+  buildFallbackChapterSummary,
+  formatChapterSummaryTemplate,
+  normalizeChapterSummary,
+  validateChapterSummaryTemplate,
+} from '@aether-quill/config';
 
-export type ChapterSummarySource = 'llm' | 'fallback';
+export type ChapterSummarySource = 'llm' | 'fallback' | 'manual';
 
 export { buildFallbackChapterSummary };
 
@@ -24,10 +29,13 @@ export function resolveChapterSummaryOnContentWrite(input: {
 } {
   const now = input.now ?? new Date();
   const existingSummary = input.existing?.summary?.trim() ?? '';
-  if (input.existing?.summarySource === 'llm' && existingSummary) {
+  if (
+    (input.existing?.summarySource === 'llm' || input.existing?.summarySource === 'manual') &&
+    existingSummary
+  ) {
     return {
       summary: input.existing.summary ?? existingSummary,
-      summarySource: 'llm',
+      summarySource: input.existing.summarySource,
       summaryUpdatedAt: input.existing.summaryUpdatedAt ?? now,
     };
   }
@@ -80,4 +88,25 @@ export function resolveChapterSummaryOnOptimizeApply(input: {
 /** LLM 返回文本二次规范化；失败返回 null，由调用方走 fallback。 */
 export function normalizeLlmChapterSummary(raw: string): string | null {
   return normalizeChapterSummary(raw);
+}
+
+/**
+ * 只把精简结果中的超限栏位合并回首次结果，其余栏位逐字保留。
+ * 合并后仍不合格时返回 null，由调用方保留既有摘要。
+ */
+export function mergeRefinedChapterSummaryFields(
+  firstRaw: string,
+  refinedRaw: string
+): string | null {
+  const first = validateChapterSummaryTemplate(firstRaw);
+  const refined = validateChapterSummaryTemplate(refinedRaw);
+  if (!first.fields || !refined.fields || first.overLimit.length === 0) {
+    return null;
+  }
+  const fields = { ...first.fields };
+  for (const field of first.overLimit) {
+    fields[field] = refined.fields[field];
+  }
+  const merged = formatChapterSummaryTemplate(fields);
+  return validateChapterSummaryTemplate(merged).valid ? merged : null;
 }

@@ -192,6 +192,10 @@ export function shouldIncludePriorChapterNarrative(templateKey: string): boolean
   if (isChapterRefinementTemplateKey(templateKey)) {
     return false;
   }
+  // 下一章讨论由 API 端按话题、预算和章号组装材料；编排器不再重复注入近期/语义摘要。
+  if (templateKey.trim() === 'next_chapter_discussion') {
+    return false;
+  }
   return !isWorkbenchOptimizeTemplateKey(templateKey);
 }
 

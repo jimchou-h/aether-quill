@@ -37,8 +37,12 @@ import {
   processContentSafety,
   sanitizeProjectContentSafetyRules,
   sanitizeWritingStyleSamples,
+  sanitizeWritingStyleGuide,
   buildStyleSamplePromptBlock,
+  buildWritingStyleGuidePromptBlockWithSelection,
+  selectWritingStyleGuideEntriesForTask,
   isWritingStyleInjectionTemplateKey,
+  isWritingStyleGuideInjectionTemplateKey,
   isRefinementUtilityStageTemplateKey,
   selectWritingStyleSamplesForTask,
   normalizeGenerationModelId,
@@ -51,9 +55,11 @@ import {
   type ResolvedGenerationCallProfile,
   type UserGenerationPreferences,
   type WritingStyleSample,
+  type ProjectWritingStyleGuide,
 } from '@aether-quill/config';
 import express from 'express';
 import { createCorsMiddleware } from './cors';
+import { resolveFrozenWritingStyleGuide } from './generation/frozen-writing-style-guide';
 import { VectorStore } from './retrieval/vector-store';
 import { Reranker } from './retrieval/reranker';
 import {
@@ -81,8 +87,13 @@ import {
   assertConfirmedOutlineText,
   buildWorkbenchDraftUserPrompt,
 } from './generation/write-chapter-prompt';
-import { indexChapterSummaryInQdrant } from './context/chapter-summary-memory';
+import {
+  indexChapterSummaryInQdrant,
+  indexDiscussionSummaryEntriesInQdrant,
+  retrieveDiscussionEntryHits,
+} from './context/chapter-summary-memory';
 import { buildNarrativeContextText, type NarrativeContextMeta } from './context/narrative-context';
+import { resolveDiscussionSourceEvidence } from './context/discussion-source-evidence';
 import { type PersonaContextPayload } from './context/persona-snapshot';
 import { runPreviewRetrieval, type PreviewRetrievalRequest } from './retrieval/preview-retrieval';
 import {
@@ -146,6 +157,9 @@ interface ContextChapter {
   contentTail?: string;
   /** 由 API 同步：章节已解析的结构化匹配文本，用于知识库标题匹配 */
   structuredMatchingText?: string;
+  /** 正文版本：摘要未改但正文已改时，已采纳的旧依据必须失效 */
+  contentHash?: string;
+  updatedAt?: string;
 }
 
 interface KnowledgeDocumentPayload {
@@ -201,6 +215,8 @@ interface ProjectContext {
   personas?: PersonaContextPayload[];
   /** 项目文风样本库（写作类任务注入 few-shot 参照） */
   writingStyleSamples?: WritingStyleSample[];
+  /** 作者确认的项目文风指南（所有正文与章节大纲生成任务注入） */
+  writingStyleGuide?: ProjectWritingStyleGuide;
   /** 事件卡跨章记忆（默认关闭注入） */
   eventCardMemoryEnabled?: boolean;
   eventCards?: Array<{
@@ -366,6 +382,27 @@ function applyWritingStyleSamplesToContext(
   return selected.map((sample) => sample.id);
 }
 
+function applyWritingStyleGuideToContext(
+  generationContext: GenerationContext,
+  projectCtx: ProjectContext,
+  templateKey: string
+): { version: number; entryIds: string[] } | null {
+  const guide = projectCtx.writingStyleGuide;
+  if (!guide) {
+    return null;
+  }
+  const entries = selectWritingStyleGuideEntriesForTask({ guide, templateKey });
+  if (!entries.length) {
+    return null;
+  }
+  const selected = buildWritingStyleGuidePromptBlockWithSelection({ guide, entries });
+  if (!selected) {
+    return null;
+  }
+  generationContext.styleGuideBlock = selected.block;
+  return { version: guide.version, entryIds: selected.includedEntries.map((entry) => entry.id) };
+}
+
 async function getGenerationContext(
   projectId: string,
   currentChapterNo?: number,
@@ -376,6 +413,10 @@ async function getGenerationContext(
     includeAppearingStaticCards?: boolean;
     appearingCharacters?: string[];
     eventCardQueryText?: string;
+    discussionEvidenceText?: string;
+    discussionEvidenceChapterNos?: number[];
+    priorChapterTailChars?: number;
+    templateKey?: string;
   }
 ): Promise<GenerationContext & { narrativeMeta?: NarrativeContextMeta }> {
   const ctx = getOrCreateContext(projectId);
@@ -390,7 +431,7 @@ async function getGenerationContext(
     chapters: ctx.chapters,
     chapterSummaryPromptCount: ctx.chapterSummaryPromptCount,
     chapterSummaryMemoryCount: ctx.chapterSummaryMemoryCount,
-    priorChapterTailChars: ctx.priorChapterTailChars,
+    priorChapterTailChars: options?.priorChapterTailChars ?? ctx.priorChapterTailChars,
     contextExcerptMaxChars: ctx.contextExcerptMaxChars,
     outlineMaxChars: ctx.outlineMaxChars,
     personaProfileMaxChars: ctx.personaProfileMaxChars,
@@ -406,9 +447,14 @@ async function getGenerationContext(
     includePriorChapterSummaries: options?.includePriorChapterSummaries,
     includeChapterSummaryMemory: options?.includeChapterSummaryMemory,
     includeAppearingStaticCards: options?.includeAppearingStaticCards,
-    eventCardMemoryEnabled: ctx.eventCardMemoryEnabled === true,
-    eventCards: ctx.eventCards,
+    // 下一章讨论只吃作者当前提供的话题与三行摘要派生依据；旧事件卡不参与。
+    eventCardMemoryEnabled:
+      options?.templateKey?.trim() !== 'next_chapter_discussion' &&
+      ctx.eventCardMemoryEnabled === true,
+    eventCards: options?.templateKey?.trim() === 'next_chapter_discussion' ? [] : ctx.eventCards,
     eventCardQueryText: options?.eventCardQueryText ?? chapter?.structuredMatchingText ?? '',
+    discussionEvidenceText: options?.discussionEvidenceText,
+    discussionEvidenceChapterNos: options?.discussionEvidenceChapterNos,
   });
   return {
     systemPromptText: ctx.systemPromptText,
@@ -475,6 +521,12 @@ app.post('/api/summarize', async (req, res) => {
       chapterNo,
       title,
       content,
+      ...(typeof req.body?.originalSummary === 'string'
+        ? { originalSummary: req.body.originalSummary }
+        : {}),
+      ...(Array.isArray(req.body?.retryFields)
+        ? { retryFields: req.body.retryFields.map(String) }
+        : {}),
     });
     res.json({ summary });
   } catch (error) {
@@ -710,7 +762,21 @@ app.post('/api/projects/:projectId/context', (req, res) => {
     context.outlineSummary = payload.outlineSummary;
   }
   if (Array.isArray(payload.chapters)) {
-    context.chapters = payload.chapters;
+    context.chapters = (payload.chapters as unknown[])
+      .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object')
+      .map((row) => ({
+        chapterNo: Number(row.chapterNo),
+        title: String(row.title ?? ''),
+        summary: String(row.summary ?? ''),
+        ...(typeof row.content === 'string' ? { content: row.content } : {}),
+        ...(typeof row.contentTail === 'string' ? { contentTail: row.contentTail } : {}),
+        ...(typeof row.structuredMatchingText === 'string'
+          ? { structuredMatchingText: row.structuredMatchingText }
+          : {}),
+        ...(typeof row.contentHash === 'string' ? { contentHash: row.contentHash } : {}),
+        ...(typeof row.updatedAt === 'string' ? { updatedAt: row.updatedAt } : {}),
+      }))
+      .filter((chapter) => Number.isFinite(chapter.chapterNo) && chapter.chapterNo > 0);
   }
   if (typeof payload.selectedRelationMemory === 'string') {
     context.selectedRelationMemory = payload.selectedRelationMemory;
@@ -920,6 +986,9 @@ app.post('/api/projects/:projectId/context', (req, res) => {
   if (payload.writingStyleSamples !== undefined) {
     context.writingStyleSamples = sanitizeWritingStyleSamples(payload.writingStyleSamples);
   }
+  if (payload.writingStyleGuide !== undefined) {
+    context.writingStyleGuide = sanitizeWritingStyleGuide(payload.writingStyleGuide);
+  }
 
   context.updatedAt = new Date().toISOString();
   res.json({ ok: true, projectId, updatedAt: context.updatedAt });
@@ -978,10 +1047,39 @@ app.post('/api/projects/:projectId/chapters/:chapterNo/index-summary', async (re
       title: title?.trim() || `第${chapterNo}章`,
       summary: summary.trim(),
     });
+    await indexDiscussionSummaryEntriesInQdrant({
+      projectId,
+      chapterNo,
+      title: title?.trim() || `第${chapterNo}章`,
+      summary: summary.trim(),
+    });
     res.json({ ok: true, chapterNo });
   } catch (error) {
     console.error('Index chapter summary failed:', error);
     res.status(500).json({ error: 'Index chapter summary failed' });
+  }
+});
+
+app.post('/api/projects/:projectId/discussion-entries/search', async (req, res) => {
+  const projectId = req.params.projectId;
+  const { query, targetChapterNo, maxCount } = req.body as {
+    query?: string;
+    targetChapterNo?: number;
+    maxCount?: number;
+  };
+  const target = Number(targetChapterNo);
+  if (!projectId || !Number.isFinite(target) || target <= 0) {
+    return res.status(400).json({ error: 'invalid targetChapterNo' });
+  }
+  try {
+    const hits = await retrieveDiscussionEntryHits(projectId, query ?? '', {
+      targetChapterNo: target,
+      maxCount: Math.min(20, Math.max(0, Number(maxCount) || 0)),
+    });
+    res.json({ hits });
+  } catch (error) {
+    console.error('Discussion entry search failed:', error);
+    res.status(500).json({ error: 'Discussion entry search failed' });
   }
 });
 
@@ -1011,6 +1109,7 @@ app.post('/api/generate', async (req, res) => {
     context: extraContext,
     systemPromptOverride,
     templateKey,
+    writingStyleGuide: frozenWritingStyleGuideRaw,
   } = req.body;
 
   if (!projectId || !prompt) {
@@ -1020,6 +1119,8 @@ app.post('/api/generate', async (req, res) => {
   const ragEnv = getResolvedRagInfrastructureEnv();
   const projectCtx = getOrCreateContext(projectId);
   const extra = extraContext as Record<string, unknown> | undefined;
+  const frozenWritingStyleGuideState = resolveFrozenWritingStyleGuide(frozenWritingStyleGuideRaw);
+  const frozenWritingStyleGuide = frozenWritingStyleGuideState.guide;
   // F4：精修 run 冻结的参考材料（人物 / 知识 / 文风样本）。有值时不再从当前 projectCtx 检索 / 选样。
   const frozenReferenceMaterials = readFrozenReferenceMaterials(extra);
   const tk = typeof templateKey === 'string' ? templateKey.trim() : '';
@@ -1227,6 +1328,7 @@ app.post('/api/generate', async (req, res) => {
     };
   } else {
     generationContext = await getGenerationContext(projectId, narrativeCurrentChapter, {
+      templateKey: tk,
       includeNextChapterHead: shouldIncludeNextChapterHead({ templateKey: tk, extra }),
       includePriorChapterSummaries: shouldIncludePriorChapterNarrative(tk),
       includeChapterSummaryMemory: shouldIncludePriorChapterNarrative(tk),
@@ -1238,6 +1340,15 @@ app.post('/api/generate', async (req, res) => {
           : typeof prompt === 'string'
             ? prompt.slice(0, 800)
             : undefined,
+      discussionEvidenceText:
+        typeof extra?.discussionEvidenceText === 'string'
+          ? extra.discussionEvidenceText
+          : undefined,
+      discussionEvidenceChapterNos: Array.isArray(extra?.discussionEvidenceChapterNos)
+        ? extra.discussionEvidenceChapterNos.map(Number).filter((n: number) => Number.isFinite(n))
+        : undefined,
+      priorChapterTailChars:
+        typeof extra?.priorChapterTailChars === 'number' ? extra.priorChapterTailChars : undefined,
     });
   }
   const narrativeMeta = generationContext.narrativeMeta;
@@ -1275,6 +1386,7 @@ app.post('/api/generate', async (req, res) => {
     : retrievedEvidence.trim() || undefined;
 
   let injectedStyleSampleIds: string[] = [];
+  let injectedStyleGuide: { version: number; entryIds: string[] } | null = null;
   if (frozenReferenceMaterials) {
     // F4：精修 run 用 run 冻结的参考材料组装最终消息，不读当前 projectCtx 的人物 / 知识 / 文风样本。
     // buildUserMessage 会忽略 narrativeContext / retrievedEvidence / styleSampleBlock，改用冻结块。
@@ -1291,6 +1403,21 @@ app.post('/api/generate', async (req, res) => {
       tk,
       narrativeCurrentChapter
     );
+  }
+  // 文风指南与参考材料相互独立：精修 run 也按冻结值注入，其余写作任务用当前指南。
+  if (isWritingStyleGuideInjectionTemplateKey(tk)) {
+    if (frozenWritingStyleGuideState.provided) {
+      // 已声明冻结却无法解析时不再回退当前指南，避免破坏冻结语义
+      if (frozenWritingStyleGuide?.block) {
+        generationContext.styleGuideBlock = frozenWritingStyleGuide.block;
+        injectedStyleGuide = {
+          version: frozenWritingStyleGuide.version,
+          entryIds: frozenWritingStyleGuide.entryIds,
+        };
+      }
+    } else {
+      injectedStyleGuide = applyWritingStyleGuideToContext(generationContext, projectCtx, tk);
+    }
   }
 
   const resolvedProfile = resolveGenerationCallProfileForProject(
@@ -1326,6 +1453,12 @@ app.post('/api/generate', async (req, res) => {
     ...(templateKey ? { templateKey } : {}),
     ...(injectedStyleSampleIds.length > 0
       ? { writing_style_sample_ids: injectedStyleSampleIds }
+      : {}),
+    ...(injectedStyleGuide
+      ? {
+          writing_style_guide_version: injectedStyleGuide.version,
+          writing_style_guide_entry_ids: injectedStyleGuide.entryIds,
+        }
       : {}),
     ...(narrativeMeta || {}),
   };
@@ -1451,6 +1584,7 @@ app.post('/api/generate/draft', async (req, res) => {
     confirmedOutlineText: bodyOutline,
     outlineId,
     outlineTraceId,
+    discussionSources = [],
   } = req.body;
 
   let confirmedOutlineText: string;
@@ -1569,6 +1703,28 @@ app.post('/api/generate/draft', async (req, res) => {
     context,
     req.body?.temperature
   );
+  const discussionResolution = resolveDiscussionSourceEvidence({
+    refs: discussionSources,
+    chapters: context.chapters.map((chapter) => ({
+      chapterNo: chapter.chapterNo,
+      title: chapter.title,
+      summary: chapter.summary,
+      ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+      ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
+    })),
+    targetChapterNo: chapterNo,
+    outlineText: confirmedOutlineText,
+    // chapterSummaryMemoryCount 只约束自动召回；作者已采纳的来源不受其限制。
+    maxChapters: Math.max(3, context.chapterSummaryMemoryCount),
+  });
+  if (discussionResolution.meta.discussion_sources_changed) {
+    writeSse({
+      event: 'sources_changed',
+      data: '部分讨论来源已变化或被大纲删除，已使用当前可核实材料',
+      ...discussionResolution.meta,
+    });
+  }
+
   const generationContext = await getGenerationContext(
     projectId,
     chapterNo > 0 ? chapterNo : undefined,
@@ -1576,6 +1732,9 @@ app.post('/api/generate/draft', async (req, res) => {
       appearingCharacters: Array.isArray(task.appearingCharacters)
         ? task.appearingCharacters.map(String).filter((n: string) => n.trim().length >= 2)
         : undefined,
+      discussionEvidenceText: discussionResolution.blockText,
+      discussionEvidenceChapterNos: discussionResolution.chapterNos,
+      templateKey: WRITE_CHAPTER_DRAFT_TEMPLATE_KEY,
     }
   );
   const draftNarrativeMeta = generationContext.narrativeMeta;
@@ -1587,6 +1746,11 @@ app.post('/api/generate/draft', async (req, res) => {
     context,
     WRITE_CHAPTER_DRAFT_TEMPLATE_KEY,
     chapterNo > 0 ? chapterNo : undefined
+  );
+  const injectedStyleGuide = applyWritingStyleGuideToContext(
+    generationContext,
+    context,
+    WRITE_CHAPTER_DRAFT_TEMPLATE_KEY
   );
 
   const prompt = buildWorkbenchDraftUserPrompt(
@@ -1644,7 +1808,14 @@ app.post('/api/generate/draft', async (req, res) => {
       ...(injectedStyleSampleIds.length > 0
         ? { writing_style_sample_ids: injectedStyleSampleIds }
         : {}),
+      ...(injectedStyleGuide
+        ? {
+            writing_style_guide_version: injectedStyleGuide.version,
+            writing_style_guide_entry_ids: injectedStyleGuide.entryIds,
+          }
+        : {}),
       ...(draftNarrativeMeta || {}),
+      ...discussionResolution.meta,
     },
     useSSE: true,
     model: resolvedProfile.model,

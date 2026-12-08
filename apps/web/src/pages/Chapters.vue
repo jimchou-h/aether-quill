@@ -41,6 +41,7 @@ import {
   formatChapterAfterSaveProgressMessage,
 } from '../utils/chapterAfterSave';
 import { confirmAction } from '../composables/useAppConfirm';
+import { chapterSummaryVersion } from '../utils/chapterSummaryForm';
 import { resolveOptimizeEntryGuard } from '../utils/chapterRefinement';
 import {
   applyChapterLockResult,
@@ -56,6 +57,9 @@ const submitting = ref(false);
 const savingChapterNo = ref<number | null>(null);
 const batchSummarizing = ref(false);
 const summarizingChapterNo = ref<number | null>(null);
+const summarySavingChapterNo = ref<number | null>(null);
+const summaryEditingChapterNo = ref<number | null>(null);
+const summaryFormError = ref('');
 const generatingRelationChapterNo = ref<number | null>(null);
 const latestSummaryJob = ref<SummaryJob | null>(null);
 const message = ref('');
@@ -452,6 +456,9 @@ async function pollSummaryJob(jobId: string) {
 }
 
 function summarySourceText(source?: ChapterSummarySource) {
+  if (source === 'manual') {
+    return '人工摘要';
+  }
   if (source === 'llm') {
     return '语义摘要';
   }
@@ -478,6 +485,30 @@ function jobStatusText(job: SummaryJob | null) {
 
 async function handleSummarizeChapter(chapterNo: number) {
   errorMessage.value = '';
+  const chapter = chapters.value.find((item) => item.chapterNo === chapterNo);
+  let replacePayload: {
+    confirmReplace: boolean;
+    expectedVersion?: string;
+    expectedChapterUpdatedAt?: string;
+  } = {
+    confirmReplace: false,
+  };
+  if (chapter?.summarySource === 'manual') {
+    const confirmed = await confirmAction({
+      title: '替换人工摘要？',
+      content: `第 ${chapterNo} 章已有人工摘要。重新生成会用 AI 结果替换它；若生成失败或版本已变化，原人工摘要会保留。`,
+      okText: '确认替换',
+      cancelText: '取消',
+    });
+    if (!confirmed) {
+      return;
+    }
+    replacePayload = {
+      confirmReplace: true,
+      expectedVersion: await chapterSummaryVersion(chapter.summary),
+      expectedChapterUpdatedAt: chapter.updatedAt,
+    };
+  }
   const started = tryStartAiTaskProgress(aiTaskProgress, {
     taskKey: 'chapter.summarize',
     message: `正在生成第 ${chapterNo} 章摘要…`,
@@ -492,7 +523,11 @@ async function handleSummarizeChapter(chapterNo: number) {
 
   summarizingChapterNo.value = chapterNo;
   try {
-    const created = await apiClient.createChapterSummaryJob(projectId.value, chapterNo);
+    const created = await apiClient.createChapterSummaryJob(
+      projectId.value,
+      chapterNo,
+      replacePayload
+    );
     latestSummaryJob.value = created;
     applyAiTaskProgressEvent(aiTaskProgress, {
       traceId: created.id,
@@ -518,6 +553,11 @@ async function handleSummarizeChapter(chapterNo: number) {
 
     if (finalJob.status === 'completed') {
       const latest = finalJob.summaries.find((item) => item.chapterNo === chapterNo);
+      if (latest?.skipped) {
+        completeAiTaskProgress(aiTaskProgress, `第 ${chapterNo} 章人工摘要已保留`);
+        message.value = presentInfo(`第${chapterNo}章人工摘要已保留：${latest.reason || ''}`);
+        return;
+      }
       completeAiTaskProgress(
         aiTaskProgress,
         `第 ${chapterNo} 章摘要已完成（${summarySourceText(latest?.summarySource)}）`
@@ -535,6 +575,37 @@ async function handleSummarizeChapter(chapterNo: number) {
     failAiTaskProgress(aiTaskProgress, '触发章节摘要失败');
   } finally {
     summarizingChapterNo.value = null;
+  }
+}
+
+async function handleSaveSummary(payload: {
+  chapterNo: number;
+  plot: string;
+  characters: string;
+  openThreads: string;
+  token: number;
+  expectedVersion?: string;
+  expectedChapterUpdatedAt?: string;
+}) {
+  errorMessage.value = '';
+  summaryFormError.value = '';
+  summarySavingChapterNo.value = payload.chapterNo;
+  summaryEditingChapterNo.value = payload.chapterNo;
+  try {
+    await apiClient.updateChapterSummary(projectId.value, payload.chapterNo, {
+      plot: payload.plot,
+      characters: payload.characters,
+      openThreads: payload.openThreads,
+      expectedVersion: payload.expectedVersion,
+      expectedChapterUpdatedAt: payload.expectedChapterUpdatedAt,
+    });
+    await loadWorkspace();
+    message.value = presentSuccess(`第${payload.chapterNo}章人工摘要已保存`);
+  } catch (error) {
+    summaryFormError.value = presentErrorFromCaught(error, '保存人工摘要失败');
+  } finally {
+    summarySavingChapterNo.value = null;
+    summaryEditingChapterNo.value = null;
   }
 }
 
@@ -849,6 +920,9 @@ onUnmounted(() => {
       :saving-chapter-no="savingChapterNo"
       :parsing-structured-chapter-no="parsingStructuredChapterNo"
       :locking-chapter-no="lockingChapterNo"
+      :summary-saving-chapter-no="summarySavingChapterNo"
+      :summary-editing-chapter-no="summaryEditingChapterNo"
+      :summary-form-error="summaryFormError"
       @select="selectedChapterNo = $event"
       @summarize="handleSummarizeChapter"
       @generate-relation-events="handleGenerateChapterRelationEvents"
@@ -858,6 +932,7 @@ onUnmounted(() => {
       @parse-structured="handleParseStructuredChapter"
       @delete="handleDeleteChapter"
       @toggle-lock="handleToggleChapterLock"
+      @save-summary="handleSaveSummary"
     />
 
     <ChapterImportDialog

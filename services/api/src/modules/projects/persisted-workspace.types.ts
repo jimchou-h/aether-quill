@@ -2,6 +2,8 @@
  * 与 `data/project-workspaces.json` 落盘结构一致（供 PG 同步与迁移脚本共用）。
  */
 
+import type { ProjectWritingStyleGuide } from '@aether-quill/config';
+
 /** 章节侧持久化的结构化匹配信息（与 Prisma `Chapter.structuredInfo` 对齐） */
 export interface ChapterStructuredInfoPersisted {
   matchingText: string;
@@ -12,6 +14,19 @@ export interface ChapterStructuredInfoPersisted {
   parseSource?: 'workbench' | 'chapter';
   parsedAt?: string;
   lastError?: string;
+  /** 从下一章讨论采纳时带入的、已复核的前文引用（刷新后仍可追溯）。 */
+  /** 采纳时完整大纲的指纹，避免 narrativeSummary 截断影响生成前复核。 */
+  discussionOutlineDigest?: string;
+  discussionEvidenceRefs?: Array<{
+    chapterNo: number;
+    field: string;
+    kind: string;
+    fingerprint: string;
+    hits: string[];
+    contentVersion?: string;
+    semantic?: boolean;
+    outlineDigest?: string;
+  }>;
 }
 
 export interface PersistedProjectState {
@@ -69,6 +84,7 @@ export interface PersistedProjectState {
         createdAt: string;
         updatedAt: string;
       }>;
+      writingStyleGuide?: ProjectWritingStyleGuide;
       generationWritingModel?: string | null;
       generationUtilityModel?: string | null;
       writingGenerationTemperature?: number | null;

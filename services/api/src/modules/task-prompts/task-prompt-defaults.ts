@@ -35,6 +35,10 @@ import {
   CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
 } from '../projects/chapter-ai-review.util';
 import {
+  WRITING_STYLE_GUIDE_EXTRACT_TEMPLATE_KEY,
+  WRITING_STYLE_GUIDE_SYSTEM_PROMPT,
+} from '../projects/writing-style-guide.util';
+import {
   CHAPTER_REFINEMENT_INSPECT_SYSTEM_PROMPT,
   CHAPTER_REFINEMENT_INSPECT_TEMPLATE_KEY,
   CHAPTER_REFINEMENT_PLAN_SYSTEM_PROMPT,
@@ -53,8 +57,18 @@ export interface TaskPromptDefinition {
   defaultText: string;
 }
 
+import {
+  NEXT_CHAPTER_DISCUSSION_TEMPLATE_KEY,
+  NEXT_CHAPTER_DISCUSSION_TASK_INSTRUCTION,
+} from '../projects/next-chapter-discussion.prompt.util';
+
 /** 项目 task prompt 白名单（文笔优化三模式 + 按场成稿） */
 export const TASK_PROMPT_DEFINITIONS: TaskPromptDefinition[] = [
+  {
+    templateKey: NEXT_CHAPTER_DISCUSSION_TEMPLATE_KEY,
+    name: '下一章讨论',
+    defaultText: NEXT_CHAPTER_DISCUSSION_TASK_INSTRUCTION,
+  },
   {
     templateKey: CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
     name: '文笔优化 · 方案',
@@ -114,6 +128,11 @@ export const TASK_PROMPT_DEFINITIONS: TaskPromptDefinition[] = [
     templateKey: CHAPTER_AI_REVIEW_FIX_TEMPLATE_KEY,
     name: '文笔优化 · AI 验收定点修复',
     defaultText: CHAPTER_AI_REVIEW_FIX_SYSTEM_PROMPT,
+  },
+  {
+    templateKey: WRITING_STYLE_GUIDE_EXTRACT_TEMPLATE_KEY,
+    name: '文风库 · 从章节提取指南',
+    defaultText: WRITING_STYLE_GUIDE_SYSTEM_PROMPT,
   },
   {
     templateKey: CHAPTER_OPTIMIZE_WORKBENCH_PLAN_SCENE_TEMPLATE_KEY,

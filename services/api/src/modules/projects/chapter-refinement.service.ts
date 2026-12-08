@@ -233,6 +233,8 @@ export class ChapterRefinementService implements OnModuleInit, OnModuleDestroy {
         modelRoutes: materials.modelRoutes,
         // F4：冻结 run 实际注入的人物 / 知识 / 文风参考材料；运行中修改来源不影响本 run
         referenceMaterials: materials.referenceMaterials,
+        // 文风指南随 run 冻结，rewrite / repair 每次调用下发
+        writingStyleGuide: materials.writingStyleGuide,
         // 6.1：把创建请求的 trace id 冻结进快照，便于把 run 关联回发起请求（不含凭据）
         creationTraceId: typeof traceId === 'string' && traceId.trim() ? traceId.trim() : null,
         resolvedPolicy: policy,

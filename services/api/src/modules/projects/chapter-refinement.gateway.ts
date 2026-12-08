@@ -20,6 +20,7 @@ import type {
   RefinementFrozenReferenceMaterials,
   RefinementModelRoute,
 } from './chapter-refinement.types';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 
 export interface RefinementGenerationRequest {
   projectId: string;
@@ -50,6 +51,8 @@ export interface RefinementGenerationRequest {
    * 运行中修改角色卡 / 知识文档 / 样本不影响本 run。
    */
   frozenReferenceMaterials?: RefinementFrozenReferenceMaterials;
+  /** run 创建时冻结的文风指南；仅写作档（rewrite / repair）下发 */
+  writingStyleGuide?: FrozenWritingStyleGuideBlock;
   signal: AbortSignal;
 }
 
@@ -84,6 +87,7 @@ export class OrchestratorRefinementGateway implements RefinementGenerationGatewa
         templateKey: request.templateKey,
         ...(typeof request.maxTokens === 'number' ? { maxTokens: request.maxTokens } : {}),
         systemPromptOverride: request.systemPromptText,
+        ...(request.writingStyleGuide ? { writingStyleGuide: request.writingStyleGuide } : {}),
         context: {
           chapterNo: request.chapterNo,
           ...(request.projectSystemPromptText !== undefined

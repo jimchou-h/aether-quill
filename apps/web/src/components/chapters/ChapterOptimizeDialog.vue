@@ -1123,6 +1123,9 @@ async function runSingleDraftPass(input: {
         ? {
             instruction: instruction.value.trim(),
             rewriteMode: 'direct',
+            ...(selectedPersonaNames.value.length
+              ? { appearingCharacters: [...selectedPersonaNames.value] }
+              : {}),
           }
         : {
             instruction: instruction.value.trim(),
@@ -1132,6 +1135,9 @@ async function runSingleDraftPass(input: {
             rewriteMode: 'from-plan',
             ...(input.sourceText ? { sourceText: input.sourceText } : {}),
             ...(input.reviewGaps ? { reviewGaps: input.reviewGaps } : {}),
+            ...(selectedPersonaNames.value.length
+              ? { appearingCharacters: [...selectedPersonaNames.value] }
+              : {}),
           },
       {
         onStart: (event) => {

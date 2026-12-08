@@ -21,5 +21,7 @@ export {
 export * from './content-safety';
 export * from './chapter-review';
 export * from './writing-style-samples';
+export * from './writing-style-guide';
 export * from './generation-profile';
 export * from './chapter-summary';
+export * from './chapter-summary/discussion-index';

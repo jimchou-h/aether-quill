@@ -13,6 +13,10 @@ post:
     End event may include `contentSafety` (`ContentSafetyScanResult`) and `finalText` when post-scan rewrite occurs.
 
     Trace 上下文会记录 `outlineId`、`outlineTraceId` 以便回溯正文来源大纲。
+
+    从「讨论下一章」采纳大纲进入的正文请求可携带 `discussionSources`：每项含来源章号、
+    命中字段、摘要指纹与命中文本。服务端按当前章节材料复核指纹、章号与大纲相关性，
+    仅将仍可核实的依据注入 Prompt；大纲改动或材料失效时该来源自动剔除并在响应中提示来源变化。
   security:
     - BearerAuth: []
   requestBody:

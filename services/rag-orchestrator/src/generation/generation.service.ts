@@ -16,7 +16,8 @@
 import axios from 'axios';
 import {
   buildChapterSummaryPromptRules,
-  normalizeChapterSummary,
+  formatChapterSummaryTemplate,
+  parseChapterSummaryTemplate,
   resolveGenerationCallProfile,
   resolveLlmChatProviderEndpoint,
   type LlmChatProviderId,
@@ -127,6 +128,17 @@ function formatProviderHttpError(
   const detailPart = detail ? `: ${detail}` : fallbackMessage ? `: ${fallbackMessage}` : '';
   return new Error(
     `${vendor} 调用失败${statusPart} (model=${meta.model}, url=${meta.providerUrl})${detailPart}`
+  );
+}
+
+/** 摘要类短调用的统一截断判定：finish_reason 优先，usage 缺失时不能放松。 */
+export function isUtilityGenerationTruncated(
+  result: { finishReason?: string; usage?: { completionTokens?: number } },
+  maxTokens: number
+): boolean {
+  return (
+    result.finishReason === 'length' ||
+    (result.usage?.completionTokens ?? 0) >= Math.max(1, maxTokens)
   );
 }
 
@@ -507,20 +519,64 @@ export class GenerationService {
     ].join('\n');
   }
 
+  /** 超限栏位只精简一次：其余栏位必须原样保留，输出仍是完整三行。 */
+  buildChapterSummaryRefinePrompt(input: {
+    chapterNo: number;
+    title: string;
+    content: string;
+    originalSummary: string;
+    retryFields: string[];
+  }): string {
+    const fields = parseChapterSummaryTemplate(input.originalSummary);
+    const fixed = fields ? formatChapterSummaryTemplate(fields) : input.originalSummary;
+    return [
+      '上一版章节摘要的指定栏位超过长度上限。请只精简这些栏位，其余栏位逐字保留。',
+      '仍严格按三行模板输出，不得增减行、改标签或添加说明。',
+      `需要精简的栏位：${input.retryFields.join('、')}`,
+      `上一版摘要：\n${fixed}`,
+      '',
+      `章节：第${input.chapterNo}章 ${input.title}`,
+      '正文：',
+      input.content,
+    ].join('\n');
+  }
+
   async summarizeChapterContent(input: {
     chapterNo: number;
     title: string;
     content: string;
+    originalSummary?: string;
+    retryFields?: string[];
   }): Promise<string> {
-    const prompt = this.buildChapterSummaryPrompt(input);
+    const retryFields = Array.isArray(input.retryFields)
+      ? input.retryFields.filter((field) => ['plot', 'characters', 'openThreads'].includes(field))
+      : [];
+    const prompt =
+      retryFields.length > 0 && input.originalSummary
+        ? this.buildChapterSummaryRefinePrompt({
+            chapterNo: input.chapterNo,
+            title: input.title,
+            content: input.content,
+            originalSummary: input.originalSummary,
+            retryFields,
+          })
+        : this.buildChapterSummaryPrompt(input);
     const profile = this.resolveUtilityCallProfile();
+    // 三栏合计可达 620 字，token 上限必须容纳标签与中文编码。
+    const maxTokens = 1024;
     const result = await this.callProviderApi(prompt, {
-      maxTokens: 512,
+      maxTokens,
       temperature: profile.temperature,
       model: profile.model,
       provider: profile.provider,
     });
-    return normalizeChapterSummary(result.content) ?? '';
+    // 供应商明确截断时，即使没有 usage 数据，也不能接受碰巧凑齐三栏的半截摘要。
+    if (isUtilityGenerationTruncated(result, maxTokens)) {
+      return '';
+    }
+    const fields = parseChapterSummaryTemplate(result.content);
+    // 超长字段也原样返回，调用方才能定位需要精简的栏位；格式无效才视为失败。
+    return fields ? formatChapterSummaryTemplate(fields) : '';
   }
 
   buildChapterRelationEventExtractPrompt(input: {
@@ -1084,6 +1140,7 @@ export class GenerationService {
   ): Promise<{
     content: string;
     usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+    finishReason?: string;
   }> {
     const provider = this.resolveProviderConfig(options?.provider);
     const messages =
@@ -1114,6 +1171,7 @@ export class GenerationService {
       const choice = response.data?.choices?.[0];
       return {
         content: choice?.message?.content || '',
+        finishReason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined,
         usage: response.data?.usage
           ? {
               promptTokens: response.data.usage.prompt_tokens || 0,

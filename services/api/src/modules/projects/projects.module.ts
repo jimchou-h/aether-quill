@@ -35,6 +35,13 @@ import { ProjectsService } from './projects.service';
 import { EditorChatController } from './editor-chat.controller';
 import { EditorChatService, OrchestratorEditorChatGateway } from './editor-chat.service';
 import type { EditorChatProjectsPort } from './editor-chat.service';
+import { NextChapterDiscussionController } from './next-chapter-discussion.controller';
+import type { NextChapterDiscussionSummaryPort } from './next-chapter-discussion.controller';
+import {
+  NextChapterDiscussionService,
+  OrchestratorNextChapterDiscussionGateway,
+} from './next-chapter-discussion.service';
+import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussion.service';
 
 @Module({
   imports: [
@@ -44,7 +51,12 @@ import type { EditorChatProjectsPort } from './editor-chat.service';
     forwardRef(() => PromptTemplatesModule),
     forwardRef(() => TaskPromptsModule),
   ],
-  controllers: [ProjectsController, ChapterRefinementController, EditorChatController],
+  controllers: [
+    ProjectsController,
+    ChapterRefinementController,
+    EditorChatController,
+    NextChapterDiscussionController,
+  ],
   providers: [
     ProjectsService,
     ChapterAutoLoopService,
@@ -119,6 +131,62 @@ import type { EditorChatProjectsPort } from './editor-chat.service';
         return new EditorChatService(port, gateway);
       },
       inject: [ProjectsService, PromptTemplatesService, OrchestratorEditorChatGateway],
+    },
+    OrchestratorNextChapterDiscussionGateway,
+    {
+      provide: 'NEXT_CHAPTER_DISCUSSION_SUMMARY_PORT',
+      useFactory: (projects: ProjectsService): NextChapterDiscussionSummaryPort => ({
+        updateManualSummary: (projectId, chapterNo, payload, userId) =>
+          projects.updateChapterSummaryManual(projectId, chapterNo, payload, userId),
+      }),
+      inject: [ProjectsService],
+    },
+    {
+      provide: NextChapterDiscussionService,
+      useFactory: (
+        projects: ProjectsService,
+        promptTemplates: PromptTemplatesService,
+        taskPrompts: TaskPromptsService,
+        gateway: OrchestratorNextChapterDiscussionGateway
+      ) => {
+        const port: NextChapterDiscussionProjectsPort = {
+          checkAccess: (projectId, userId) => {
+            projects.checkAccess(projectId, userId);
+          },
+          getChapters: (projectId) =>
+            projects.getKnowledge(projectId).chapters.map((chapter) => ({
+              chapterNo: chapter.chapterNo,
+              title: chapter.title,
+              content: chapter.content,
+              summary: chapter.summary,
+              ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
+              ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
+              ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+              ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
+            })),
+          getOutlineSummary: (projectId) => projects.getKnowledge(projectId).outlineSummary,
+          getChapterSummaryMemoryCount: (projectId) =>
+            projects.getSettings(projectId).chapterSummaryMemoryCount,
+          getWorkbenchDiscussionState: (projectId, chapterNo) =>
+            projects.getWorkbenchDiscussionState(projectId, chapterNo),
+          retrieveDiscussionEntryHits: (projectId, query, opts) =>
+            projects.retrieveDiscussionEntryHits(projectId, query, opts),
+          resolveProjectSystemPromptText: (projectId) =>
+            promptTemplates.resolveProjectSystemPromptText(projectId),
+          resolveTaskSystemPrompt: (projectId, templateKey) =>
+            taskPrompts.resolveTaskSystemPrompt(projectId, templateKey),
+          getRagOrchestratorUrl: () => projects.getRagOrchestratorUrlForPipeline(),
+          adoptDiscussionOutline: (projectId, chapterNo, payload, userId) =>
+            projects.adoptDiscussionOutline(projectId, chapterNo, payload, userId),
+        };
+        return new NextChapterDiscussionService(port, gateway);
+      },
+      inject: [
+        ProjectsService,
+        PromptTemplatesService,
+        TaskPromptsService,
+        OrchestratorNextChapterDiscussionGateway,
+      ],
     },
   ],
   exports: [ProjectsService, ChapterAutoLoopService, EventCardsService, ChapterRefinementService],

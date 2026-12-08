@@ -52,6 +52,8 @@ export type NarrativeContextMeta = {
   persona_snapshot_as_of_chapter: number | null;
   appearing_persona_injected_count: number;
   outline_budget_mode: 'full' | 'sectioned' | 'truncated' | 'omitted' | null;
+  discussion_source_injected: boolean;
+  discussion_source_chapter_nos: number[];
 };
 
 export type NarrativeContextBuildInput = {
@@ -89,6 +91,10 @@ export type NarrativeContextBuildInput = {
   eventCardMemoryEnabled?: boolean;
   /** 召回 query（优化要求 / 结构匹配文本等） */
   eventCardQueryText?: string;
+  /** 讨论采纳并已复核的前文依据块（正文生成时与小章节摘要去重） */
+  discussionEvidenceText?: string;
+  /** 讨论依据已占用的章号：近期摘要中同章情节不再重复注入 */
+  discussionEvidenceChapterNos?: number[];
 };
 
 export type NarrativeContextBuildResult = {
@@ -226,12 +232,13 @@ export async function buildNarrativeContextText(
 
   // §3 近期章节摘要（确定性选取，非向量）
   const includePriorSummaries = input.includePriorChapterSummaries !== false;
+  const discussionNos = new Set(input.discussionEvidenceChapterNos ?? []);
   const prior = includePriorSummaries
     ? pickPriorChapterSummariesForPrompt(input.chapters, {
         currentChapterNo,
         maxCount: clampChapterSummaryPromptCount(input.chapterSummaryPromptCount),
         excerptMaxChars: excerptMax,
-      })
+      }).filter((chapter) => !discussionNos.has(chapter.chapterNo))
     : [];
   for (const ch of prior) {
     if (ch.usedExcerptFallback) {
@@ -240,6 +247,11 @@ export async function buildNarrativeContextText(
   }
   if (prior.length > 0) {
     sections.push(`【近期章节摘要】\n${prior.map(formatPriorPoolEntry).join('\n')}`);
+  }
+
+  // §3b 讨论来源：已复核的历史依据，按章号与近期摘要/语义记忆去重。
+  if (input.discussionEvidenceText?.trim()) {
+    sections.push(`【讨论来源·已写事实】\n${input.discussionEvidenceText.trim()}`);
   }
 
   // §4 语义记忆：用 structuredMatchingText 做 embedding，从 Qdrant 捞相关历史章摘要
@@ -256,7 +268,7 @@ export async function buildNarrativeContextText(
       const memory = await retrieveMemoryChapterSummaries(input.projectId, memoryQuery, {
         currentChapterNo,
         maxCount: memoryMax,
-        excludeChapterNos: prior.map((ch) => ch.chapterNo),
+        excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos],
       });
       if (memory.length > 0) {
         sections.push(
@@ -326,6 +338,8 @@ export async function buildNarrativeContextText(
     persona_snapshot_as_of_chapter: snapshotSection.asOfChapterNo,
     appearing_persona_injected_count: appearingInjection.injectedNames.length,
     outline_budget_mode: outlineBudgetMode,
+    discussion_source_injected: Boolean(input.discussionEvidenceText?.trim()),
+    discussion_source_chapter_nos: [...discussionNos],
   };
 
   return { text: sections.join('\n\n'), meta };

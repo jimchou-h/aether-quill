@@ -14,19 +14,41 @@ import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
   CHAPTER_REVIEW_RULES_MAX,
+  chapterSummaryFingerprint,
   computeChapterReviewRulesVersion,
+  formatChapterSummaryTemplate,
+  parseChapterSummaryTemplate,
+  emptyWritingStyleGuide,
   GENERATION_MODEL_ID_MAX_LENGTH,
   mergeContentSafetyRules,
   normalizeGenerationModelId,
   resolveWritingGenerationTemperatureOverride,
   sanitizeProjectChapterReviewRules,
   sanitizeProjectContentSafetyRules,
+  sanitizeWritingStyleGuide,
   selectEnabledChapterReviewRules,
+  validateChapterSummaryTemplate,
   validateProjectChapterReviewRulesInput,
   validateProjectContentSafetyRulesInput,
+  validateWritingStyleGuideInput,
+  WRITING_STYLE_GUIDE_EXTRACT_MAX_TOTAL_CHARS,
   type ProjectChapterReviewRule,
   type ProjectContentSafetyRule,
+  type ProjectWritingStyleGuide,
+  type DiscussionSemanticHit,
+  type WritingStyleGuideEntry,
+  type WritingStyleGuideEvidence,
 } from '@aether-quill/config';
+import {
+  assertWritingStyleGuideExtractRequest,
+  buildFrozenWritingStyleGuide,
+  buildWritingStyleGuideExtractUserPrompt,
+  parseWritingStyleGuideSuggestions,
+  WRITING_STYLE_GUIDE_EXTRACT_TEMPLATE_KEY,
+  type WritingStyleGuideChapterSnapshot,
+  type WritingStyleGuideSuggestion,
+  type WritingStyleGuideUnverifiedItem,
+} from './writing-style-guide.util';
 import {
   runContentSafetyPipeline,
   formatContentSafetyBlockMessage,
@@ -35,6 +57,7 @@ import {
 } from './content-safety.pipeline';
 import {
   buildFallbackChapterSummary,
+  mergeRefinedChapterSummaryFields,
   normalizeLlmChapterSummary,
   resolveChapterSummaryOnContentWrite,
   resolveChapterSummaryOnOptimizeApply,
@@ -332,6 +355,8 @@ export interface ProjectSettings {
   /** 启用规则稳定哈希（响应计算字段，不落库） */
   chapterReviewRulesVersion?: string;
   writingStyleSamples?: WritingStyleSample[];
+  /** 作者确认的项目文风指南；无指南的旧项目为空 */
+  writingStyleGuide?: ProjectWritingStyleGuide;
   /** 项目级写作模型覆盖；null = 使用环境默认 */
   generationWritingModel?: string | null;
   /** 项目级工具模型覆盖；null = 使用环境默认 */
@@ -404,6 +429,9 @@ export interface ChapterSummaryResult {
   chapterNo: number;
   summary: string;
   summarySource: ChapterSummarySource;
+  /** 人工摘要保护导致本次未应用结果时为 true */
+  skipped?: boolean;
+  reason?: string;
 }
 
 export interface SummaryJobRecord {
@@ -523,6 +551,16 @@ const DIRECT_REWRITE_CONTINUITY_SYSTEM_SUFFIX = [
   '「只输出正文」是对作者可见内容的约束；该尾块是服务端内部信封，不属于正文、说明或元信息，且不会展示或落入最终稿。',
   '正文必须先完整输出，再输出尾块；尾块后不得再输出正文。',
 ].join('\n');
+
+function guideEvidenceKey(evidence: WritingStyleGuideEvidence): string {
+  return [
+    evidence.chapterNo,
+    evidence.contentHash,
+    evidence.startOffset,
+    evidence.endOffset,
+    evidence.quote,
+  ].join('|');
+}
 
 @Injectable()
 export class ProjectsService implements OnModuleInit {
@@ -1411,7 +1449,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     payload: { chapterNo: number; title: string; content: string },
     userId?: string,
-    options?: { postWriteMode?: 'auto' | 'defer' }
+    options?: { postWriteMode?: 'auto' | 'defer'; createOnly?: boolean }
   ) {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -1429,6 +1467,13 @@ export class ProjectsService implements OnModuleInit {
     const nextHash = hashChapterContent(payload.content);
     const now = new Date();
     const existing = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+    if (existing && options?.createOnly) {
+      throw new ConflictException({
+        code: 1307,
+        message: `第 ${chapterNo} 章已被其他流程保存，请保留草稿并重新核对`,
+        error: 'CHAPTER_ALREADY_EXISTS',
+      });
+    }
     const previousHash = existing
       ? (existing.contentHash ?? hashChapterContent(existing.content))
       : null;
@@ -1536,6 +1581,214 @@ export class ProjectsService implements OnModuleInit {
       contentChanged: true,
       pendingActions,
     };
+  }
+
+  /**
+   * 下一章讨论：作者直接编辑章节摘要。
+   * 版本用当前摘要内容指纹；晚到的 AI 结果或另一个入口的修改会触发冲突，不覆盖当前输入。
+   */
+  async updateChapterSummaryManual(
+    projectId: string,
+    chapterNo: number,
+    payload: {
+      summary?: string;
+      plot?: string;
+      characters?: string;
+      openThreads?: string;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    },
+    userId?: string
+  ) {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+    if (!payload.expectedVersion) {
+      throw new BadRequestException({
+        code: 1503,
+        message: '缺少摘要版本，请重新打开摘要编辑器',
+      });
+    }
+    const normalizedNo = Math.trunc(Number(chapterNo));
+    if (!Number.isFinite(normalizedNo) || normalizedNo <= 0) {
+      throw new BadRequestException('chapterNo 必须为正整数');
+    }
+    const hasFields =
+      typeof payload.plot === 'string' &&
+      typeof payload.characters === 'string' &&
+      typeof payload.openThreads === 'string';
+    const fields = hasFields
+      ? {
+          plot: String(payload.plot),
+          characters: String(payload.characters),
+          openThreads: String(payload.openThreads),
+        }
+      : parseChapterSummaryTemplate(payload.summary ?? '');
+    if (!fields || !fields.plot.trim() || !fields.characters.trim() || !fields.openThreads.trim()) {
+      throw new BadRequestException({
+        code: 1503,
+        message: '摘要必须使用「情节 / 人物 / 未收线」三行模板且各字段非空',
+      });
+    }
+    const summary = formatChapterSummaryTemplate(fields);
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedNo);
+    if (!chapter) {
+      throw new NotFoundException(`未找到章节: ${normalizedNo}`);
+    }
+    const currentVersion = chapterSummaryFingerprint(chapter.summary ?? '');
+    const versionChanged = payload.expectedVersion !== currentVersion;
+    const chapterChanged =
+      Boolean(payload.expectedChapterUpdatedAt) &&
+      payload.expectedChapterUpdatedAt !== chapter.updatedAt.toISOString();
+    if (versionChanged || chapterChanged) {
+      throw new ConflictException({
+        code: 1307,
+        message: '摘要或章节已被其他操作更新，请重新核对后再保存',
+        error: 'SUMMARY_VERSION_CONFLICT',
+        expected: payload.expectedVersion,
+        actual: currentVersion,
+      });
+    }
+
+    const updatedAt = new Date();
+    chapter.summary = summary;
+    chapter.summarySource = 'manual';
+    chapter.summaryUpdatedAt = updatedAt;
+    await this.persistStateAndAwaitPgSync({ type: 'chapter', projectId, chapterNo: normalizedNo });
+    void this.indexChapterSummaryVector(projectId, chapter).catch((error) => {
+      console.error(
+        `[indexChapterSummaryVector] manual project=${projectId} chapter=${normalizedNo} failed:`,
+        error
+      );
+    });
+    return {
+      chapterNo: normalizedNo,
+      summary,
+      summarySource: 'manual' as const,
+      summaryVersion: chapterSummaryFingerprint(summary),
+      reindexStarted: Boolean(summary.trim()),
+    };
+  }
+
+  /**
+   * 讨论来源的正文生成前，用项目权威状态覆盖浏览器同步的编排器上下文。
+   * 这样章节版本、大纲与设置都来自已鉴权的项目 API，而不是浏览器快照。
+   */
+  async syncDiscussionDraftContext(
+    projectId: string,
+    userId: string,
+    selectedEventIds?: string[]
+  ): Promise<void> {
+    this.checkAccess(projectId, userId);
+    this.ensureProjectState(projectId);
+    await this.syncProjectContextToOrchestrator(
+      projectId,
+      this.settingsStore.get(projectId)!,
+      this.personasStore.get(projectId)!,
+      this.knowledgeStore.get(projectId)!,
+      this.resolveSelectedRelationEvents(projectId, selectedEventIds),
+      userId
+    );
+  }
+
+  /** 读取采纳时写入的工作台讨论状态，供生成前统一复核。 */
+  getWorkbenchDiscussionState(
+    projectId: string,
+    chapterNo: number,
+    userId?: string
+  ):
+    | {
+        narrativeSummary?: string;
+        outlineDigest?: string;
+        goal?: string;
+        discussionEvidenceRefs?: unknown[];
+      }
+    | undefined {
+    if (userId) {
+      this.checkAccess(projectId, userId);
+    }
+    const draft = this.knowledgeStore.get(projectId)?.workbenchStructuredByChapter?.[chapterNo];
+    if (!draft) {
+      return undefined;
+    }
+    const goal = draft.matchingText?.split('\n')[0]?.trim();
+    return {
+      ...(draft.narrativeSummary ? { narrativeSummary: draft.narrativeSummary } : {}),
+      ...(draft.discussionOutlineDigest ? { outlineDigest: draft.discussionOutlineDigest } : {}),
+      ...(goal ? { goal } : {}),
+      ...(draft.discussionEvidenceRefs
+        ? { discussionEvidenceRefs: draft.discussionEvidenceRefs }
+        : {}),
+    };
+  }
+
+  /** 采纳讨论大纲：只写工作台暂存状态，不创建正文、不改全书大纲。 */
+  adoptDiscussionOutline(
+    projectId: string,
+    chapterNo: number,
+    payload: {
+      outlineText: string;
+      goal: string;
+      evidenceRefs: Array<{
+        chapterNo?: number;
+        field?: string;
+        kind?: string;
+        fingerprint?: string;
+        hits?: unknown[];
+        contentVersion?: string;
+        semantic?: boolean;
+        outlineDigest?: string;
+      }>;
+      outlineDigest?: string;
+      overwrite?: boolean;
+    },
+    userId?: string
+  ): boolean | 'draft_conflict' | 'chapter_conflict' {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    if (knowledge.chapters.some((chapter) => chapter.chapterNo === chapterNo)) {
+      return 'chapter_conflict';
+    }
+    const existingDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
+    if (existingDraft?.matchingText?.trim() && payload.overwrite !== true) {
+      return 'draft_conflict';
+    }
+    const keywords = payload.evidenceRefs
+      .flatMap((ref) => (Array.isArray(ref.hits) ? ref.hits : []).map((hit) => String(hit)))
+      .filter((hit) => hit.trim().length >= 2)
+      .slice(0, 24);
+    knowledge.workbenchStructuredByChapter ??= {};
+    knowledge.workbenchStructuredByChapter[chapterNo] = {
+      matchingText: `${payload.goal}\n${payload.outlineText}`.trim().slice(0, 2000),
+      keywords,
+      narrativeSummary: payload.outlineText.slice(0, 1000),
+      ...(typeof payload.outlineDigest === 'string'
+        ? { discussionOutlineDigest: payload.outlineDigest }
+        : {}),
+      parseSource: 'workbench',
+      parsedAt: new Date().toISOString(),
+      discussionEvidenceRefs: payload.evidenceRefs
+        .filter((ref) => Number.isFinite(ref.chapterNo) && typeof ref.fingerprint === 'string')
+        .map((ref) => ({
+          chapterNo: Number(ref.chapterNo),
+          field: ref.field === 'characters' ? 'characters' : 'openThreads',
+          kind: ref.kind === 'character' ? 'character' : 'open_thread',
+          fingerprint: String(ref.fingerprint),
+          hits: (ref.hits ?? []).map((hit) => String(hit)).slice(0, 4),
+          ...(typeof ref.contentVersion === 'string' ? { contentVersion: ref.contentVersion } : {}),
+          ...(ref.semantic ? { semantic: true } : {}),
+          ...(typeof ref.outlineDigest === 'string' ? { outlineDigest: ref.outlineDigest } : {}),
+        })),
+    };
+    this.persistState();
+    return true;
   }
 
   /** AQ-396：只切换锁定标记；不改正文版本 updatedAt，不触发保存后处理 */
@@ -1816,6 +2069,7 @@ export class ProjectsService implements OnModuleInit {
       if (existing) {
         existing.title = chapter.title.trim();
         existing.content = chapter.content;
+        existing.contentHash = hashChapterContent(chapter.content);
         existing.summary = nextSummary;
         existing.summarySource = 'fallback';
         existing.summaryUpdatedAt = now;
@@ -1826,6 +2080,7 @@ export class ProjectsService implements OnModuleInit {
           chapterNo: chapter.chapterNo,
           title: chapter.title.trim(),
           content: chapter.content,
+          contentHash: hashChapterContent(chapter.content),
           summary: nextSummary,
           summarySource: 'fallback',
           summaryUpdatedAt: now,
@@ -1999,7 +2254,16 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
-  async createSingleChapterSummaryJob(projectId: string, chapterNo: number, userId?: string) {
+  async createSingleChapterSummaryJob(
+    projectId: string,
+    chapterNo: number,
+    userId?: string,
+    options?: {
+      confirmReplace?: boolean;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    }
+  ) {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
     }
@@ -2027,7 +2291,7 @@ export class ProjectsService implements OnModuleInit {
       [normalizedChapterNo],
       normalizedChapterNo
     );
-    return this.runSummaryJob(projectId, job, [chapter]);
+    return this.runSummaryJob(projectId, job, [chapter], options);
   }
 
   async createBatchChapterSummaryJob(
@@ -2658,6 +2922,293 @@ export class ProjectsService implements OnModuleInit {
     settings.updatedAt = new Date();
     this.persistState();
     return { id: sampleId };
+  }
+
+  getWritingStyleGuide(projectId: string, userId?: string): ProjectWritingStyleGuide {
+    if (userId) {
+      this.checkAccess(projectId, userId);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+    const settings = this.settingsStore.get(projectId)!;
+    return sanitizeWritingStyleGuide(settings.writingStyleGuide ?? emptyWritingStyleGuide());
+  }
+
+  saveWritingStyleGuide(
+    projectId: string,
+    payload: unknown,
+    userId?: string
+  ): ProjectWritingStyleGuide {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+
+    const validated = validateWritingStyleGuideInput(payload);
+    if (!validated.ok) {
+      throw new BadRequestException({ code: 1346, msg: validated.message });
+    }
+
+    const settings = this.settingsStore.get(projectId)!;
+    const current = sanitizeWritingStyleGuide(
+      settings.writingStyleGuide ?? emptyWritingStyleGuide()
+    );
+    if (validated.baseVersion !== current.version) {
+      throw new ConflictException({
+        code: 1348,
+        msg: '文风指南已在其他操作中更新，请刷新后重新核对',
+      });
+    }
+
+    this.assertGuideEvidenceMatchesChapters(projectId, validated.entries, current.entries);
+
+    const now = new Date().toISOString();
+    const existingById = new Map(current.entries.map((entry) => [entry.id, entry]));
+    const entries = validated.entries.map((entry) => {
+      const existing = existingById.get(entry.id);
+      if (!existing) {
+        return entry;
+      }
+      const unchanged =
+        existing.text === entry.text &&
+        existing.scope === entry.scope &&
+        existing.sceneType === entry.sceneType &&
+        existing.pov === entry.pov &&
+        existing.characterId === entry.characterId &&
+        existing.characterName === entry.characterName &&
+        existing.exception === entry.exception &&
+        existing.source === entry.source &&
+        JSON.stringify(existing.evidence ?? null) === JSON.stringify(entry.evidence ?? null) &&
+        JSON.stringify(existing.additionalEvidence ?? []) ===
+          JSON.stringify(entry.additionalEvidence ?? []);
+      return {
+        ...entry,
+        createdAt: existing.createdAt,
+        updatedAt: unchanged ? existing.updatedAt : now,
+      };
+    });
+
+    const next: ProjectWritingStyleGuide = {
+      version: current.version + 1,
+      entries,
+      updatedAt: now,
+    };
+    settings.writingStyleGuide = next;
+    settings.updatedAt = new Date();
+    this.persistState();
+    return sanitizeWritingStyleGuide(next);
+  }
+
+  /**
+   * 已保存的历史证据信任服务端快照；本次新增的证据必须能对当前正文逐字核实，
+   * 否则章节已改或已删时也能伪造无法核实的引文。
+   */
+  private assertGuideEvidenceMatchesChapters(
+    projectId: string,
+    entries: WritingStyleGuideEntry[],
+    storedEntries: WritingStyleGuideEntry[]
+  ): void {
+    const chapters = this.knowledgeStore.get(projectId)?.chapters ?? [];
+    const byChapterNo = new Map(chapters.map((chapter) => [chapter.chapterNo, chapter]));
+    const storedEvidence = new Set(
+      storedEntries
+        .flatMap((entry) => [entry.evidence, ...(entry.additionalEvidence ?? [])])
+        .filter((evidence): evidence is WritingStyleGuideEvidence => Boolean(evidence))
+        .map(guideEvidenceKey)
+    );
+    for (const entry of entries) {
+      for (const evidence of [entry.evidence, ...(entry.additionalEvidence ?? [])]) {
+        if (!evidence || storedEvidence.has(guideEvidenceKey(evidence))) {
+          continue;
+        }
+        const chapter = byChapterNo.get(evidence.chapterNo);
+        if (!chapter) {
+          throw new BadRequestException({
+            code: 1346,
+            msg: `第 ${evidence.chapterNo} 章的来源章节已删除，请重新提取`,
+          });
+        }
+        const currentHash = chapter.contentHash ?? hashChapterContent(chapter.content);
+        if (currentHash !== evidence.contentHash) {
+          throw new BadRequestException({
+            code: 1346,
+            msg: `第 ${evidence.chapterNo} 章正文已变化，请重新提取`,
+          });
+        }
+        if (chapter.content.slice(evidence.startOffset, evidence.endOffset) !== evidence.quote) {
+          throw new BadRequestException({
+            code: 1346,
+            msg: `第 ${evidence.chapterNo} 章的来源证据与当前正文不一致，请重新提取`,
+          });
+        }
+      }
+    }
+  }
+
+  async extractWritingStyleGuide(
+    projectId: string,
+    payload: unknown,
+    userId?: string
+  ): Promise<{
+    traceId: string;
+    guideVersion: number;
+    chapters: Array<{
+      chapterNo: number;
+      title: string;
+      updatedAt: string;
+      contentHash: string;
+    }>;
+    suggestions: WritingStyleGuideSuggestion[];
+    unverified: WritingStyleGuideUnverifiedItem[];
+  }> {
+    if (userId) {
+      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    }
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+
+    let request: ReturnType<typeof assertWritingStyleGuideExtractRequest>;
+    try {
+      request = assertWritingStyleGuideExtractRequest(payload);
+    } catch (error) {
+      throw new BadRequestException({
+        code: 1346,
+        msg: error instanceof Error ? error.message : '提取请求无效',
+      });
+    }
+
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    const snapshots: WritingStyleGuideChapterSnapshot[] = [];
+    for (const chapterNo of request.chapterNos) {
+      const chapter = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+      if (!chapter || !chapter.content.trim()) {
+        throw new BadRequestException({
+          code: 1346,
+          msg: `第${chapterNo}章没有已保存正文，请先保存后再提取`,
+        });
+      }
+      const trimmedTitle = chapter.title?.trim() ?? '';
+      const currentHash = chapter.contentHash ?? hashChapterContent(chapter.content);
+      const expected = request.expectedVersions.get(chapter.chapterNo);
+      if (expected) {
+        // 哈希可比时以正文为准，避免仅生成摘要刷新 updatedAt 被误判为正文变化
+        const hashChanged = Boolean(expected.contentHash && expected.contentHash !== currentHash);
+        const expectedTime = expected.updatedAt ? Date.parse(expected.updatedAt) : NaN;
+        const timeChanged =
+          !expected.contentHash &&
+          expected.updatedAt !== undefined &&
+          (!Number.isFinite(expectedTime) || expectedTime !== chapter.updatedAt.getTime());
+        if (hashChanged || timeChanged) {
+          throw new BadRequestException({
+            code: 1346,
+            msg: `第${chapterNo}章正文在你选择后已变化，请刷新章节列表后重新提取`,
+          });
+        }
+      }
+      snapshots.push({
+        chapterNo: chapter.chapterNo,
+        title: trimmedTitle ? trimmedTitle.slice(0, 200) : `第${chapter.chapterNo}章`,
+        content: chapter.content,
+        contentHash: currentHash,
+        updatedAt: chapter.updatedAt.toISOString(),
+      });
+    }
+    const totalChars = snapshots.reduce((sum, chapter) => sum + chapter.content.length, 0);
+    if (totalChars > WRITING_STYLE_GUIDE_EXTRACT_MAX_TOTAL_CHARS) {
+      throw new BadRequestException({
+        code: 1346,
+        msg: `所选章节合计 ${totalChars} 字，超过单次提取预算 ${WRITING_STYLE_GUIDE_EXTRACT_MAX_TOTAL_CHARS} 字，请减少章节`,
+      });
+    }
+
+    const settings = this.settingsStore.get(projectId)!;
+    const guide = sanitizeWritingStyleGuide(settings.writingStyleGuide ?? emptyWritingStyleGuide());
+    const personas = this.personasStore.get(projectId)!;
+    await this.syncProjectContextToOrchestrator(
+      projectId,
+      settings,
+      personas,
+      knowledge,
+      [],
+      userId
+    );
+
+    let result: {
+      text: string;
+      traceId: string;
+      completed: boolean;
+      finishReason: string | null;
+      sawEnd: boolean;
+    };
+    try {
+      result = await this.callOrchestratorGeneratePlainTextDetailed({
+        projectId,
+        prompt: buildWritingStyleGuideExtractUserPrompt({ chapters: snapshots, guide }),
+        templateKey: WRITING_STYLE_GUIDE_EXTRACT_TEMPLATE_KEY,
+        maxTokens: 6000,
+        context: {
+          task: WRITING_STYLE_GUIDE_EXTRACT_TEMPLATE_KEY,
+          omitProjectSystemPrompt: true,
+          chapterNo: snapshots[0]!.chapterNo,
+          retrievalChapterTitle: snapshots.map((item) => item.title).join('、'),
+          frozenRetrievedEvidence: '',
+        },
+      });
+    } catch (error) {
+      const message = await resolveUpstreamFailureMessage(error, '文风指南提取失败');
+      throw new BadGatewayException({ code: 1347, msg: message });
+    }
+
+    if (!result.sawEnd || !result.completed) {
+      throw new BadGatewayException({
+        code: 1347,
+        msg: '提取未完成：模型服务未正常结束，请重试',
+      });
+    }
+    if (result.finishReason && result.finishReason !== 'stop') {
+      throw new BadGatewayException({
+        code: 1347,
+        msg: `提取未完成：模型输出被截断（${result.finishReason}），请减少章节后重试`,
+      });
+    }
+    if (!result.text || !result.text.includes('suggestions')) {
+      throw new BadGatewayException({
+        code: 1347,
+        msg: '提取未完成：未收到合法的文风建议，请重试',
+      });
+    }
+
+    const parsed = parseWritingStyleGuideSuggestions(result.text, {
+      chapters: snapshots,
+      guide,
+      knownCharacters: personas.map((persona) => ({ id: persona.id, name: persona.name })),
+    });
+    if (!parsed.payloadValid) {
+      throw new BadGatewayException({
+        code: 1347,
+        msg: '提取未完成：模型响应缺少合法的 suggestions 数组，请重试',
+      });
+    }
+    if (!parsed.suggestions.length && parsed.unverified.length > 0) {
+      throw new BadGatewayException({
+        code: 1347,
+        msg: '提取未完成：模型提供的内容无法在所选章节中核实，请重试',
+      });
+    }
+
+    return {
+      traceId: result.traceId,
+      guideVersion: guide.version,
+      chapters: snapshots.map((item) => ({
+        chapterNo: item.chapterNo,
+        title: item.title,
+        updatedAt: item.updatedAt,
+        contentHash: item.contentHash,
+      })),
+      suggestions: parsed.suggestions,
+      unverified: parsed.unverified,
+    };
   }
 
   async writeChapterOutlineStream(
@@ -3356,6 +3907,14 @@ export class ProjectsService implements OnModuleInit {
       strategy: planStrategy,
     });
     const templateKey = resolveOptimizeDraftTemplateKey(rewriteMode);
+    // 一次改写任务使用任务开始时的指南版本，后续段落不跟随设置变化
+    const writingStyleGuideAtTaskStart = sanitizeWritingStyleGuide(
+      settings.writingStyleGuide ?? emptyWritingStyleGuide()
+    );
+    const frozenWritingStyleGuide = buildFrozenWritingStyleGuide(
+      writingStyleGuideAtTaskStart,
+      templateKey
+    );
     const traceId = makeOptimizationId('draft');
     callbacks.onStart({
       traceId,
@@ -3501,6 +4060,7 @@ export class ProjectsService implements OnModuleInit {
           templateKey,
           continuityStateMode: Boolean(continuityState),
           systemPromptOverride: continuitySystemPrompt,
+          writingStyleGuide: frozenWritingStyleGuide,
         });
         if (!draftResult.ok) {
           callbacks.onError(
@@ -3562,6 +4122,7 @@ export class ProjectsService implements OnModuleInit {
         onContent: callbacks.onContent,
         onStage: (stage) => callbacks.onStage?.({ stage }),
         templateKey,
+        writingStyleGuide: frozenWritingStyleGuide,
       });
       if (!draftResult.ok) {
         callbacks.onError(draftResult.errorMessage || '优化正文生成失败');
@@ -4998,6 +5559,7 @@ export class ProjectsService implements OnModuleInit {
             ),
             chapterReviewRules: sanitizeProjectChapterReviewRules(value.chapterReviewRules),
             writingStyleSamples: sanitizeWritingStyleSamples(value.writingStyleSamples),
+            writingStyleGuide: sanitizeWritingStyleGuide(value.writingStyleGuide),
             generationWritingModel:
               value.generationWritingModel === undefined
                 ? null
@@ -5444,13 +6006,95 @@ export class ProjectsService implements OnModuleInit {
     return job;
   }
 
-  private async runSummaryJob(projectId: string, job: SummaryJobRecord, chapters: ChapterRecord[]) {
+  private async runSummaryJob(
+    projectId: string,
+    job: SummaryJobRecord,
+    chapters: ChapterRecord[],
+    options?: {
+      confirmReplace?: boolean;
+      expectedVersion?: string;
+      expectedChapterUpdatedAt?: string;
+    }
+  ) {
     const knowledge = this.knowledgeStore.get(projectId)!;
 
     try {
       for (let i = 0; i < chapters.length; i++) {
-        const chapter = chapters[i]!;
+        let chapter = chapters[i]!;
+        const isManual = chapter.summarySource === 'manual';
+        const versionBefore = chapterSummaryFingerprint(chapter.summary ?? '');
+        const updatedAtBefore = chapter.updatedAt.getTime();
+        const sourceBefore = chapter.summarySource;
+        const summaryUpdatedAtBefore = chapter.summaryUpdatedAt?.getTime();
+        if (isManual) {
+          const versionMatches =
+            options?.expectedVersion === chapterSummaryFingerprint(chapter.summary ?? '');
+          const chapterVersionMatches =
+            !options?.expectedChapterUpdatedAt ||
+            options.expectedChapterUpdatedAt === chapter.updatedAt.toISOString();
+          if (!options?.confirmReplace || !versionMatches || !chapterVersionMatches) {
+            job.summaries.push({
+              chapterNo: chapter.chapterNo,
+              summary: chapter.summary,
+              summarySource: 'manual',
+              skipped: true,
+              reason:
+                !versionMatches || !chapterVersionMatches
+                  ? '摘要或章节版本已变化'
+                  : '需要显式确认替换人工摘要',
+            });
+            job.processedChapters += 1;
+            continue;
+          }
+        }
         const result = await this.summarizeChapterContent(chapter);
+        // 必须回到权威 store 重新取章：入参 chapter 可能是调用方传入的副本。
+        const current = this.knowledgeStore
+          .get(projectId)
+          ?.chapters.find((item) => item.chapterNo === chapter.chapterNo);
+        const changedWhileGenerating =
+          !current ||
+          chapterSummaryFingerprint(current.summary ?? '') !== versionBefore ||
+          current.updatedAt.getTime() !== updatedAtBefore ||
+          current.summarySource !== sourceBefore ||
+          (current.summaryUpdatedAt?.getTime() ?? -1) !== (summaryUpdatedAtBefore ?? -1) ||
+          (current.summarySource === 'manual' && options?.confirmReplace !== true);
+        if (changedWhileGenerating) {
+          job.summaries.push({
+            chapterNo: chapter.chapterNo,
+            summary: current?.summary ?? chapter.summary,
+            summarySource: current?.summarySource ?? chapter.summarySource ?? 'fallback',
+            skipped: true,
+            reason: '摘要或章节版本在生成期间已变化',
+          });
+          job.processedChapters += 1;
+          continue;
+        }
+        // 后续写回一律落在权威对象上，避免副本与 store 分叉。
+        chapter = current;
+        if (result.skipped) {
+          job.summaries.push({
+            chapterNo: chapter.chapterNo,
+            summary: chapter.summary,
+            summarySource: chapter.summarySource ?? 'fallback',
+            skipped: true,
+            reason: result.reason ?? '摘要更新未应用',
+          });
+          job.processedChapters += 1;
+          continue;
+        }
+        // 显式替换人工摘要时，模型结果必须通过三行模板校验；失败保留原文工摘要。
+        if (isManual && result.summarySource !== 'llm') {
+          job.summaries.push({
+            chapterNo: chapter.chapterNo,
+            summary: chapter.summary,
+            summarySource: 'manual',
+            skipped: true,
+            reason: 'AI 摘要未通过模板校验，已保留人工摘要',
+          });
+          job.processedChapters += 1;
+          continue;
+        }
         chapter.summary = result.summary;
         chapter.summarySource = result.summarySource;
         chapter.summaryUpdatedAt = new Date();
@@ -5485,6 +6129,24 @@ export class ProjectsService implements OnModuleInit {
 
     this.persistState();
     return job;
+  }
+
+  async retrieveDiscussionEntryHits(
+    projectId: string,
+    query: string,
+    opts: { targetChapterNo: number; maxCount: number }
+  ): Promise<DiscussionSemanticHit[]> {
+    try {
+      const response = await axios.post<{ hits?: DiscussionSemanticHit[] }>(
+        `${this.getRagOrchestratorUrl()}/api/projects/${projectId}/discussion-entries/search`,
+        { query, targetChapterNo: opts.targetChapterNo, maxCount: opts.maxCount },
+        { timeout: 15000 }
+      );
+      return Array.isArray(response.data?.hits) ? response.data.hits : [];
+    } catch {
+      // 向量检索不可用时静默降级为字面匹配，不阻断讨论。
+      return [];
+    }
   }
 
   private async indexChapterSummaryVector(
@@ -5587,34 +6249,65 @@ export class ProjectsService implements OnModuleInit {
   }
 
   private async summarizeChapterContent(chapter: ChapterRecord): Promise<ChapterSummaryResult> {
-    try {
+    const preserveExisting = (reason: string): ChapterSummaryResult => ({
+      chapterNo: chapter.chapterNo,
+      summary: chapter.summary ?? '',
+      summarySource: chapter.summarySource ?? 'fallback',
+      skipped: Boolean(chapter.summary?.trim()),
+      reason,
+    });
+
+    const callOrchestrator = async (payload: Record<string, unknown>): Promise<string> => {
       const response = await axios.post<{ summary?: string }>(
         `${this.getRagOrchestratorUrl()}/api/summarize`,
         {
           chapterNo: chapter.chapterNo,
           title: chapter.title,
           content: chapter.content,
+          ...payload,
         },
         { timeout: 90000 }
       );
+      return String(response.data?.summary ?? '');
+    };
 
-      const summary = normalizeLlmChapterSummary(String(response.data?.summary || ''));
-      if (summary) {
+    try {
+      const raw = await callOrchestrator({});
+      const first = validateChapterSummaryTemplate(raw);
+      if (!first.fields) {
+        return preserveExisting('AI 摘要格式无效，更新未应用');
+      }
+      if (first.valid) {
         return {
           chapterNo: chapter.chapterNo,
-          summary,
+          summary: normalizeLlmChapterSummary(raw) ?? raw,
           summarySource: 'llm',
         };
       }
+      // 只对超限栏位再请求一次；二次不合格即保留原摘要。
+      const refinedRaw = await callOrchestrator({
+        originalSummary: raw,
+        retryFields: first.overLimit,
+      });
+      const mergedRaw = mergeRefinedChapterSummaryFields(raw, refinedRaw);
+      if (mergedRaw) {
+        return {
+          chapterNo: chapter.chapterNo,
+          summary: mergedRaw,
+          summarySource: 'llm',
+        };
+      }
+      return preserveExisting('AI 摘要精简后仍不合格，更新未应用');
     } catch {
-      // fall through to rule-based summary
+      if (chapter.summary?.trim()) {
+        return preserveExisting('AI 摘要生成失败，原摘要已保留');
+      }
+      return {
+        chapterNo: chapter.chapterNo,
+        summary: buildFallbackChapterSummary(chapter.content),
+        summarySource: 'fallback',
+      };
     }
-
-    return {
-      chapterNo: chapter.chapterNo,
-      summary: buildFallbackChapterSummary(chapter.content),
-      summarySource: 'fallback',
-    };
   }
 
   private ensureProjectState(projectId: string) {
@@ -5733,6 +6426,10 @@ export class ProjectsService implements OnModuleInit {
     );
     settings.chapterReviewRules = sanitizeProjectChapterReviewRules(settings.chapterReviewRules);
     settings.writingStyleSamples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
+    // 指南只在缺失时补默认值；重存其它设置时不做原地净化，避免静默丢条目。
+    if (settings.writingStyleGuide === undefined) {
+      settings.writingStyleGuide = emptyWritingStyleGuide();
+    }
     if (settings.generationWritingModel === undefined) {
       settings.generationWritingModel =
         PROJECT_SETTINGS_JSON_EXTENSION_DEFAULTS.generationWritingModel;
@@ -5772,6 +6469,9 @@ export class ProjectsService implements OnModuleInit {
       chapterReviewRulesVersion: computeChapterReviewRulesVersion(settings.chapterReviewRules),
       writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map(
         (item) => ({ ...item })
+      ),
+      writingStyleGuide: sanitizeWritingStyleGuide(
+        settings.writingStyleGuide ?? emptyWritingStyleGuide()
       ),
       generationWritingModel: settings.generationWritingModel ?? null,
       generationUtilityModel: settings.generationUtilityModel ?? null,
@@ -5874,6 +6574,8 @@ export class ProjectsService implements OnModuleInit {
         content: string;
         contentTail: string;
         structuredMatchingText?: string;
+        contentHash?: string;
+        updatedAt?: string;
       }
     >();
 
@@ -5885,6 +6587,8 @@ export class ProjectsService implements OnModuleInit {
         content: chapter.content,
         contentTail: sliceContentTail(chapter.content, tailK),
         structuredMatchingText: resolveStructuredMatchingTextForSync(chapter.structuredInfo ?? {}),
+        contentHash: chapter.contentHash,
+        updatedAt: chapter.updatedAt.toISOString(),
       });
     }
 
@@ -6319,6 +7023,7 @@ export class ProjectsService implements OnModuleInit {
     templateKey?: string;
     continuityStateMode?: boolean;
     systemPromptOverride?: string;
+    writingStyleGuide?: { version: number; entryIds: string[]; block: string };
   }): Promise<{
     ok: boolean;
     segmentText: string;
@@ -6338,6 +7043,7 @@ export class ProjectsService implements OnModuleInit {
           ...(input.systemPromptOverride
             ? { systemPromptOverride: input.systemPromptOverride }
             : {}),
+          ...(input.writingStyleGuide ? { writingStyleGuide: input.writingStyleGuide } : {}),
           context: {
             task:
               input.segmentTotal > 1
@@ -6689,6 +7395,9 @@ export class ProjectsService implements OnModuleInit {
             (item) => ({
               ...item,
             })
+          ),
+          writingStyleGuide: sanitizeWritingStyleGuide(
+            settings.writingStyleGuide ?? emptyWritingStyleGuide()
           ),
           eventCardMemoryEnabled: settings.eventCardMemoryEnabled === true,
           eventCards: this.eventCardsService.listForContext(projectId),

@@ -73,6 +73,20 @@ paths:
     $ref: './paths/projects/task-prompt-rollback.yaml'
   /api/projects/{id}/editor-chat/stream:
     $ref: './paths/projects/editor-chat-stream.yaml'
+  /api/projects/{id}/next-chapter-discussion/target:
+    $ref: './paths/projects/next-chapter-discussion-target.yaml'
+  /api/projects/{id}/next-chapter-discussion/stream:
+    $ref: './paths/projects/next-chapter-discussion-stream.yaml'
+  /api/projects/{id}/next-chapter-discussion/outline:
+    $ref: './paths/projects/next-chapter-discussion-outline.yaml'
+  /api/projects/{id}/next-chapter-discussion/adopt:
+    $ref: './paths/projects/next-chapter-discussion-adopt.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/summary:
+    $ref: './paths/projects/chapter-summary-manual.yaml'
+  /api/projects/{id}/discussion/generate-draft/stream:
+    $ref: './paths/projects/discussion-draft-stream.yaml'
+  /api/projects/{id}/knowledge/chapters:
+    $ref: './paths/projects/chapter-upsert.yaml'
   /api/projects/{id}/personas:
     $ref: './paths/projects/personas.yaml'
   /api/projects/{id}/personas/{personaId}:
@@ -89,6 +103,10 @@ paths:
     $ref: './paths/projects/event-card-by-id.yaml'
   /api/projects/{id}/writing-style-samples:
     $ref: './paths/projects/writing-style-samples.yaml'
+  /api/projects/{id}/writing-style-guide:
+    $ref: './paths/projects/writing-style-guide.yaml'
+  /api/projects/{id}/writing-style-guide/extract:
+    $ref: './paths/projects/writing-style-guide-extract.yaml'
   /api/projects/{id}/writing-style-samples/{sampleId}:
     $ref: './paths/projects/writing-style-sample-by-id.yaml'
   /api/projects/{id}/write/outline:
@@ -97,6 +115,8 @@ paths:
     $ref: './paths/projects/write-context-readiness.yaml'
   /api/generate/draft:
     $ref: './paths/drafts/generate-draft.yaml'
+  /api/summarize:
+    $ref: './paths/rag/summarize.yaml'
   /api/projects/{id}/knowledge/chapters/summarize:
     $ref: './paths/projects/chapter-summarize-batch.yaml'
   /api/projects/{id}/knowledge/chapters/rebuild-summary-memory:
@@ -819,6 +839,7 @@ components:
         - contentSafetyCustomRules
         - chapterReviewRules
         - chapterReviewRulesVersion
+        - writingStyleGuide
         - updatedAt
       properties:
         systemPromptText:
@@ -943,6 +964,8 @@ components:
           type: string
           description: 启用规则稳定哈希；规则变更后旧验收/修复清单据此失效
           example: 'r1:0123456789abcdef'
+        writingStyleGuide:
+          $ref: '#/components/schemas/ProjectWritingStyleGuide'
         updatedAt:
           type: string
           format: date-time
@@ -1608,6 +1631,246 @@ components:
         label:
           type: string
           maxLength: 80
+    WritingStyleGuideScope:
+      type: string
+      enum: [book, scene, pov, character]
+      description: book=全书；scene=指定场景；pov=指定叙述视角；character=指定角色
+    WritingStyleGuideEvidence:
+      type: object
+      required:
+        - chapterNo
+        - chapterTitle
+        - chapterUpdatedAt
+        - contentHash
+        - quote
+        - startOffset
+        - endOffset
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        chapterTitle:
+          type: string
+        chapterUpdatedAt:
+          type: string
+          format: date-time
+        contentHash:
+          type: string
+        quote:
+          type: string
+          minLength: 1
+          maxLength: 300
+          description: 来源章节中逐字连续的原文片段
+        startOffset:
+          type: integer
+          minimum: 0
+        endOffset:
+          type: integer
+          minimum: 1
+        observation:
+          type: string
+          maxLength: 500
+    WritingStyleGuideEntry:
+      type: object
+      required:
+        - id
+        - text
+        - scope
+        - source
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 可执行的写法要求
+        scope:
+          $ref: '#/components/schemas/WritingStyleGuideScope'
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        pov:
+          type: string
+          maxLength: 40
+        characterId:
+          type: string
+          maxLength: 64
+        characterName:
+          type: string
+          maxLength: 40
+        exception:
+          type: string
+          maxLength: 500
+        source:
+          type: string
+          enum: [extracted, manual]
+        evidence:
+          $ref: '#/components/schemas/WritingStyleGuideEvidence'
+        additionalEvidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEvidence'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ProjectWritingStyleGuide:
+      type: object
+      required:
+        - version
+        - entries
+        - updatedAt
+      properties:
+        version:
+          type: integer
+          minimum: 0
+          description: 每次保存递增；0 表示尚未保存过
+        entries:
+          type: array
+          description: 已保存的完整指南；历史指南可能超过 20 条，读取时不得截断，作者需在界面整理后再保存
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEntry'
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+    WritingStyleGuideUpdate:
+      type: object
+      required:
+        - baseVersion
+        - entries
+      properties:
+        baseVersion:
+          type: integer
+          minimum: 0
+          description: 客户端读取到的指南版本；与服务端不一致时返回 1348
+        entries:
+          type: array
+          maxItems: 20
+          description: 作者确认后的完整指南列表；未提交的条目视为删除
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEntry'
+    WritingStyleGuideExtractRequest:
+      type: object
+      required:
+        - chapterNos
+      properties:
+        chapterNos:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            type: integer
+            minimum: 1
+          description: 本项目已保存正文的章节号；合计不得超过 60000 字
+        chapterVersions:
+          type: array
+          maxItems: 3
+          items:
+            type: object
+            required:
+              - chapterNo
+            properties:
+              chapterNo:
+                type: integer
+                minimum: 1
+              contentHash:
+                type: string
+              updatedAt:
+                type: string
+                format: date-time
+          description: 可选：请求方看到的选择版本；与当前保存版本不一致时返回 1346
+    WritingStyleGuideSuggestion:
+      type: object
+      required:
+        - suggestionId
+        - action
+        - text
+        - scope
+        - reason
+        - confidence
+        - evidence
+      properties:
+        suggestionId:
+          type: string
+        action:
+          type: string
+          enum: [add, replace, merge, evidence]
+        baseEntryId:
+          type: string
+          description: 替换、合并和补证据所对应的现有条目 id
+        text:
+          type: string
+        scope:
+          $ref: '#/components/schemas/WritingStyleGuideScope'
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        pov:
+          type: string
+        characterId:
+          type: string
+        characterName:
+          type: string
+        exception:
+          type: string
+        reason:
+          type: string
+        confidence:
+          type: string
+          enum: [high, low]
+        evidence:
+          $ref: '#/components/schemas/WritingStyleGuideEvidence'
+    WritingStyleGuideExtractResult:
+      type: object
+      required:
+        - traceId
+        - guideVersion
+        - chapters
+        - suggestions
+        - unverified
+      properties:
+        traceId:
+          type: string
+        guideVersion:
+          type: integer
+          minimum: 0
+        chapters:
+          type: array
+          items:
+            type: object
+            required: [chapterNo, title, updatedAt, contentHash]
+            properties:
+              chapterNo:
+                type: integer
+              title:
+                type: string
+              updatedAt:
+                type: string
+                format: date-time
+              contentHash:
+                type: string
+        suggestions:
+          type: array
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideSuggestion'
+        unverified:
+          type: array
+          items:
+            type: object
+            required: [quote, reason]
+            properties:
+              chapterNo:
+                type: integer
+                nullable: true
+              quote:
+                type: string
+              reason:
+                type: string
     PersonaIdentityRelation:
       type: object
       required:
@@ -1937,6 +2200,14 @@ components:
                 type: string
               snippet:
                 type: string
+        discussionSources:
+          type: array
+          maxItems: 12
+          description: |
+            Verified evidence references handed over from the next-chapter discussion. The server
+            re-validates chapter number, summary fingerprint and outline relevance before use.
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
         temperature:
           type: number
           format: float
@@ -3094,6 +3365,9 @@ components:
           type: string
         summary:
           type: string
+        contentHash:
+          type: string
+          description: 已保存正文的内容哈希；存在时可用于检测选择后正文是否变化
         summarySource:
           type: string
           enum: [llm, fallback]
@@ -3366,6 +3640,183 @@ components:
           description: |
             The session's current chapter anchor used when the question has no explicit chapter
             mention. Omitting it (with an unanchored question) yields a guidance answer.
+    NextChapterDiscussionTarget:
+      type: object
+      required:
+        - targetChapterNo
+      properties:
+        targetChapterNo:
+          type: integer
+          minimum: 1
+          description: Maximum saved chapter number plus one; 1 when the project has no saved chapters.
+        outlineSummary:
+          type: string
+        memoryCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+    NextChapterDiscussionHistoryMessage:
+      type: object
+      required:
+        - role
+        - content
+      properties:
+        role:
+          type: string
+          enum:
+            - user
+            - assistant
+        content:
+          type: string
+          maxLength: 8000
+        incomplete:
+          type: boolean
+          description: Marks a stream that ended before completion; it is not a finished answer.
+    NextChapterDiscussionRequest:
+      type: object
+      required:
+        - question
+        - targetChapterNo
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        targetChapterNo:
+          type: integer
+          minimum: 1
+        history:
+          type: array
+          maxItems: 24
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionHistoryMessage'
+        selectedDirection:
+          type: string
+          maxLength: 2000
+    NextChapterDiscussionEvidenceRef:
+      type: object
+      required:
+        - chapterNo
+        - field
+        - kind
+        - fingerprint
+        - hits
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        field:
+          type: string
+          enum:
+            - openThreads
+            - characters
+        kind:
+          type: string
+          enum:
+            - open_thread
+            - character
+        fingerprint:
+          type: string
+          description: sha256 prefix of the source chapter summary at adoption time.
+        contentVersion:
+          type: string
+          description: Chapter content hash at adoption time; stale when the body changed even if the summary did not.
+        semantic:
+          type: boolean
+          description: True when the reference came from per-entry vector recall.
+        outlineDigest:
+          type: string
+          description: Digest of the outline at adoption; semantic references become stale as soon as the outline is edited.
+        hits:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+    NextChapterDiscussionOutlineResult:
+      type: object
+      required:
+        - outlineText
+        - goal
+        - evidenceRefs
+      properties:
+        outlineText:
+          type: string
+        goal:
+          type: string
+        traceId:
+          type: string
+        evidenceRefs:
+          type: array
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+    AdoptDiscussionOutlineRequest:
+      type: object
+      required:
+        - targetChapterNo
+        - outlineText
+      properties:
+        targetChapterNo:
+          type: integer
+          minimum: 1
+        outlineText:
+          type: string
+          minLength: 1
+          maxLength: 6000
+        goal:
+          type: string
+          maxLength: 500
+        evidenceRefs:
+          type: array
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+        overwrite:
+          type: boolean
+          description: Author confirmed replacing existing unsaved workbench content.
+    UpdateChapterSummaryRequest:
+      type: object
+      required:
+        - expectedVersion
+      properties:
+        summary:
+          type: string
+          description: Three-line template with 情节 / 人物 / 未收线 labels. Optional when the three structured fields are supplied.
+        plot:
+          type: string
+          description: 情节 field; supply together with characters and openThreads.
+        characters:
+          type: string
+          description: 人物 field; supply together with plot and openThreads.
+        openThreads:
+          type: string
+          description: 未收线 field; supply together with plot and characters.
+        expectedVersion:
+          type: string
+          description: Fingerprint of the summary shown to the author; conflict when it has changed.
+        expectedChapterUpdatedAt:
+          type: string
+          description: Chapter version shown to the author; conflict when the body changed meanwhile.
+    UpdateChapterSummaryResult:
+      type: object
+      required:
+        - chapterNo
+        - summary
+        - summarySource
+        - summaryVersion
+      properties:
+        chapterNo:
+          type: integer
+        summary:
+          type: string
+        summarySource:
+          type: string
+          enum:
+            - manual
+        summaryVersion:
+          type: string
+        reindexStarted:
+          type: boolean
     RefinementResolvedPolicy:
       type: object
       required:

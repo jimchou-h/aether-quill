@@ -66,7 +66,7 @@ test('TASK_PROMPT_GROUP_DEFINITIONS keeps writing first', () => {
 
 test('B5 智能精修五模板各自成组，旧文笔优化分组仍在', () => {
   const ids = TASK_PROMPT_GROUP_DEFINITIONS.map((group) => group.id);
-  assert.deepEqual(ids, ['writing', 'refinement']);
+  assert.deepEqual(ids, ['writing', 'refinement', 'discussion']);
   for (const role of REFINEMENT_TASK_ROLES) {
     assert.equal(resolveTaskPromptGroupId(role.templateKey), 'refinement');
   }

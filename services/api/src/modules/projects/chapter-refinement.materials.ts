@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import {
   buildStyleSamplePromptBlock,
+  emptyWritingStyleGuide,
   resolveGenerationCallProfile,
   type UserGenerationPreferences,
   type WritingStyleSampleSceneType,
@@ -22,9 +23,12 @@ import { PromptTemplatesService } from '../prompt-templates/prompt-templates.ser
 import { TaskPromptsService } from '../task-prompts/task-prompts.service';
 import { ProjectsService } from './projects.service';
 import {
+  CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY,
   CHAPTER_REFINEMENT_TEMPLATE_KEYS,
   CHAPTER_REFINEMENT_UTILITY_TEMPLATE_KEYS,
 } from './chapter-refinement.util';
+import { buildFrozenWritingStyleGuide } from './writing-style-guide.util';
+import type { FrozenWritingStyleGuideBlock } from './writing-style-guide.util';
 import type {
   RefinementFrozenReferenceMaterials,
   RefinementModelRoute,
@@ -39,6 +43,8 @@ export interface RefinementFrozenMaterials {
   modelRoutes: Record<'writing' | 'utility', RefinementModelRoute>;
   /** F4：run 创建时冻结的实际参考材料（人物 / 知识 / 文风样本） */
   referenceMaterials: RefinementFrozenReferenceMaterials;
+  /** run 创建时冻结的文风指南，rewrite / repair 每次调用下发 */
+  writingStyleGuide: FrozenWritingStyleGuideBlock;
 }
 
 export interface ChapterRefinementMaterialsProvider {
@@ -115,6 +121,10 @@ export class DefaultChapterRefinementMaterialsProvider implements ChapterRefinem
         utility: resolveRoute(CHAPTER_REFINEMENT_UTILITY_TEMPLATE_KEYS[0], 'utility'),
       },
       referenceMaterials: this.buildFrozenReferenceMaterials(projectId, userId, chapterNo),
+      writingStyleGuide: buildFrozenWritingStyleGuide(
+        settings.writingStyleGuide ?? emptyWritingStyleGuide(),
+        CHAPTER_REFINEMENT_REWRITE_TEMPLATE_KEY
+      ),
     };
   }
 

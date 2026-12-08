@@ -11,6 +11,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message = 'Internal server error';
     let explicitCode: number | undefined;
+    let explicitError: string | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -29,6 +30,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
         }
         if (typeof record.code === 'number' && Number.isInteger(record.code)) {
           explicitCode = record.code;
+        }
+        // 只透出业务错误标识（如 WORKBENCH_DRAFT_CONFLICT），不回显 Nest 默认状态名。
+        if (typeof record.error === 'string' && /^[A-Z][A-Z0-9_]{3,}$/.test(record.error.trim())) {
+          explicitError = record.error.trim();
         }
       }
     } else if (exception instanceof Error) {
@@ -59,6 +64,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     response.status(status).json({
       code,
       msg: message,
+      ...(explicitError ? { error: explicitError } : {}),
       data: null,
     });
   }

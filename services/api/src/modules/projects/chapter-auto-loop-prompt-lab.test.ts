@@ -172,19 +172,28 @@ test('buildAdviseUserPrompt 同时带上原输出与最新重跑', () => {
   assert.match(text, /别再抓语气/);
 });
 
-test('buildPromptLabReplayRequest 冻住检索并覆盖任务 Prompt 与项目 system，不带章节正文写入', () => {
+test('buildPromptLabReplayRequest 冻住检索与文风指南并覆盖任务 Prompt 与项目 system', () => {
+  const writingStyleGuide = {
+    version: 9,
+    entryIds: ['style-a'],
+    block: '【项目文风指南 v9】\n- [全书] 短句推进。',
+  };
   const request = buildPromptLabReplayRequest(
     call({
+      kind: 'rewrite',
+      templateKey: 'chapter.optimize.loop.draft',
       frozenRetrievedEvidence: '宴会厅陈设',
       userPrompt: '只读 user',
       windowIndex: 2,
       windowTotal: 3,
+      writingStyleGuide,
     }),
     '新的诊断 Prompt',
     '新的项目 system'
   );
   assert.equal(request.prompt, '只读 user');
   assert.equal(request.systemPromptOverride, '新的诊断 Prompt');
+  assert.deepEqual(request.writingStyleGuide, writingStyleGuide);
   assert.equal(request.context.frozenRetrievedEvidence, '宴会厅陈设');
   assert.equal(request.context.projectSystemPromptOverride, '新的项目 system');
   assert.equal(request.context.windowIndex, 2);

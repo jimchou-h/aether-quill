@@ -21,7 +21,18 @@ import {
   resolveEffectiveStructuredMatchingText,
   resolveWorkbenchStructuredInfo,
 } from '../utils/structured-matching';
-import type { ChapterStructuredInfo, StructuredInfoParseResult } from '../services/api';
+import type {
+  ChapterStructuredInfo,
+  DiscussionEvidenceRef,
+  StructuredInfoParseResult,
+} from '../services/api';
+import NextChapterDiscussionPanel from '../components/chat/NextChapterDiscussionPanel.vue';
+import { confirmAction } from '../composables/useAppConfirm';
+import {
+  isAdoptTargetProjectStale,
+  lockDiscussionAdoptTarget,
+  type DiscussionAdoptTarget,
+} from '../utils/discussionAdoptTarget';
 import '../components/workbench/workbench-tokens.css';
 
 const route = useRoute();
@@ -63,6 +74,57 @@ const pendingGenerateTask = ref<WriteTaskPayload | null>(null);
 const lastWriteTask = ref<WriteTaskPayload | null>(null);
 const previewIntent = ref<'outline' | 'draft'>('outline');
 const outputTab = ref<'outline' | 'draft' | 'evidence'>('outline');
+
+const discussionOpen = ref(false);
+const targetChapterNo = computed(() => {
+  const saved = editorStore.chapters
+    .map((chapter) => Math.trunc(Number(chapter.chapterNo)))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return saved.length > 0 ? Math.max(...saved) + 1 : 1;
+});
+
+function discussionTargetStorageKey(): string {
+  return `aq:next-chapter-discussion-target:${projectId.value}`;
+}
+
+/** 讨论一旦开始，目标章锁定到发起时的章号；刷新/冲突重试不改变它。 */
+const discussionTargetChapterNo = ref<number | null>(null);
+watch(
+  projectId,
+  () => {
+    const stored = Number(sessionStorage.getItem(discussionTargetStorageKey()));
+    discussionTargetChapterNo.value = Number.isFinite(stored) && stored > 0 ? stored : null;
+  },
+  { immediate: true }
+);
+
+function lockDiscussionTarget(): number {
+  if (discussionTargetChapterNo.value === null) {
+    discussionTargetChapterNo.value = targetChapterNo.value;
+    sessionStorage.setItem(discussionTargetStorageKey(), String(targetChapterNo.value));
+  }
+  return discussionTargetChapterNo.value;
+}
+
+function clearDiscussionTarget(): void {
+  discussionTargetChapterNo.value = null;
+  sessionStorage.removeItem(discussionTargetStorageKey());
+}
+
+function closeDiscussion(): void {
+  discussionOpen.value = false;
+  clearDiscussionTarget();
+}
+
+function toggleDiscussion(): void {
+  discussionOpen.value = !discussionOpen.value;
+  if (discussionOpen.value) {
+    lockDiscussionTarget();
+  } else {
+    // 目标章可能已被另一入口占用；收起后重新打开应重新计算下一章。
+    clearDiscussionTarget();
+  }
+}
 
 const readinessVisible = ref(false);
 const readinessLoading = ref(false);
@@ -474,8 +536,10 @@ function handleOutlineTextUpdate(value: string) {
 
 async function handleAcceptDraft() {
   const chNo = generationStore.chapterNo;
-  await generationStore.acceptDraft(projectId.value, chNo);
-  if (generationStore.errorMessage) {
+  const saved = await generationStore.acceptDraft(projectId.value, chNo);
+  if (!saved) {
+    // 冲突时刷新章节列表，保留本地草稿供作者处理
+    void loadWorkspace();
     return;
   }
   editorStore.addOrUpdateChapter({
@@ -502,6 +566,109 @@ async function handleRegenerateDraft() {
   await generationStore.generate(projectId.value, task);
 }
 
+async function handleAdoptDiscussion(
+  payload: { outlineText: string; goal: string; evidenceRefs: DiscussionEvidenceRef[] },
+  overwrite = false,
+  lockedTarget?: DiscussionAdoptTarget
+) {
+  // 发起时就锁定项目与章号；确认框与冲突重试沿用同一目标，不能随路由变化。
+  const target = lockedTarget ?? lockDiscussionAdoptTarget(projectId.value, lockDiscussionTarget());
+  let allowOverwrite = overwrite;
+  const hasUnsaved =
+    generationStore.isStreaming ||
+    generationStore.isOutlineStreaming ||
+    Boolean(generationStore.outlineText.trim()) ||
+    Boolean(generationStore.draftText.trim());
+  if (!allowOverwrite && hasUnsaved) {
+    const confirmed = await confirmAction({
+      title: '替换工作台内容？',
+      content: '采纳讨论大纲会替换当前工作台的大纲和草稿。取消可保留原内容与讨论草案。',
+      okText: '采纳并替换',
+      cancelText: '取消',
+    });
+    if (!confirmed) {
+      return;
+    }
+    allowOverwrite = true;
+  }
+  // 确认框期间切换项目时不要再把原大纲发给新项目。
+  if (isAdoptTargetProjectStale(target, projectId.value)) {
+    presentInfo('讨论发生在其它项目，请回到该项目后再采纳');
+    return;
+  }
+  const chapterNo = target.chapterNo;
+  try {
+    const adopted = await apiClient.adoptDiscussionOutline(target.projectId, {
+      targetChapterNo: chapterNo,
+      outlineText: payload.outlineText,
+      goal: payload.goal,
+      evidenceRefs: payload.evidenceRefs,
+      overwrite: allowOverwrite,
+    });
+    if (isAdoptTargetProjectStale(target, projectId.value)) {
+      presentInfo('已采纳到原项目，当前项目已切换，请回到该项目继续写作');
+      return;
+    }
+    generationStore.adoptDiscussionOutline({
+      outlineId: adopted.outlineId,
+      chapterNo,
+      outlineText: payload.outlineText,
+      goal: payload.goal,
+      // 只使用服务端复核后的引用，避免原请求里的过期引用被带入工作台。
+      evidenceRefs: adopted.evidenceRefs,
+    });
+    pendingGenerateTask.value = {
+      chapterNo,
+      goal: payload.goal || payload.outlineText.slice(0, 200),
+      pov: '',
+      mustInclude: [],
+      avoid: [],
+      targetWords: undefined,
+      appearingCharacters: [],
+      selectedEventIds: [],
+    };
+    lastWriteTask.value = null;
+    outputTab.value = 'outline';
+    discussionOpen.value = false;
+    clearDiscussionTarget();
+    void loadWorkspace();
+    presentSuccess(`第 ${chapterNo} 章大纲已进入工作台，请确认后再生成正文`);
+  } catch (error) {
+    const detail = error as {
+      response?: { data?: { code?: number; error?: string } };
+      code?: number;
+      error?: string;
+    };
+    const data = detail?.response?.data ?? detail;
+    const code = data?.code ?? detail?.code;
+    if (data?.error === 'WORKBENCH_DRAFT_CONFLICT' && !allowOverwrite) {
+      // 服务端有草稿但本地未显示（刷新/其他标签页）：先刷新，再显式确认。
+      await loadWorkspace();
+      const confirmed = await confirmAction({
+        title: '服务器已有工作台草稿',
+        content: `第 ${chapterNo} 章在服务器保留着未保存的大纲/草稿。采纳讨论大纲会替换它，确认继续吗？`,
+        okText: '确认替换',
+        cancelText: '取消',
+      });
+      if (!confirmed) {
+        presentInfo('已取消采纳，服务器草稿已保留');
+        return;
+      }
+      await handleAdoptDiscussion(payload, true, target);
+      return;
+    }
+    if (data?.error === 'WORKBENCH_TARGET_CONFLICT' || code === 1309) {
+      void loadWorkspace();
+      presentErrorFromCaught(
+        error,
+        `第 ${chapterNo} 章已被另一操作保存，讨论草案已保留，请处理冲突后再采纳`
+      );
+      return;
+    }
+    presentErrorFromCaught(error, '采纳讨论大纲失败');
+  }
+}
+
 onMounted(() => {
   void loadWorkspace();
 });
@@ -514,6 +681,14 @@ onMounted(() => {
         <h1 class="wb-page-title">写作工作台</h1>
         <p class="wb-page-subtitle">三步完成：配置要求 → 确认大纲 → 生成并保存正文</p>
       </div>
+      <button
+        type="button"
+        class="aq-btn aq-btn-ghost"
+        data-testid="discussion-open"
+        @click="toggleDiscussion"
+      >
+        讨论下一章（第 {{ discussionTargetChapterNo ?? targetChapterNo }} 章）
+      </button>
       <KnowledgePanel
         v-if="!loading"
         class="wb-knowledge-inline"
@@ -586,6 +761,16 @@ onMounted(() => {
             @interrupt-streaming="generationStore.interruptStreaming"
           />
         </main>
+
+        <aside v-if="discussionOpen" class="wb-discussion" aria-label="下一章讨论">
+          <NextChapterDiscussionPanel
+            :project-id="projectId"
+            :target-chapter-no="discussionTargetChapterNo ?? targetChapterNo"
+            :open="discussionOpen"
+            @close="closeDiscussion"
+            @adopt="handleAdoptDiscussion"
+          />
+        </aside>
       </div>
     </template>
 
@@ -746,6 +931,14 @@ onMounted(() => {
 .wb-sidebar,
 .wb-main {
   min-width: 0;
+}
+
+.wb-discussion {
+  min-width: 0;
+  grid-column: 3;
+}
+.wb-layout:has(.wb-discussion) {
+  grid-template-columns: minmax(280px, 0.34fr) minmax(0, 0.46fr) minmax(320px, 0.34fr);
 }
 
 .wb-loading {
