@@ -330,7 +330,8 @@ export function pickDiscussionEntryHitsFromSearchRows(
     // 摘要已更新的旧索引先在这里剔除，避免它们占用按章名额或挤掉新版本。
     if (opts.chapterFingerprints) {
       const expected = opts.chapterFingerprints[String(Math.trunc(chapterNo))];
-      if (expected && expected !== fingerprint) {
+      // 该章已没有当前摘要（或调用方未提供指纹）时，条目同样属于过期索引。
+      if (!expected || expected !== fingerprint) {
         continue;
       }
     }

@@ -415,6 +415,7 @@ async function getGenerationContext(
     eventCardQueryText?: string;
     discussionEvidenceText?: string;
     discussionEvidenceChapterNos?: number[];
+    staleDiscussionChapterNos?: number[];
     priorChapterTailChars?: number;
     templateKey?: string;
   }
@@ -455,6 +456,7 @@ async function getGenerationContext(
     eventCardQueryText: options?.eventCardQueryText ?? chapter?.structuredMatchingText ?? '',
     discussionEvidenceText: options?.discussionEvidenceText,
     discussionEvidenceChapterNos: options?.discussionEvidenceChapterNos,
+    staleDiscussionChapterNos: options?.staleDiscussionChapterNos,
   });
   return {
     systemPromptText: ctx.systemPromptText,
@@ -1351,6 +1353,9 @@ app.post('/api/generate', async (req, res) => {
       discussionEvidenceChapterNos: Array.isArray(extra?.discussionEvidenceChapterNos)
         ? extra.discussionEvidenceChapterNos.map(Number).filter((n: number) => Number.isFinite(n))
         : undefined,
+      staleDiscussionChapterNos: Array.isArray(extra?.staleDiscussionChapterNos)
+        ? extra.staleDiscussionChapterNos.map(Number).filter((n: number) => Number.isFinite(n))
+        : undefined,
       priorChapterTailChars:
         typeof extra?.priorChapterTailChars === 'number' ? extra.priorChapterTailChars : undefined,
     });
@@ -1589,6 +1594,7 @@ app.post('/api/generate/draft', async (req, res) => {
     outlineId,
     outlineTraceId,
     discussionSources = [],
+    discussionStaleChapterNos = [],
   } = req.body;
 
   let confirmedOutlineText: string;
@@ -1729,6 +1735,15 @@ app.post('/api/generate/draft', async (req, res) => {
     });
   }
 
+  const staleChapterNos = [
+    ...new Set([
+      ...discussionResolution.staleChapterNos,
+      ...(Array.isArray(discussionStaleChapterNos)
+        ? discussionStaleChapterNos.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : []),
+    ]),
+  ];
+
   const generationContext = await getGenerationContext(
     projectId,
     chapterNo > 0 ? chapterNo : undefined,
@@ -1738,6 +1753,7 @@ app.post('/api/generate/draft', async (req, res) => {
         : undefined,
       discussionEvidenceText: discussionResolution.blockText,
       discussionEvidenceChapterNos: discussionResolution.chapterNos,
+      staleDiscussionChapterNos: staleChapterNos,
       templateKey: WRITE_CHAPTER_DRAFT_TEMPLATE_KEY,
     }
   );

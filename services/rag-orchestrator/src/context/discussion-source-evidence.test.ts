@@ -53,4 +53,83 @@ describe('正文生成的讨论来源复核', () => {
     });
     assert.equal(outlineChanged.blockText, '');
   });
+
+  it('采纳后正文改了、摘要未重算的章被标记为摘要滞后', () => {
+    const result = resolveDiscussionSourceEvidence({
+      refs: [
+        {
+          chapterNo: 12,
+          field: 'openThreads',
+          kind: 'open_thread',
+          fingerprint: chapterSummaryFingerprint(SUMMARY),
+          hits: ['蓝铜钥匙只能在水落时开启'],
+          contentVersion: 'content-v1',
+        },
+      ],
+      chapters: [
+        {
+          chapterNo: 12,
+          title: '旧仓库',
+          summary: SUMMARY,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      targetChapterNo: 120,
+      outlineText: '本章让蓝铜钥匙再次出现',
+    });
+    assert.deepEqual(result.staleChapterNos, [12]);
+  });
+
+  it('摘要已在正文更新后重新生成时不算摘要滞后', () => {
+    const result = resolveDiscussionSourceEvidence({
+      refs: [
+        {
+          chapterNo: 12,
+          field: 'openThreads',
+          kind: 'open_thread',
+          fingerprint: chapterSummaryFingerprint(SUMMARY),
+          hits: ['蓝铜钥匙只能在水落时开启'],
+          contentVersion: 'content-v1',
+        },
+      ],
+      chapters: [
+        {
+          chapterNo: 12,
+          title: '旧仓库',
+          summary: '情节：沈砚只看到门后刻痕。\n人物：沈砚。\n未收线：刻痕尚未破译。',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      targetChapterNo: 120,
+      outlineText: '本章让蓝铜钥匙再次出现',
+    });
+    assert.deepEqual(result.staleChapterNos, []);
+  });
+
+  it('正文版本未变时不标记摘要滞后', () => {
+    const result = resolveDiscussionSourceEvidence({
+      refs: [
+        {
+          chapterNo: 12,
+          field: 'openThreads',
+          kind: 'open_thread',
+          fingerprint: chapterSummaryFingerprint(SUMMARY),
+          hits: ['蓝铜钥匙只能在水落时开启'],
+          contentVersion: 'content-v1',
+        },
+      ],
+      chapters: [
+        {
+          chapterNo: 12,
+          title: '旧仓库',
+          summary: SUMMARY,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+          contentHash: 'content-v1',
+        },
+      ],
+      targetChapterNo: 120,
+      outlineText: '本章让蓝铜钥匙再次出现',
+    });
+    assert.deepEqual(result.staleChapterNos, []);
+  });
 });

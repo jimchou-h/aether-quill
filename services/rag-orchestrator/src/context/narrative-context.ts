@@ -39,7 +39,6 @@ import {
   type KnowledgeDocForPersonaInject,
 } from './appearing-persona-injection';
 import { recallCrossChapterMemory, type ContextEventCard } from './cross-chapter-memory';
-import { isDiscussionHitRewrittenByContent } from '@aether-quill/config';
 
 export type NarrativeContextMeta = {
   prior_chapter_tail_injected: boolean;
@@ -96,6 +95,11 @@ export type NarrativeContextBuildInput = {
   discussionEvidenceText?: string;
   /** 讨论依据已占用的章号：近期摘要中同章情节不再重复注入 */
   discussionEvidenceChapterNos?: number[];
+  /**
+   * 采纳依据所在章正文已变、摘要未重算的章号：
+   * 这些章的摘要不可信，近期摘要改用正文摘录，语义记忆也不再召回。
+   */
+  staleDiscussionChapterNos?: number[];
 };
 
 export type NarrativeContextBuildResult = {
@@ -106,42 +110,6 @@ export type NarrativeContextBuildResult = {
 function formatPriorPoolEntry(ch: PriorChapterPickResult): string {
   const label = ch.usedExcerptFallback ? '（正文摘录）' : '';
   return `第${ch.chapterNo}章 ${ch.title}${label}: ${ch.summary}`;
-}
-
-const OPEN_THREAD_LINE_RE = /^\s*未收线\s*[：:]\s*(.*)$/u;
-
-/**
- * 三行摘要的「未收线」只有在当前正文仍能核实才注入。
- * 整章正文被替换后摘要可能滞后，旧伏笔不能经由【近期章节摘要】重新进入正文 Prompt。
- */
-export function filterStaleOpenThreadsFromSummary(summary: string, content?: string): string {
-  const text = String(summary ?? '');
-  const body = String(content ?? '');
-  if (!body.trim()) {
-    return text;
-  }
-  const lines = text.split(/\r?\n/u);
-  let changed = false;
-  const next = lines.map((line) => {
-    const match = line.match(OPEN_THREAD_LINE_RE);
-    if (!match) {
-      return line;
-    }
-    const clauses = match[1]
-      .split(/[；;]/u)
-      .map((clause) => clause.trim())
-      .filter((clause) => clause.length > 0 && clause !== '无');
-    if (clauses.length === 0) {
-      return line;
-    }
-    const alive = clauses.filter((clause) => !isDiscussionHitRewrittenByContent(clause, body));
-    if (alive.length === clauses.length) {
-      return line;
-    }
-    changed = true;
-    return `未收线：${alive.length > 0 ? alive.join('；') : '无'}`;
-  });
-  return changed ? next.join('\n') : text;
 }
 
 function resolveAppearingNames(input: NarrativeContextBuildInput): string[] {
@@ -270,8 +238,20 @@ export async function buildNarrativeContextText(
   // §3 近期章节摘要（确定性选取，非向量）
   const includePriorSummaries = input.includePriorChapterSummaries !== false;
   const discussionNos = new Set(input.discussionEvidenceChapterNos ?? []);
+  const staleNos = new Set(
+    (input.staleDiscussionChapterNos ?? [])
+      .map((n) => Math.trunc(Number(n)))
+      .filter((n) => Number.isFinite(n) && n > 0)
+  );
+  // 摘要滞后的章不整章丢弃：清空摘要后由选取器降级为当前正文摘录，避免旧伏笔回流。
+  const summarySource =
+    staleNos.size === 0
+      ? input.chapters
+      : input.chapters.map((chapter) =>
+          staleNos.has(chapter.chapterNo) ? { ...chapter, summary: '' } : chapter
+        );
   const prior = includePriorSummaries
-    ? pickPriorChapterSummariesForPrompt(input.chapters, {
+    ? pickPriorChapterSummariesForPrompt(summarySource, {
         currentChapterNo,
         maxCount: clampChapterSummaryPromptCount(input.chapterSummaryPromptCount),
         excerptMaxChars: excerptMax,
@@ -283,11 +263,7 @@ export async function buildNarrativeContextText(
     }
   }
   if (prior.length > 0) {
-    const verified = prior.map((ch) => {
-      const summary = filterStaleOpenThreadsFromSummary(ch.summary, ch.content);
-      return summary === ch.summary ? ch : { ...ch, summary };
-    });
-    sections.push(`【近期章节摘要】\n${verified.map(formatPriorPoolEntry).join('\n')}`);
+    sections.push(`【近期章节摘要】\n${prior.map(formatPriorPoolEntry).join('\n')}`);
   }
 
   // §3b 讨论来源：已复核的历史依据，按章号与近期摘要/语义记忆去重。
@@ -309,7 +285,7 @@ export async function buildNarrativeContextText(
       const memory = await retrieveMemoryChapterSummaries(input.projectId, memoryQuery, {
         currentChapterNo,
         maxCount: memoryMax,
-        excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos],
+        excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos, ...staleNos],
       });
       if (memory.length > 0) {
         sections.push(

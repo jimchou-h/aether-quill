@@ -485,6 +485,36 @@ export function buildDiscussionEvidenceRefs(
   return refs.slice(0, Math.max(0, limit));
 }
 
+/**
+ * 正文在采纳依据后发生变化、摘要却未重新生成的章节。
+ *
+ * 这类章的摘要仍能通过指纹校验，但当前正文可能已被整章替换，
+ * 摘要里的旧伏笔不能再当作「已写事实」注入正文或讨论 Prompt。
+ */
+export function findStaleSummaryChapterNos(
+  refs: DiscussionEvidenceRef[],
+  chapters: DiscussionChapterInput[]
+): number[] {
+  const byNo = new Map(chapters.map((chapter) => [Math.trunc(Number(chapter.chapterNo)), chapter]));
+  const stale = new Set<number>();
+  for (const ref of refs ?? []) {
+    const chapterNo = Math.trunc(Number(ref?.chapterNo));
+    const chapter = byNo.get(chapterNo);
+    if (!chapter || !Number.isFinite(chapterNo) || chapterNo <= 0 || !ref.contentVersion) {
+      continue;
+    }
+    const current = discussionContentVersion(chapter);
+    if (!current || current === ref.contentVersion) {
+      continue;
+    }
+    // 摘要已在正文更新后重新生成（指纹变化）时，当前摘要就是最新版本。
+    if (ref.fingerprint === chapterSummaryFingerprint(chapter.summary)) {
+      stale.add(chapterNo);
+    }
+  }
+  return [...stale].sort((a, b) => a - b);
+}
+
 /** 引用复核：目标章之前、摘要指纹一致、命中文本仍存在于当前摘要才可用。 */
 export function verifyDiscussionEvidenceRefs(input: {
   refs: DiscussionEvidenceRef[];

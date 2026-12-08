@@ -4,6 +4,7 @@
  */
 
 import {
+  findStaleSummaryChapterNos,
   verifyDiscussionEvidenceRefs,
   type DiscussionChapterInput,
   type DiscussionEvidenceRef,
@@ -14,6 +15,8 @@ export interface DiscussionSourceRef extends DiscussionEvidenceRef {}
 export interface DiscussionSourceResolution {
   blockText: string;
   chapterNos: number[];
+  /** 采纳依据所在章正文已变、摘要未重算：这些章的摘要不能再当已写事实注入。 */
+  staleChapterNos: number[];
   meta: {
     discussion_sources_requested: number;
     discussion_sources_verified: number;
@@ -44,6 +47,7 @@ export function resolveDiscussionSourceEvidence(input: {
   return {
     blockText: verified.blockText,
     chapterNos,
+    staleChapterNos: findStaleSummaryChapterNos(refs, input.chapters),
     meta: {
       discussion_sources_requested: refs.length,
       discussion_sources_verified: chapterNos.length,

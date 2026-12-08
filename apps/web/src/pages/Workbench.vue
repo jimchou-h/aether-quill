@@ -136,35 +136,45 @@ function closeDiscussion(): void {
   rememberDiscussionTarget();
 }
 
+let discussionTargetRequestId = 0;
+
 async function toggleDiscussion(): Promise<void> {
-  if (!discussionOpen.value) {
-    // 本地列表可能落后于其它入口：先锁本地目标，再用服务端目标校正，
-    // 避免重开后仍向已保存的章发起讨论。
-    const projectAtOpen = projectId.value;
-    let resolved = lockDiscussionTarget();
-    try {
-      const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
-      // 请求期间切换项目时丢弃旧结果，由项目 watcher 恢复新项目的目标。
-      if (projectId.value !== projectAtOpen) {
-        return;
-      }
-      resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
-      if (discussionTargetChapterNo.value !== resolved) {
-        discussionTargetChapterNo.value = resolved;
-        sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
-      }
-    } catch {
-      // 服务端不可用时沿用本地待写章，发送时服务端仍会拒绝过期目标。
-    }
-    const notice = buildDiscussionTargetChangeNotice(lastDiscussionTargetNo.value, resolved);
-    discussionOpen.value = true;
-    if (notice) {
-      presentInfo(notice);
-    }
-  } else {
-    // 目标章可能已被另一入口占用；收起后重新打开应重新计算下一章。
+  if (discussionOpen.value) {
+    // 收起时让在途的目标请求失效，避免它把已收起的面板重新校正。
+    discussionTargetRequestId += 1;
     discussionOpen.value = false;
     rememberDiscussionTarget();
+    return;
+  }
+  // 先按本地待写章立即打开，再用服务端目标异步校正：
+  // 慢网/超时下点击不会像无响应，也不阻塞作者开始输入。
+  const projectAtOpen = projectId.value;
+  const requestId = ++discussionTargetRequestId;
+  const previous = lastDiscussionTargetNo.value;
+  const localTarget = lockDiscussionTarget();
+  discussionOpen.value = true;
+  const localNotice = buildDiscussionTargetChangeNotice(previous, localTarget);
+  if (localNotice) {
+    presentInfo(localNotice);
+  }
+  try {
+    const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
+    // 请求期间切换项目或已收起面板时丢弃旧结果。
+    if (projectId.value !== projectAtOpen || requestId !== discussionTargetRequestId) {
+      return;
+    }
+    const resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
+    if (discussionTargetChapterNo.value === resolved) {
+      return;
+    }
+    discussionTargetChapterNo.value = resolved;
+    sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
+    const notice = buildDiscussionTargetChangeNotice(previous, resolved);
+    if (notice && notice !== localNotice) {
+      presentInfo(notice);
+    }
+  } catch {
+    // 服务端不可用时沿用本地待写章，发送时服务端仍会拒绝过期目标。
   }
 }
 

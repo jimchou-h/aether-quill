@@ -241,6 +241,22 @@ describe('讨论材料', () => {
     assert.equal(shouldReusePreviousTopic({ question: '那么玉簪呢', previousUserTurns }), false);
     assert.equal(shouldReusePreviousTopic({ question: '其他的呢', previousUserTurns }), false);
     assert.equal(
+      shouldReusePreviousTopic({ question: '上次提到的玉簪呢', previousUserTurns }),
+      false
+    );
+    assert.equal(
+      shouldReusePreviousTopic({ question: '上面提到的玉簪呢', previousUserTurns }),
+      false
+    );
+    assert.equal(
+      shouldReusePreviousTopic({ question: '洞口上面写了什么', previousUserTurns }),
+      false
+    );
+    assert.equal(
+      shouldReusePreviousTopic({ question: '后来玉簪去哪了', previousUserTurns }),
+      false
+    );
+    assert.equal(
       shouldReusePreviousTopic({ question: '它后来怎么了', previousUserTurns: [] }),
       false
     );
@@ -278,6 +294,57 @@ describe('讨论材料', () => {
     });
 
     assert.doesNotMatch(captured[0]!.prompt, /【历史线索·已写事实】/);
+    assert.deepEqual(
+      (captured[0]!.context.discussionEvidence as { recalledChapterNos: number[] })
+        .recalledChapterNos,
+      []
+    );
+  });
+
+  it('正文改过而摘要未重算的章不再把旧伏笔带进讨论材料', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        {
+          ...chapter(12, SUMMARY_12, '沈砚再次推门，门后的刻痕尚未破译。'),
+          contentHash: 'content-v2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+      getWorkbenchDiscussionState: () => ({
+        discussionEvidenceRefs: [
+          {
+            chapterNo: 12,
+            field: 'openThreads',
+            kind: 'open_thread',
+            fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+            hits: ['蓝铜钥匙只能在水落时开启'],
+            contentVersion: 'content-v1',
+          },
+        ],
+      }),
+      retrieveDiscussionEntryHits: async () => [
+        {
+          chapterNo: 12,
+          kind: 'open_thread' as const,
+          field: 'openThreads' as const,
+          text: '蓝铜钥匙只能在水落时开启',
+          fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+          score: 0.8,
+        },
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '沈砚现在在哪里',
+      targetChapterNo: 120,
+      sse: fakeSse().sse,
+    });
+
+    assert.doesNotMatch(captured[0]!.prompt, /蓝铜钥匙/);
     assert.deepEqual(
       (captured[0]!.context.discussionEvidence as { recalledChapterNos: number[] })
         .recalledChapterNos,
@@ -578,5 +645,77 @@ describe('整理与采纳', () => {
         .length,
       1
     );
+  });
+});
+
+describe('正文生成前的来源复核', () => {
+  const outline = '本章目标：用落潮后的机关开门。';
+
+  function stalePorts(input: { currentContentHash: string; summary?: string }) {
+    return makePorts({
+      getChapters: () => [
+        {
+          ...chapter(1, input.summary ?? SUMMARY_12, '第一章正文'),
+          contentHash: input.currentContentHash,
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+        chapter(3, SUMMARY_119, '第三章正文'),
+      ],
+      getWorkbenchDiscussionState: () => ({
+        outlineDigest: chapterOutlineFingerprint(outline),
+        discussionEvidenceRefs: [
+          {
+            chapterNo: 1,
+            field: 'openThreads',
+            kind: 'open_thread',
+            fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+            hits: ['蓝铜钥匙只能在水落时开启'],
+            contentVersion: 'content-v1',
+          },
+        ],
+      }),
+    });
+  }
+
+  it('采纳依据后正文改过而摘要未重算的章标记为摘要滞后', async () => {
+    const { port } = stalePorts({ currentContentHash: 'content-v2' });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const result = await service.reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: outline,
+      evidenceRefs: [],
+    });
+    assert.deepEqual(result.staleChapterNos, [1]);
+  });
+
+  it('摘要已随正文重新生成时不再标记滞后', async () => {
+    const { port } = stalePorts({
+      currentContentHash: 'content-v2',
+      summary: '情节：沈砚只看到门后刻痕。\n人物：沈砚。\n未收线：刻痕尚未破译。',
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const result = await service.reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: outline,
+      evidenceRefs: [],
+    });
+    assert.deepEqual(result.staleChapterNos, []);
+  });
+
+  it('正文版本未变时不标记滞后', async () => {
+    const { port } = stalePorts({ currentContentHash: 'content-v1' });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const result = await service.reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: outline,
+      evidenceRefs: [],
+    });
+    assert.deepEqual(result.staleChapterNos, []);
   });
 });

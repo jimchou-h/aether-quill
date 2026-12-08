@@ -215,6 +215,7 @@ export class NextChapterDiscussionController {
             outlineId: body?.outlineId,
             outlineTraceId: body?.outlineTraceId,
             discussionSources: reconciled.discussionSources,
+            discussionStaleChapterNos: reconciled.staleChapterNos,
           }),
         }
       );

@@ -12,6 +12,7 @@ import {
   chapterOutlineFingerprint,
   chapterSummaryFingerprint,
   discussionContentVersion,
+  findStaleSummaryChapterNos,
   recallDiscussionChapterEvidence,
   tokenizeDiscussionQuery,
   type DiscussionChapterInput,
@@ -211,6 +212,88 @@ const DISCUSSION_MAX_CHARS = 5_000;
 const ANAPHORA_RE = /(?<!其)(?:它|他|她)|(?:这事|此事|上述|上面|刚才|上一次|上次|后来)/u;
 
 /**
+ * 剥掉追问里的指代/话语连接词后，仍点名了别的话题就不算「沿用上一轮」。
+ * 例：「上次提到的玉簪呢」是指向新话题，不能借旧问题把上一话题的线索带回来。
+ */
+const ANAPHORA_SCAFFOLD_TERMS = [
+  '上一次',
+  '上次',
+  '上面',
+  '上述',
+  '刚才',
+  '之前',
+  '前面',
+  '后来',
+  '然后',
+  '那么',
+  '当时',
+  '那时',
+  '现在',
+  '这次',
+  '那次',
+  '这事',
+  '此事',
+  '提到过',
+  '提到',
+  '说过',
+  '说到过',
+  '说到',
+  '讲过',
+  '讲到',
+  '那个',
+  '这个',
+  '那件',
+  '这件',
+  '它们',
+  '他们',
+  '她们',
+  '其他',
+  '它',
+  '他',
+  '她',
+  '为什么',
+  '为何',
+  '怎么',
+  '怎样',
+  '如何',
+  '什么',
+  '是不是',
+  '有没有',
+  '是否',
+  '到底',
+  '究竟',
+  '还能',
+  '一下',
+  '呢',
+  '吗',
+  '吧',
+  '啊',
+  '了',
+  '的',
+  '那',
+  '这',
+].sort((a, b) => b.length - a.length);
+
+function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boolean {
+  const history = previousUserTurns.join('\n').toLowerCase();
+  const historyChars = new Set(history);
+  let rest = question;
+  for (const term of ANAPHORA_SCAFFOLD_TERMS) {
+    rest = rest.split(term).join(' ');
+  }
+  for (const run of rest.match(/[\u4e00-\u9fff]+/gu) ?? []) {
+    for (let index = 0; index + 1 < run.length; index += 1) {
+      const pair = run.slice(index, index + 2);
+      // 两个字都从未出现过，说明本轮点的是上一话题之外的新对象。
+      if (!historyChars.has(pair[0]) && !historyChars.has(pair[1])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * 本轮无召回时是否用上一轮问题补足检索：
  * 只有指代式追问才沿用上一话题；点名新话题或点名章号后不再回带旧线索。
  */
@@ -228,7 +311,10 @@ export function shouldReusePreviousTopic(input: {
   if (extractExplicitChapterNo(question) !== null) {
     return false;
   }
-  return ANAPHORA_RE.test(question);
+  if (!ANAPHORA_RE.test(question)) {
+    return false;
+  }
+  return !mentionsUnseenTopic(question, input.previousUserTurns);
 }
 
 @Injectable()
@@ -279,6 +365,12 @@ export class NextChapterDiscussionService {
     targetChapterNo: number;
   }) {
     const chapters = this.projects.getChapters(input.projectId);
+    // 采纳依据后正文又被改动的章：摘要滞后，不能再借讨论材料把旧线索当成已写事实。
+    const adoptedRefs = (this.projects.getWorkbenchDiscussionState?.(
+      input.projectId,
+      input.targetChapterNo
+    )?.discussionEvidenceRefs ?? []) as DiscussionEvidenceRef[];
+    const staleNos = new Set(findStaleSummaryChapterNos(adoptedRefs, chapters));
     // 追问沿用与当前话题相关的近期线索；换话题时不再把旧方向计入召回。
     const questionTokens = new Set(tokenizeDiscussionQuery(input.question));
     const relatedHistory = (input.history ?? [])
@@ -315,11 +407,13 @@ export class NextChapterDiscussionService {
       // 语义记忆章节数为 0 时完全不发向量查询（显式章号仍走字面召回）。
       const semanticHits =
         memoryCount > 0 && this.projects.retrieveDiscussionEntryHits
-          ? await this.projects.retrieveDiscussionEntryHits(input.projectId, query, {
-              targetChapterNo: input.targetChapterNo,
-              maxCount: Math.max(3, memoryCount * 2),
-              chapterFingerprints,
-            })
+          ? (
+              await this.projects.retrieveDiscussionEntryHits(input.projectId, query, {
+                targetChapterNo: input.targetChapterNo,
+                maxCount: Math.max(3, memoryCount * 2),
+                chapterFingerprints,
+              })
+            ).filter((hit) => !staleNos.has(hit.chapterNo))
           : [];
       return recallDiscussionChapterEvidence({
         projectId: input.projectId,
@@ -354,6 +448,13 @@ export class NextChapterDiscussionService {
       // 点名的其它话题或章号自成锚点，不能借旧问题把上一话题的线索带回来。
       recall = await recallWith([queryText, ...previousUserTurns].join('\n'));
     }
+    // 字面/语义命中同样按章剔除摘要已滞后的章，避免旧伏笔经召回进入讨论 Prompt。
+    if (staleNos.size > 0) {
+      recall = {
+        ...recall,
+        chapters: recall.chapters.filter((chapter) => !staleNos.has(chapter.chapterNo)),
+      };
+    }
 
     const priorChapter = chapters.find(
       (chapter) => chapter.chapterNo === input.targetChapterNo - 1
@@ -370,12 +471,19 @@ export class NextChapterDiscussionService {
       .filter(
         (chapter) => !recalledNos.has(chapter.chapterNo) && chapter.chapterNo !== explicitChapterNo
       )
-      .slice(-RECENT_SUMMARY_COUNT)
-      .map((chapter) => ({
-        chapterNo: chapter.chapterNo,
-        title: chapter.title,
-        text: summaryText(chapter),
-      }));
+      .flatMap((chapter) => {
+        if (!staleNos.has(chapter.chapterNo)) {
+          return [
+            { chapterNo: chapter.chapterNo, title: chapter.title, text: summaryText(chapter) },
+          ];
+        }
+        // 摘要滞后于正文：只给当前正文摘录，旧伏笔不随摘要回流。
+        const excerpt = tailOf(chapter.content, 400);
+        return excerpt
+          ? [{ chapterNo: chapter.chapterNo, title: chapter.title, text: `正文摘录：${excerpt}` }]
+          : [];
+      })
+      .slice(-RECENT_SUMMARY_COUNT);
 
     const historyBlock =
       historyChapters.length > 0
@@ -384,15 +492,30 @@ export class NextChapterDiscussionService {
     const historicalEvidence: DiscussionEvidenceBlock[] = historyBlock.text
       ? [{ chapterNo: historyChapters[0]?.chapterNo ?? 0, blockText: historyBlock.text }]
       : [];
-    const explicitChapterMaterials = explicitChapter
-      ? [
-          {
-            chapterNo: explicitChapter.chapterNo,
-            title: explicitChapter.title,
-            text: `${summaryText(explicitChapter)}\n正文摘录：${tailOf(explicitChapter.content, 400)}`,
-          },
-        ]
-      : [];
+    const explicitChapterMaterials =
+      explicitChapter && staleNos.has(explicitChapter.chapterNo)
+        ? (() => {
+            // 点名章摘要已滞后：只给当前正文摘录，不给旧摘要。
+            const excerpt = tailOf(explicitChapter.content, 400);
+            return excerpt
+              ? [
+                  {
+                    chapterNo: explicitChapter.chapterNo,
+                    title: explicitChapter.title,
+                    text: `正文摘录：${excerpt}`,
+                  },
+                ]
+              : [];
+          })()
+        : explicitChapter
+          ? [
+              {
+                chapterNo: explicitChapter.chapterNo,
+                title: explicitChapter.title,
+                text: `${summaryText(explicitChapter)}\n正文摘录：${tailOf(explicitChapter.content, 400)}`,
+              },
+            ]
+          : [];
 
     return {
       chapters,
@@ -586,6 +709,8 @@ export class NextChapterDiscussionService {
     chapterNo: number;
     outlineDigest: string;
     discussionSources: DiscussionEvidenceRef[];
+    /** 采纳依据所在章正文已变、摘要未重算：这些章的摘要不能再随正文生成注入。 */
+    staleChapterNos: number[];
     reselected: boolean;
   }> {
     this.projects.checkAccess(input.projectId, input.userId);
@@ -623,7 +748,13 @@ export class NextChapterDiscussionService {
         : ((draftState?.discussionEvidenceRefs as DiscussionEvidenceRef[] | undefined) ?? []);
     const outlineChanged = Boolean(adoptedDigest && adoptedDigest !== outlineDigest);
     if (sourceRefs.length === 0 && !outlineChanged) {
-      return { chapterNo, outlineDigest, discussionSources: [], reselected: false };
+      return {
+        chapterNo,
+        outlineDigest,
+        discussionSources: [],
+        staleChapterNos: [],
+        reselected: false,
+      };
     }
 
     const chapterInputs: DiscussionChapterInput[] = chapters.map((chapter) => ({
@@ -642,6 +773,7 @@ export class NextChapterDiscussionService {
           }
         : {}),
     }));
+    const staleChapterNos = findStaleSummaryChapterNos(sourceRefs, chapterInputs);
 
     // 大纲语义变了：按最终大纲重新召回；即使草案没有旧引用也要召回新线索。
     if (outlineChanged) {
@@ -677,7 +809,13 @@ export class NextChapterDiscussionService {
         ...ref,
         outlineDigest,
       }));
-      return { chapterNo, outlineDigest, discussionSources, reselected: true };
+      return {
+        chapterNo,
+        outlineDigest,
+        discussionSources,
+        staleChapterNos,
+        reselected: true,
+      };
     }
 
     const verified = verifyDiscussionEvidenceRefs({
@@ -697,6 +835,7 @@ export class NextChapterDiscussionService {
       chapterNo,
       outlineDigest,
       discussionSources,
+      staleChapterNos,
       reselected: discussionSources.length !== sourceRefs.length,
     };
   }

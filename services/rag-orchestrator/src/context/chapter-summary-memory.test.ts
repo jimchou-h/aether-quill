@@ -187,6 +187,23 @@ test('过期索引先按当前指纹过滤，再按章计数取用', () => {
   );
 });
 
+test('当前已无摘要的章不再计入召回名额', () => {
+  const rows = [
+    entryRow({ chapterNo: 30, text: '已删除摘要的旧线索', fingerprint: 'f30', score: 0.95 }),
+    entryRow({ chapterNo: 12, text: '仍然有效的线索', fingerprint: 'f12', score: 0.4 }),
+  ];
+  const hits = pickDiscussionEntryHitsFromSearchRows(rows, {
+    targetChapterNo: 40,
+    maxCount: 5,
+    minScore: 0.2,
+    chapterFingerprints: { '12': 'f12' },
+  });
+  assert.deepEqual(
+    hits.map((hit) => hit.chapterNo),
+    [12]
+  );
+});
+
 test('首屏被过期行占满时继续扩容，后面的有效旧章仍能召回', async () => {
   // 前 35 条高分结果全部过期，5 条有效章排在后面；首屏 limit=20 时看不到它们。
   const stale = Array.from({ length: 35 }, (_, index) =>
