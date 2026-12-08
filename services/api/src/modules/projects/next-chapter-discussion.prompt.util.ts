@@ -39,6 +39,8 @@ export interface DiscussionPromptInput {
   contextNote?: string;
   /** 作者已确认的文风指南，仅影响表达，不作为情节依据 */
   styleGuideBlock?: string;
+  /** 作者手动勾选的角色卡（已按预算裁剪），作为人物设定单独标注 */
+  personaCardsBlock?: string;
 }
 
 const HISTORY_MAX_MESSAGES = 12;
@@ -138,6 +140,9 @@ export function assembleNextChapterDiscussionPrompt(input: DiscussionPromptInput
   if (input.styleGuideBlock?.trim()) {
     sections.push(input.styleGuideBlock.trim());
   }
+  if (input.personaCardsBlock?.trim()) {
+    sections.push(input.personaCardsBlock.trim());
+  }
   sections.push(`【目标章】第 ${input.targetChapterNo} 章（下一待写章，尚无正文）`);
   sections.push(`【本轮问题】\n${input.question.trim()}`);
   return sections.join('\n\n');
@@ -155,6 +160,7 @@ export function assembleOutlineOrganizePrompt(input: {
   explicitChapterMaterials?: Array<{ chapterNo: number; title: string; text: string }>;
   contextNote?: string;
   styleGuideBlock?: string;
+  personaCardsBlock?: string;
 }): string {
   return [
     NEXT_CHAPTER_DISCUSSION_TASK_INSTRUCTION,
@@ -204,6 +210,7 @@ export function assembleOutlineOrganizePrompt(input: {
       : []),
     ...(input.contextNote?.trim() ? [`【材料说明】\n${input.contextNote.trim()}`] : []),
     ...(input.styleGuideBlock?.trim() ? [input.styleGuideBlock.trim()] : []),
+    ...(input.personaCardsBlock?.trim() ? [input.personaCardsBlock.trim()] : []),
     `【作者本轮指示】\n${input.question.trim()}`,
   ].join('\n\n');
 }

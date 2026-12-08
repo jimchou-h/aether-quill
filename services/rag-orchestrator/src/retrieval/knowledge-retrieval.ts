@@ -199,6 +199,14 @@ export function shouldIncludePriorChapterNarrative(templateKey: string): boolean
   return !isWorkbenchOptimizeTemplateKey(templateKey);
 }
 
+/**
+ * 下一章讨论的角色卡只经作者勾选注入一次：通用标题匹配与向量检索的角色卡结果
+ * 必须从普通证据中滤除，避免同一张卡在最终模型请求里出现两次。
+ */
+export function shouldExcludePersonaCardEvidence(templateKey: string): boolean {
+  return templateKey.trim() === 'next_chapter_discussion';
+}
+
 /** 写作工作台两阶段：大纲 / 正文（AQ-217~AQ-219） */
 export const WRITE_CHAPTER_OUTLINE_TEMPLATE_KEY = 'write.chapter.outline';
 export const WRITE_CHAPTER_DRAFT_TEMPLATE_KEY = 'write.chapter';
@@ -532,6 +540,18 @@ export function resolveRetrievalMinScore(explicit?: number): number {
   }
 }
 
+/** chunk 元数据里的文档类型（与 doc-aggregator 的读取口径一致）。 */
+function readChunkDocType(chunk: ChunkWithEmbedding): string {
+  const meta = chunk.metadata ?? {};
+  const raw = meta.doc_type ?? meta.document_type ?? meta.docType;
+  return String(raw ?? '').trim();
+}
+
+/** 讨论类任务滤除角色卡证据时使用：命中角色卡的 chunk 不参与普通证据。 */
+export function isPersonaCardChunk(chunk: ChunkWithEmbedding): boolean {
+  return readChunkDocType(chunk) === 'persona_card';
+}
+
 export function formatEvidence(chunks: ChunkWithEmbedding[]): string {
   if (chunks.length === 0) {
     return '';
@@ -568,6 +588,8 @@ export async function retrieveKnowledgeForDraft(
     embeddingQuery?: string;
     apiBaseUrl?: string;
     enrichFullDocuments?: boolean;
+    /** 命中角色卡的 chunk 不进入普通证据（讨论类任务只用作者勾选的卡片）。 */
+    excludePersonaCardDocs?: boolean;
   }
 ): Promise<KnowledgeRetrievalResult> {
   const trimmed = query.trim();
@@ -587,7 +609,10 @@ export async function retrieveKnowledgeForDraft(
     minScore: resolveRetrievalMinScore(options?.minScore),
     ...(embedOpt !== undefined ? { embeddingQuery: embedOpt } : {}),
   });
-  const reranked = reranker.rerank(trimmed, retrieved, topN);
+  const rerankedAll = reranker.rerank(trimmed, retrieved, topN);
+  const reranked = options?.excludePersonaCardDocs
+    ? rerankedAll.filter((chunk) => !isPersonaCardChunk(chunk))
+    : rerankedAll;
 
   const shouldEnrich = options?.enrichFullDocuments !== false && Boolean(options?.apiBaseUrl);
   if (shouldEnrich && options?.apiBaseUrl) {

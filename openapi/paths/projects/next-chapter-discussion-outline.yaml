@@ -6,7 +6,8 @@ post:
     Uses the same bounded discussion materials and the chapter-outline writing guidance to turn
     the author's selected direction into an editable draft. The response includes bounded
     evidence references (source chapter, matched field and summary fingerprint) for the later
-    hand-off. This endpoint never modifies the project outline, chapters or workbench state.
+    hand-off, plus the persona-card report for the cards that actually entered the final model
+    request. This endpoint never modifies the project outline, chapters or workbench state.
   security:
     - BearerAuth: []
   parameters:

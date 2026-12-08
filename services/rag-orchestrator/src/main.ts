@@ -77,8 +77,10 @@ import {
   readFrozenReferenceMaterials,
   pickFrozenStyleSampleBlock,
   readProjectSystemPromptOverride,
+  shouldExcludePersonaCardEvidence,
 } from './retrieval/knowledge-retrieval';
 import { mergeTitleAndVectorEvidence } from './retrieval/hybrid-knowledge-merge';
+import { resolveKnowledgeDocTypeForRetrieval } from './retrieval/knowledge-doc-type';
 import { GenerationService, GenerationContext } from './generation/generation.service';
 import { bindClientDisconnectAbort } from './generation/client-disconnect-abort';
 import { assembleSystemMessageContent } from './generation/system-prompt.util';
@@ -1160,6 +1162,8 @@ app.post('/api/generate', async (req, res) => {
   const narrativeCurrentChapter = structuredChapterNo > 0 ? structuredChapterNo : undefined;
   /** 有章节号时走标题匹配 + 向量补足融合 */
   const useStructuredChapterKb = structuredChapterNo > 0;
+  /** 讨论类任务：角色卡只按作者勾选注入，通用检索不再回带角色卡证据。 */
+  const excludePersonaCardEvidence = shouldExcludePersonaCardEvidence(tk);
   const chapterScopedEmbeddingQuery = resolveChapterScopedEmbeddingQuery(
     projectCtx,
     draftChapterFromTask,
@@ -1216,8 +1220,14 @@ app.post('/api/generate', async (req, res) => {
         const optimizeInstruction =
           typeof extra?.retrievalInstruction === 'string' ? extra.retrievalInstruction.trim() : '';
         const appearingCharacters = parseAppearingCharactersFromExtra(extra);
+        // 讨论类任务只按作者勾选注入角色卡：通用检索的角色卡不进入普通证据。
+        const retrievalKnowledgeDocuments = excludePersonaCardEvidence
+          ? (projectCtx.knowledgeDocuments ?? []).filter(
+              (doc) => resolveKnowledgeDocTypeForRetrieval(doc) !== 'persona_card'
+            )
+          : (projectCtx.knowledgeDocuments ?? []);
         const personaCards = listPersonaCardsFromKnowledgeDocs(
-          projectCtx.knowledgeDocuments ?? [],
+          retrievalKnowledgeDocuments,
           projectCtx.personas
         );
         const optimizeBoost = shouldApplyChapterOptimizeMatchingBoost({
@@ -1242,7 +1252,7 @@ app.post('/api/generate', async (req, res) => {
             structuredChapterNo,
             optimizeBoost
           ),
-          knowledgeDocuments: projectCtx.knowledgeDocuments ?? [],
+          knowledgeDocuments: retrievalKnowledgeDocuments,
         });
 
         let vectorPart: Awaited<ReturnType<typeof retrieveKnowledgeForDraft>> | null = null;
@@ -1263,6 +1273,7 @@ app.post('/api/generate', async (req, res) => {
               apiBaseUrl: API_BASE_URL,
               enrichFullDocuments: true,
               embeddingQuery: vectorQuery,
+              excludePersonaCardDocs: excludePersonaCardEvidence,
             }
           );
         } catch (vectorError) {
@@ -1300,6 +1311,7 @@ app.post('/api/generate', async (req, res) => {
             minScore: ragEnv.retrievalMinScore,
             apiBaseUrl: API_BASE_URL,
             enrichFullDocuments: true,
+            excludePersonaCardDocs: excludePersonaCardEvidence,
             ...(chapterScopedEmbeddingQuery !== undefined
               ? { embeddingQuery: chapterScopedEmbeddingQuery }
               : {

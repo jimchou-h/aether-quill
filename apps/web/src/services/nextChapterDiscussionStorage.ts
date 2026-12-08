@@ -1,6 +1,10 @@
 import { openDB, type IDBPDatabase } from 'idb';
 
 import type { DiscussionEvidenceRef, DiscussionHistoryMessage } from './api';
+import {
+  normalizePersonaCardIds,
+  normalizePersonaCardReport,
+} from '../utils/discussionPersonaCards';
 
 /** 与项目编辑对话完全隔离的独立命名空间：按账号 + 项目 + 目标章恢复会话。 */
 export const NEXT_CHAPTER_DISCUSSION_DB_NAME = 'aether-quill-next-chapter-discussion';
@@ -12,6 +16,8 @@ export interface NextChapterDiscussionSessionRecord {
   key: string;
   messages: DiscussionHistoryMessage[];
   selectedDirection: string;
+  /** 作者勾选的角色卡文档标识；无此字段的旧会话从空选开始。 */
+  selectedPersonaCardIds?: string[];
   outlineDraft: string;
   /** 作者在面板里手改后的大纲；刷新时优先恢复，避免被 AI 原稿覆盖。 */
   editedOutline?: string;
@@ -62,17 +68,26 @@ export function normalizeNextChapterDiscussionRecord(
         (ref) => ref && Number.isFinite(ref.chapterNo) && typeof ref.fingerprint === 'string'
       )
     : [];
+  const selectedPersonaCardIds = normalizePersonaCardIds(candidate.selectedPersonaCardIds);
   return {
     key,
     messages: trimDiscussionMessages(candidate.messages as DiscussionHistoryMessage[]).map(
-      (message) => ({
-        role: message.role,
-        content: message.content,
-        ...(message.incomplete ? { incomplete: true } : {}),
-      })
+      (message) => {
+        // 报告只随回复保存用于展示，恢复时逐项白名单，避免存档里混入任意字段。
+        const report = normalizePersonaCardReport(
+          (message as DiscussionHistoryMessage).personaCards
+        );
+        return {
+          role: message.role,
+          content: message.content,
+          ...(message.incomplete ? { incomplete: true } : {}),
+          ...(report ? { personaCards: report } : {}),
+        };
+      }
     ),
     selectedDirection:
       typeof candidate.selectedDirection === 'string' ? candidate.selectedDirection : '',
+    ...(selectedPersonaCardIds.length > 0 ? { selectedPersonaCardIds } : {}),
     outlineDraft:
       typeof candidate.outlineDraft === 'string'
         ? candidate.outlineDraft

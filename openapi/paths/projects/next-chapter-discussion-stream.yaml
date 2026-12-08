@@ -8,9 +8,13 @@ post:
     tail, bounded recent summaries, typed chapter-summary entries (未收线 / 人物), the author's
     outline summary and author-named prior chapters. No project material is sent to the model
     when access is denied. Recalled entries carry source chapter numbers and summary
-    fingerprints; unmatched or stale entries are excluded. Each `data:` line is JSON with
-    `event` of `start` | `content` | `end` | `error`; `end.completed=false` marks an incomplete
-    reply that the client must show as retryable rather than a finished answer.
+    fingerprints; unmatched or stale entries are excluded. Persona cards are never taken from
+    general retrieval: only the author's `personaCardIds` selection is injected, at most once per
+    card. Each `data:` line is JSON with `event` of `start` | `content` | `end` | `error`;
+    `end.completed=false` marks an incomplete reply that the client must show as retryable rather
+    than a finished answer. `end.personaCards` reports which selected cards actually entered the
+    final model request (included / partial / excluded with reason); a missing report means the
+    client cannot confirm injection.
   security:
     - BearerAuth: []
   parameters:

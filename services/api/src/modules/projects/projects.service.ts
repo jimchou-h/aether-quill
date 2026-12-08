@@ -1141,6 +1141,27 @@ export class ProjectsService implements OnModuleInit {
       }));
   }
 
+  /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
+  getPersonaCardsByIds(
+    projectId: string,
+    cardIds: string[]
+  ): Array<{ id: string; title: string; content: string; personaId: string | null }> {
+    this.getProjectOrThrow(projectId);
+    const wanted = new Set(cardIds);
+    if (wanted.size === 0) {
+      return [];
+    }
+    return this.documentsService
+      .findAll(projectId)
+      .filter((doc) => doc.docType === 'persona_card' && wanted.has(doc.id))
+      .map((doc) => ({
+        id: doc.id,
+        title: doc.title,
+        content: doc.content,
+        personaId: doc.personaId ?? null,
+      }));
+  }
+
   async createPersona(
     projectId: string,
     payload: { name: string; profile: string; state?: string },

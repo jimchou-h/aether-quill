@@ -37,6 +37,12 @@ import {
   type DiscussionEvidenceBlock,
   type DiscussionHistoryMessage,
 } from './next-chapter-discussion.prompt.util';
+import {
+  assembleDiscussionPersonaCards,
+  normalizeDiscussionPersonaCardIds,
+  type DiscussionPersonaCardReportItem,
+  type DiscussionPersonaCardSource,
+} from './next-chapter-discussion.persona-cards';
 
 export class NextChapterDiscussionAccessDeniedError extends ForbiddenException {
   constructor() {
@@ -67,6 +73,8 @@ export interface NextChapterDiscussionProjectsPort {
       }
     | undefined;
   getWritingStyleGuide?(projectId: string): ProjectWritingStyleGuide | undefined;
+  /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
+  getPersonaCardsByIds?(projectId: string, cardIds: string[]): DiscussionPersonaCardSource[];
   resolveProjectSystemPromptText(projectId: string): string;
   /** 项目已发布的下一章讨论任务提示词；未发布时回退仓库默认。 */
   resolveTaskSystemPrompt?(projectId: string, templateKey: string): string | undefined;
@@ -172,9 +180,9 @@ export function resolveNextChapterNo(chapters: Array<{ chapterNo: number }>): nu
 }
 
 /** OpenAPI 的 maxLength 不参与运行时校验：服务端必须独立限额。 */
-function clampDiscussionInput<T extends { question: string; selectedDirection?: string }>(
-  input: T
-): T {
+function clampDiscussionInput<
+  T extends { question: string; selectedDirection?: string; personaCardIds?: string[] },
+>(input: T): T {
   return {
     ...input,
     question: String(input.question ?? '')
@@ -183,6 +191,7 @@ function clampDiscussionInput<T extends { question: string; selectedDirection?: 
     selectedDirection: String(input.selectedDirection ?? '')
       .trim()
       .slice(0, 2_000),
+    personaCardIds: normalizeDiscussionPersonaCardIds(input.personaCardIds),
   };
 }
 
@@ -471,6 +480,7 @@ export class NextChapterDiscussionService {
     history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
     targetChapterNo: number;
+    personaCardIds?: string[];
   }) {
     const chapters = this.projects.getChapters(input.projectId);
     // 采纳依据后正文又被改动的章：摘要滞后，不能再借讨论材料把旧线索当成已写事实。
@@ -659,6 +669,15 @@ export class NextChapterDiscussionService {
             ]
           : [];
 
+    const requestedCardIds = normalizeDiscussionPersonaCardIds(input.personaCardIds);
+    const personaCards = assembleDiscussionPersonaCards({
+      requestedIds: requestedCardIds,
+      cards:
+        requestedCardIds.length > 0
+          ? (this.projects.getPersonaCardsByIds?.(input.projectId, requestedCardIds) ?? [])
+          : [],
+    });
+
     return {
       chapters,
       recall,
@@ -669,6 +688,7 @@ export class NextChapterDiscussionService {
       explicitChapterMaterials,
       // Prompt 组装沿用检索的同一判断：被判为无关的旧方向不得再作为本轮当前指示。
       relevantDirection: directionRelevant || reuseTopic ? direction : '',
+      personaCards,
     };
   }
 
@@ -679,6 +699,7 @@ export class NextChapterDiscussionService {
     targetChapterNo: number;
     history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
+    personaCardIds?: string[];
     sse: Pick<SseStreamContext, 'writeEvent' | 'isAborted' | 'abortSignal'>;
   }): Promise<void> {
     input = clampDiscussionInput(input);
@@ -701,6 +722,7 @@ export class NextChapterDiscussionService {
       outlineSummary: this.projects.getOutlineSummary(input.projectId),
       explicitChapterMaterials: materials.explicitChapterMaterials,
       styleGuideBlock: this.resolveStyleGuideBlock(input.projectId),
+      personaCardsBlock: materials.personaCards.blockText,
       ...(materials.historicalTruncated
         ? { contextNote: '历史依据已超出本轮预算并做了裁剪，未展示的旧线索不要当成已核实事实。' }
         : {}),
@@ -753,6 +775,7 @@ export class NextChapterDiscussionService {
         chapterNo: input.targetChapterNo,
         completed: false,
         error: result.errorMessage,
+        personaCards: materials.personaCards.report,
       });
       return;
     }
@@ -762,6 +785,7 @@ export class NextChapterDiscussionService {
       chapterNo: input.targetChapterNo,
       completed: result.completed === true,
       finishReason: result.finishReason ?? null,
+      personaCards: materials.personaCards.report,
     });
   }
 
@@ -773,10 +797,12 @@ export class NextChapterDiscussionService {
     targetChapterNo: number;
     history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
+    personaCardIds?: string[];
   }): Promise<{
     outlineText: string;
     goal: string;
     evidenceRefs: DiscussionEvidenceRef[];
+    personaCards: DiscussionPersonaCardReportItem[];
     traceId: string;
     completed: boolean;
   }> {
@@ -800,6 +826,7 @@ export class NextChapterDiscussionService {
       recentSummaries: materials.recentSummaries,
       explicitChapterMaterials: materials.explicitChapterMaterials,
       styleGuideBlock: this.resolveStyleGuideBlock(input.projectId),
+      personaCardsBlock: materials.personaCards.blockText,
       ...(materials.historicalTruncated
         ? { contextNote: '历史依据已超出本轮预算并做了裁剪，未展示的旧线索不要当成已核实事实。' }
         : {}),
@@ -829,6 +856,7 @@ export class NextChapterDiscussionService {
       outlineText,
       goal: (materials.relevantDirection || input.question).trim().slice(0, 500),
       evidenceRefs,
+      personaCards: materials.personaCards.report,
       traceId: result.traceId,
       // 达到输出上限时保留已生成草案，由前端提示「大纲未完整生成」并允许重试。
       completed: result.completed !== false && result.finishReason !== 'length',

@@ -52,6 +52,7 @@ interface DiscussionBody {
   targetChapterNo: number;
   history?: DiscussionHistoryMessage[];
   selectedDirection?: string;
+  personaCardIds?: string[];
 }
 
 interface DiscussionDraftBody {
@@ -105,6 +106,7 @@ export class NextChapterDiscussionController {
       targetChapterNo: body?.targetChapterNo,
       history: Array.isArray(body?.history) ? body.history : undefined,
       selectedDirection: body?.selectedDirection,
+      personaCardIds: Array.isArray(body?.personaCardIds) ? body.personaCardIds : [],
     };
     this.discussion.validate(input);
     const sse = createSseStreamContext(req, res);
@@ -130,6 +132,7 @@ export class NextChapterDiscussionController {
       targetChapterNo: body?.targetChapterNo,
       history: Array.isArray(body?.history) ? body.history : undefined,
       selectedDirection: body?.selectedDirection,
+      personaCardIds: Array.isArray(body?.personaCardIds) ? body.personaCardIds : [],
     });
   }
 

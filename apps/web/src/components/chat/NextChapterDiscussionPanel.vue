@@ -83,6 +83,13 @@
         <MarkdownContent :source="message.content" :throttle-ms="streaming ? 200 : 0">
           <template #empty><span>…</span></template>
         </MarkdownContent>
+        <p
+          v-if="message.role === 'assistant'"
+          class="next-discussion-report"
+          data-testid="discussion-persona-report"
+        >
+          本次带入角色卡：{{ formatPersonaCardReport(message.personaCards) }}
+        </p>
       </article>
     </div>
 
@@ -91,6 +98,83 @@
     </p>
 
     <footer class="next-discussion-composer">
+      <div class="next-discussion-persona">
+        <div class="next-discussion-persona-head">
+          <span class="aq-field-label">角色卡（手动勾选）</span>
+          <button
+            type="button"
+            class="aq-btn aq-btn-ghost"
+            data-testid="discussion-persona-toggle"
+            :disabled="writesLocked"
+            @click="personaPickerOpen = !personaPickerOpen"
+          >
+            {{ personaPickerOpen ? '收起选项' : '选择角色卡' }}
+          </button>
+        </div>
+        <div
+          v-if="selectedCards.length > 0"
+          class="next-discussion-persona-chips"
+          data-testid="discussion-persona-selected"
+        >
+          <span v-for="card in selectedCards" :key="card.id" class="next-discussion-persona-chip">
+            {{ card.title }}
+            <button
+              type="button"
+              :disabled="writesLocked"
+              :data-testid="`discussion-persona-remove-${card.id}`"
+              @click="removePersonaCard(card.id)"
+            >
+              移除
+            </button>
+          </span>
+        </div>
+        <p v-else class="next-discussion-persona-note" data-testid="discussion-persona-empty">
+          未勾选角色卡，本轮不会带入任何卡片。
+        </p>
+        <div v-if="personaPickerOpen" class="next-discussion-persona-picker">
+          <input
+            v-model="personaKeyword"
+            class="aq-field-input"
+            data-testid="discussion-persona-search"
+            placeholder="搜索角色卡名称"
+            :disabled="writesLocked"
+          />
+          <p v-if="personaLoadError" class="next-discussion-persona-note">
+            角色卡读取失败，可收起后重开面板再试；不影响讨论与整理。
+          </p>
+          <p v-else-if="personaOptions.length === 0" class="next-discussion-persona-note">
+            当前项目还没有角色卡。
+          </p>
+          <ul
+            v-else
+            class="next-discussion-persona-options"
+            data-testid="discussion-persona-options"
+          >
+            <li v-for="option in filteredPersonaOptions" :key="option.id">
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="isPersonaCardSelected(option.id)"
+                  :disabled="
+                    writesLocked ||
+                    (!isPersonaCardSelected(option.id) &&
+                      selectedCardIds.length >= DISCUSSION_PERSONA_CARD_MAX_COUNT)
+                  "
+                  :data-testid="`discussion-persona-option-${option.id}`"
+                  @change="togglePersonaCard(option.id)"
+                />
+                <span>{{ option.title }}</span>
+              </label>
+            </li>
+          </ul>
+          <p
+            v-if="selectedCardIds.length >= DISCUSSION_PERSONA_CARD_MAX_COUNT"
+            class="next-discussion-persona-note"
+          >
+            最多勾选 {{ DISCUSSION_PERSONA_CARD_MAX_COUNT }} 张角色卡。
+          </p>
+        </div>
+      </div>
       <div class="aq-field-group">
         <label class="aq-field-label" for="discussion-input-field">把想法发给我</label>
         <textarea
@@ -127,6 +211,9 @@
     </footer>
 
     <section v-if="outlineDraft" class="next-discussion-outline" data-testid="discussion-outline">
+      <p class="next-discussion-report" data-testid="discussion-outline-persona-report">
+        本次整理带入角色卡：{{ formatPersonaCardReport(outlinePersonaCards) }}
+      </p>
       <div class="aq-field-group">
         <label class="aq-field-label" for="discussion-outline-field">章节大纲草案</label>
         <textarea
@@ -167,6 +254,12 @@ import {
   type NextChapterDiscussionSessionRecord,
 } from '../../services/nextChapterDiscussionStorage';
 import {
+  DISCUSSION_PERSONA_CARD_MAX_COUNT,
+  formatPersonaCardReport,
+  listPersonaCardOptions,
+  type DiscussionPersonaCardOption,
+} from '../../utils/discussionPersonaCards';
+import {
   canApplyDiscussionRestore,
   isDiscussionWriteReady,
   shouldPersistDiscussionSnapshot,
@@ -206,6 +299,11 @@ const writesLocked = computed(
 let savedKey = '';
 let detached = false;
 let restoreToken = 0;
+let personaLoadToken = 0;
+const personaOptions = ref<DiscussionPersonaCardOption[]>([]);
+const personaLoadError = ref(false);
+const personaPickerOpen = ref(false);
+const personaKeyword = ref('');
 
 const chat = useNextChapterDiscussion({
   projectId: () => props.projectId,
@@ -229,6 +327,9 @@ const chat = useNextChapterDiscussion({
       key,
       messages: snapshot.messages,
       selectedDirection: snapshot.selectedDirection,
+      ...(snapshot.selectedPersonaCardIds && snapshot.selectedPersonaCardIds.length > 0
+        ? { selectedPersonaCardIds: [...snapshot.selectedPersonaCardIds] }
+        : {}),
       outlineDraft: snapshot.outlineDraft,
       ...(snapshot.editedOutline !== undefined ? { editedOutline: snapshot.editedOutline } : {}),
       evidenceRefs: snapshot.evidenceRefs,
@@ -242,11 +343,71 @@ const streaming = computed(() => chat.streaming.value);
 const organizing = computed(() => chat.organizing.value);
 const error = computed(() => chat.error.value);
 const direction = computed(() => chat.selectedDirection.value);
+const selectedCardIds = computed(() => [...chat.selectedPersonaCardIds.value]);
+const outlinePersonaCards = computed(() => chat.outlinePersonaCards.value);
 const outlineDraft = computed(() => chat.outlineDraft.value);
 const editableOutline = computed(() => chat.editedOutline.value);
 const canOrganize = computed(
   () => !streaming.value && !organizing.value && messages.value.length > 0
 );
+const selectedCards = computed(() =>
+  selectedCardIds.value.map(
+    (id) =>
+      personaOptions.value.find((option) => option.id === id) ?? {
+        id,
+        // 读取失败与卡片已删除都会缺名称，措辞不能断言成已删除。
+        title: personaLoadError.value ? '名称未读取到' : '已失效的角色卡',
+      }
+  )
+);
+const filteredPersonaOptions = computed(() => {
+  const keyword = personaKeyword.value.trim().toLowerCase();
+  if (!keyword) {
+    return personaOptions.value;
+  }
+  return personaOptions.value.filter((option) => option.title.toLowerCase().includes(keyword));
+});
+
+function isPersonaCardSelected(id: string): boolean {
+  return selectedCardIds.value.includes(id);
+}
+
+function applyPersonaCardIds(nextIds: string[]): void {
+  if (writesLocked.value) {
+    return;
+  }
+  chat.setSelectedPersonaCardIds(nextIds);
+}
+
+function togglePersonaCard(id: string): void {
+  applyPersonaCardIds(
+    isPersonaCardSelected(id)
+      ? selectedCardIds.value.filter((item) => item !== id)
+      : [...selectedCardIds.value, id]
+  );
+}
+
+function removePersonaCard(id: string): void {
+  applyPersonaCardIds(selectedCardIds.value.filter((item) => item !== id));
+}
+
+async function loadPersonaOptions(projectId: string): Promise<void> {
+  const token = ++personaLoadToken;
+  personaLoadError.value = false;
+  try {
+    const response = await apiClient.documents.list(projectId);
+    if (token !== personaLoadToken) {
+      return;
+    }
+    personaOptions.value = listPersonaCardOptions(response);
+  } catch {
+    if (token !== personaLoadToken) {
+      return;
+    }
+    personaOptions.value = [];
+    personaLoadError.value = true;
+  }
+}
 
 async function restoreSession(
   projectId: string,
@@ -270,6 +431,7 @@ async function restoreSession(
     chat.hydrate({
       messages: restored?.messages ?? [],
       selectedDirection: restored?.selectedDirection ?? '',
+      selectedPersonaCardIds: restored?.selectedPersonaCardIds ?? [],
       outlineDraft: restored?.outlineDraft ?? '',
       ...(restored?.editedOutline !== undefined ? { editedOutline: restored.editedOutline } : {}),
       evidenceRefs: restored?.evidenceRefs ?? [],
@@ -289,6 +451,18 @@ watch(
     sessionStatus.value = 'loading';
     chat.detach();
     void restoreSession(projectId, userId, targetChapterNo);
+  },
+  { immediate: true }
+);
+
+// 角色卡选项随项目权限校验返回：只在面板打开时按当前项目读取，避免带入其它项目的名称。
+watch(
+  [() => props.open, () => props.projectId],
+  ([open, projectId]) => {
+    if (!open || !projectId) {
+      return;
+    }
+    void loadPersonaOptions(projectId);
   },
   { immediate: true }
 );
@@ -506,6 +680,91 @@ onBeforeUnmount(() => {
   padding: 0.85rem;
   border-top: 1px solid var(--aq-border);
   background: var(--aq-surface);
+}
+
+.next-discussion-persona {
+  margin-bottom: 0.7rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--aq-border);
+}
+
+.next-discussion-persona-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.next-discussion-persona-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.4rem;
+}
+
+.next-discussion-persona-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--aq-border-strong);
+  border-radius: 6px;
+  background: var(--aq-primary-soft);
+  color: var(--aq-text);
+  font-size: 0.76rem;
+}
+
+.next-discussion-persona-chip button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--aq-primary);
+  cursor: pointer;
+  font-size: 0.72rem;
+  text-decoration: underline;
+}
+
+.next-discussion-persona-picker {
+  margin-top: 0.45rem;
+}
+
+.next-discussion-persona-options {
+  margin: 0.4rem 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 9rem;
+  overflow-y: auto;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
+}
+
+.next-discussion-persona-options li {
+  padding: 0.25rem 0.5rem;
+  font-size: 0.8rem;
+}
+
+.next-discussion-persona-options label {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+
+.next-discussion-persona-note {
+  margin: 0.35rem 0 0;
+  color: var(--aq-text-muted);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
+.next-discussion-report {
+  margin: 0.4rem 0 0;
+  padding-top: 0.3rem;
+  border-top: 1px dashed var(--aq-border);
+  color: var(--aq-text-secondary);
+  font-size: 0.74rem;
+  line-height: 1.5;
 }
 
 .next-discussion-actions {

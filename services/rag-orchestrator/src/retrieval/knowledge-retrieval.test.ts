@@ -20,6 +20,9 @@ import {
   pickFrozenStyleSampleBlock,
   readProjectSystemPromptOverride,
   shouldUseChapterOptimizeRetrievalQuery,
+  shouldExcludePersonaCardEvidence,
+  isPersonaCardChunk,
+  retrieveKnowledgeForDraft,
   MEMORY_CHAPTER_SUMMARY_EMBED_MAX_CHARS,
   MEMORY_CHAPTER_SUMMARY_FALLBACK_CHARS,
 } from './knowledge-retrieval';
@@ -576,5 +579,85 @@ describe('C4 pickFrozenStyleSampleBlock 按阶段注入冻结文风块', () => {
       pickFrozenStyleSampleBlock('chapter.refinement.rewrite', { styleSampleBlock: '   ' }),
       ''
     );
+  });
+});
+
+describe('讨论模板的角色卡证据滤除', () => {
+  it('只有下一章讨论排除角色卡证据', () => {
+    assert.equal(shouldExcludePersonaCardEvidence('next_chapter_discussion'), true);
+    assert.equal(shouldExcludePersonaCardEvidence(' next_chapter_discussion '), true);
+    assert.equal(shouldExcludePersonaCardEvidence('write.chapter'), false);
+    assert.equal(shouldExcludePersonaCardEvidence('chapter.optimize.draft'), false);
+  });
+
+  it('命中角色卡的 chunk 被识别，其它文档类型不受影响', () => {
+    const personaChunk = {
+      id: 'c1',
+      documentId: 'd1',
+      content: '周鸣：祠堂守夜人',
+      embedding: [],
+      metadata: { doc_type: 'persona_card' },
+    } as ChunkWithEmbedding;
+    const otherChunk = {
+      id: 'c2',
+      documentId: 'd2',
+      content: '河埠的船票',
+      embedding: [],
+      metadata: { docType: 'world_setting' },
+    } as ChunkWithEmbedding;
+    assert.equal(isPersonaCardChunk(personaChunk), true);
+    assert.equal(isPersonaCardChunk(otherChunk), false);
+  });
+
+  it('排除角色卡后，向量证据不再包含角色卡内容', async () => {
+    const chunks = [
+      {
+        id: 'c1',
+        documentId: 'd1',
+        content: '周鸣：祠堂守夜人',
+        embedding: [],
+        metadata: { doc_type: 'persona_card', docTitle: '周鸣' },
+      },
+      {
+        id: 'c2',
+        documentId: 'd2',
+        content: '河埠的船票仍无人认领',
+        embedding: [],
+        metadata: { doc_type: 'world_setting', docTitle: '河埠' },
+      },
+    ] as ChunkWithEmbedding[];
+    const vectorStore = {
+      invalidateProject: () => undefined,
+      retrieve: async () => chunks,
+    };
+    const reranker = { rerank: (_q: string, rows: ChunkWithEmbedding[]) => rows };
+
+    const kept = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '周鸣',
+      {
+        enrichFullDocuments: false,
+        excludePersonaCardDocs: true,
+      }
+    );
+    assert.ok(!kept.evidenceText.includes('祠堂守夜人'));
+    assert.ok(kept.evidenceText.includes('河埠的船票仍无人认领'));
+    assert.deepEqual(
+      kept.chunks.map((chunk) => chunk.documentId),
+      ['d2']
+    );
+
+    const all = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '周鸣',
+      {
+        enrichFullDocuments: false,
+      }
+    );
+    assert.ok(all.evidenceText.includes('祠堂守夜人'));
   });
 });

@@ -116,3 +116,73 @@ it('normalizeNextChapterDiscussionRecord keeps author edited outline', () => {
   assert.equal(record?.editedOutline, '作者手改');
   assert.equal(record?.outlineDraft, 'AI 原稿');
 });
+
+describe('角色卡勾选与带入报告的存档', () => {
+  it('无勾选字段的旧会话从空选开始', () => {
+    const record = normalizeNextChapterDiscussionRecord(
+      { messages: [], selectedDirection: '', outlineDraft: '', evidenceRefs: [], updatedAt: '' },
+      'u:p:2'
+    );
+    assert.equal(record?.selectedPersonaCardIds, undefined);
+  });
+
+  it('恢复勾选时去重、去空白并按上限截断', () => {
+    const record = normalizeNextChapterDiscussionRecord(
+      {
+        messages: [],
+        selectedPersonaCardIds: [' c1 ', 'c2', 'c1', ''],
+        selectedDirection: '',
+        outlineDraft: '',
+        evidenceRefs: [],
+        updatedAt: '',
+      },
+      'u:p:2'
+    );
+    assert.deepEqual(record?.selectedPersonaCardIds, ['c1', 'c2']);
+  });
+
+  it('回复各自的带入报告随会话保存并逐项白名单', () => {
+    const record = normalizeNextChapterDiscussionRecord(
+      {
+        messages: [
+          { role: 'user', content: '他们接下来会怎么做' },
+          {
+            role: 'assistant',
+            content: '周鸣会先开口',
+            personaCards: [
+              { cardId: 'c1', title: '周鸣', status: 'included', chars: 800 },
+              { cardId: 'c2', status: 'excluded', reason: 'unavailable', chars: 0, secret: 'x' },
+              { status: 'included', chars: 1 },
+            ],
+          },
+          { role: 'assistant', content: '清空后的回复', personaCards: [] },
+        ],
+        selectedDirection: '',
+        outlineDraft: '',
+        evidenceRefs: [],
+        updatedAt: '',
+      },
+      'u:p:2'
+    );
+    assert.deepEqual(record?.messages[1]?.personaCards, [
+      { cardId: 'c1', title: '周鸣', status: 'included', chars: 800 },
+      { cardId: 'c2', status: 'excluded', reason: 'unavailable', chars: 0 },
+    ]);
+    // 空报告表示确认未带入，不能在恢复时丢掉。
+    assert.deepEqual(record?.messages[2]?.personaCards, []);
+  });
+
+  it('缺少报告字段的回复保持未知', () => {
+    const record = normalizeNextChapterDiscussionRecord(
+      {
+        messages: [{ role: 'assistant', content: '没有报告' }],
+        selectedDirection: '',
+        outlineDraft: '',
+        evidenceRefs: [],
+        updatedAt: '',
+      },
+      'u:p:2'
+    );
+    assert.equal(record?.messages[0]?.personaCards, undefined);
+  });
+});

@@ -151,10 +151,20 @@ export interface EditorChatEndEvent {
   guidance: boolean;
 }
 
+export interface DiscussionPersonaCardReportItem {
+  cardId: string;
+  title?: string;
+  status: 'included' | 'partial' | 'excluded';
+  reason?: 'budget' | 'duplicate' | 'unavailable';
+  chars: number;
+}
+
 export interface DiscussionHistoryMessage {
   role: 'user' | 'assistant';
   content: string;
   incomplete?: boolean;
+  /** 本条回复实际带入的角色卡报告：仅用于展示，不随消息历史发给模型。 */
+  personaCards?: DiscussionPersonaCardReportItem[];
 }
 
 export interface DiscussionEvidenceRef {
@@ -179,6 +189,8 @@ export interface NextChapterDiscussionEndEvent {
   chapterNo?: number;
   completed: boolean;
   error?: string;
+  /** 缺失表示无法确认本轮是否入模，界面须显示暂无结果。 */
+  personaCards?: DiscussionPersonaCardReportItem[];
 }
 
 async function ensureAuthToken(): Promise<string> {
@@ -1315,6 +1327,7 @@ export const apiClient = {
       targetChapterNo: number;
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
+      personaCardIds?: string[];
     },
     callbacks: {
       onContent?: (text: string) => void;
@@ -1341,6 +1354,7 @@ export const apiClient = {
             chapterNo?: number;
             completed?: boolean;
             error?: string;
+            personaCards?: DiscussionPersonaCardReportItem[];
           };
           switch (event.event) {
             case 'content':
@@ -1352,6 +1366,7 @@ export const apiClient = {
                 chapterNo: event.chapterNo,
                 completed: event.completed === true,
                 ...(event.error ? { error: event.error } : {}),
+                ...(Array.isArray(event.personaCards) ? { personaCards: event.personaCards } : {}),
               });
               break;
             case 'error':
@@ -1372,6 +1387,7 @@ export const apiClient = {
       targetChapterNo: number;
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
+      personaCardIds?: string[];
     }
   ) {
     const response = await http.post(
@@ -1384,6 +1400,7 @@ export const apiClient = {
       evidenceRefs: DiscussionEvidenceRef[];
       traceId?: string;
       completed?: boolean;
+      personaCards?: DiscussionPersonaCardReportItem[];
     }>(response.data);
   },
 

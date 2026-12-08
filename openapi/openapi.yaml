@@ -3695,6 +3695,44 @@ components:
         selectedDirection:
           type: string
           maxLength: 2000
+        personaCardIds:
+          type: array
+          maxItems: 12
+          uniqueItems: true
+          items:
+            type: string
+          description: |
+            作者手动勾选的角色卡（项目知识库中 docType=persona_card 的文档）标识。省略与空数组
+            等效：本轮不带入任何角色卡。服务端按标识去重并从当前项目读取最新内容。
+    NextChapterDiscussionPersonaCardReport:
+      type: object
+      required:
+        - cardId
+        - status
+      properties:
+        cardId:
+          type: string
+        title:
+          type: string
+          description: 仅本项目可读的卡片返回名称；已删除或无权访问的卡片不返回名称与内容。
+        status:
+          type: string
+          enum:
+            - included
+            - partial
+            - excluded
+          description: included=完整带入，partial=按预算节选，excluded=未带入。
+        reason:
+          type: string
+          enum:
+            - budget
+            - duplicate
+            - unavailable
+          description: 未带入原因；budget=超出本轮角色卡预算，duplicate=与已带入卡片重复，unavailable=已删除或不可读。
+        chars:
+          type: integer
+          minimum: 0
+          description: 实际进入最终模型请求的字符数。
     NextChapterDiscussionEvidenceRef:
       type: object
       required:
@@ -3756,6 +3794,12 @@ components:
           maxItems: 12
           items:
             $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+        personaCards:
+          type: array
+          maxItems: 12
+          description: 本次整理实际带入最终模型请求的角色卡报告；缺省表示无法确认是否入模。
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionPersonaCardReport'
     AdoptDiscussionOutlineRequest:
       type: object
       required:

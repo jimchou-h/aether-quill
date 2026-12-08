@@ -1432,3 +1432,135 @@ describe('正文生成前的来源复核', () => {
     assert.deepEqual(result.staleChapterNos, []);
   });
 });
+
+describe('手动勾选角色卡', () => {
+  const cards = [
+    { id: 'c1', title: '周鸣', content: '周鸣：祠堂守夜人', personaId: 'p1' },
+    { id: 'c2', title: '沈砚', content: '沈砚：旧仓库出身', personaId: 'p2' },
+  ];
+
+  it('讨论与整理大纲都带入勾选卡片，并各自回报实际带入结果', async () => {
+    const { port } = makePorts({ getPersonaCardsByIds: () => cards });
+    const discussion = makeGateway();
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, discussion.gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '他们接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1', 'c2'],
+      sse,
+    });
+    assert.match(
+      discussion.captured[0]!.prompt,
+      /【作者选中的角色卡·人物设定】[\s\S]*周鸣：祠堂守夜人[\s\S]*沈砚：旧仓库出身/
+    );
+    const end = events.find((event) => event.event === 'end');
+    assert.deepEqual(
+      (end?.personaCards as Array<{ cardId: string; status: string }>).map((item) => [
+        item.cardId,
+        item.status,
+      ]),
+      [
+        ['c1', 'included'],
+        ['c2', 'included'],
+      ]
+    );
+
+    const organize = makeGateway();
+    const result = await new NextChapterDiscussionService(port, organize.gateway).organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '整理成章节大纲',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+    });
+    assert.match(organize.captured[0]!.prompt, /周鸣：祠堂守夜人/);
+    assert.ok(!organize.captured[0]!.prompt.includes('沈砚：旧仓库出身'));
+    assert.deepEqual(
+      result.personaCards.map((item) => [item.cardId, item.status]),
+      [['c1', 'included']]
+    );
+  });
+
+  it('空选与清空后不带入任何角色卡，报告为空', async () => {
+    const { port } = makePorts({ getPersonaCardsByIds: () => cards });
+    const { gateway, captured } = makeGateway();
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '周鸣接下来会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: [],
+      sse,
+    });
+    assert.ok(!captured[0]!.prompt.includes('【作者选中的角色卡·人物设定】'));
+    assert.ok(!captured[0]!.prompt.includes('祠堂守夜人'));
+    const end = events.find((event) => event.event === 'end');
+    assert.deepEqual(end?.personaCards, []);
+  });
+
+  it('角色卡修改后再次请求使用最新内容，语义记忆章节数为 0 也带入', async () => {
+    let current = cards;
+    const { port } = makePorts({
+      getChapterSummaryMemoryCount: () => 0,
+      getPersonaCardsByIds: () => current,
+    });
+    const first = makeGateway();
+    await new NextChapterDiscussionService(port, first.gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '周鸣会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse: fakeSse().sse,
+    });
+    assert.match(first.captured[0]!.prompt, /祠堂守夜人/);
+
+    current = [{ id: 'c1', title: '周鸣', content: '周鸣：已离开祠堂', personaId: 'p1' }];
+    const second = makeGateway();
+    await new NextChapterDiscussionService(port, second.gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '周鸣会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1'],
+      sse: fakeSse().sse,
+    });
+    assert.match(second.captured[0]!.prompt, /周鸣：已离开祠堂/);
+    assert.ok(!second.captured[0]!.prompt.includes('祠堂守夜人'));
+  });
+
+  it('卡片不可用时报告不可用且不泄露名称，超预算时按节选带入', async () => {
+    const { port } = makePorts({
+      getPersonaCardsByIds: () => [
+        { id: 'c1', title: '周鸣', content: '周'.repeat(2_000), personaId: 'p1' },
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    const { sse, events } = fakeSse();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '周鸣会怎么做',
+      targetChapterNo: 4,
+      personaCardIds: ['c1', 'deleted-card'],
+      sse,
+    });
+    assert.match(captured[0]!.prompt, /周鸣（节选）/);
+    const report = events.find((event) => event.event === 'end')?.personaCards as Array<{
+      cardId: string;
+      status: string;
+      reason?: string;
+      title?: string;
+      chars: number;
+    }>;
+    assert.equal(report[0]?.status, 'partial');
+    assert.equal(report[0]?.chars, 1_200);
+    assert.equal(report[1]?.cardId, 'deleted-card');
+    assert.equal(report[1]?.status, 'excluded');
+    assert.equal(report[1]?.reason, 'unavailable');
+    assert.equal(report[1]?.title, undefined);
+  });
+});
