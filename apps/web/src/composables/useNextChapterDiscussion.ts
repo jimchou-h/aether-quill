@@ -44,6 +44,8 @@ export interface NextChapterDiscussionApi {
     goal: string;
     evidenceRefs: DiscussionEvidenceRef[];
     traceId?: string;
+    /** 大纲未被输出预算截断时为 true；false 表示只拿到部分草案。 */
+    completed?: boolean;
   }>;
 }
 
@@ -63,6 +65,8 @@ export function useNextChapterDiscussion(input: {
   const streaming = ref(false);
   const organizing = ref(false);
   const error = ref('');
+  /** 错误来源：讨论回复 or 整理大纲；面板据此决定「重试」走哪条路径。 */
+  const errorKind = ref<'discussion' | 'outline' | null>(null);
   const selectedDirection = ref('');
   const outlineDraft = ref('');
   const editedOutline = ref('');
@@ -112,6 +116,7 @@ export function useNextChapterDiscussion(input: {
     inflight = null;
     messages.value = [];
     error.value = '';
+    errorKind.value = null;
     selectedDirection.value = '';
     outlineDraft.value = '';
     editedOutline.value = '';
@@ -141,6 +146,7 @@ export function useNextChapterDiscussion(input: {
 
     streaming.value = true;
     error.value = '';
+    errorKind.value = null;
     const ownGeneration = generation;
     const controller = new AbortController();
     inflight = controller;
@@ -186,6 +192,7 @@ export function useNextChapterDiscussion(input: {
             completed = event.completed === true;
             if (!event.completed) {
               failed = true;
+              errorKind.value = 'discussion';
               error.value = event.error || '讨论回答未完成，请重试';
             }
             writeAssistant(!completed);
@@ -195,6 +202,7 @@ export function useNextChapterDiscussion(input: {
               return;
             }
             failed = true;
+            errorKind.value = 'discussion';
             error.value = message;
             writeAssistant(true);
           },
@@ -204,6 +212,7 @@ export function useNextChapterDiscussion(input: {
     } catch (err) {
       if (ownGeneration === generation) {
         failed = true;
+        errorKind.value = 'discussion';
         error.value = err instanceof Error ? err.message : '讨论请求失败';
         writeAssistant(true);
       }
@@ -212,6 +221,7 @@ export function useNextChapterDiscussion(input: {
         // 流在结束帧前断开时，请求库可能既不报错也不给终态，必须显式提示重试。
         if (!completed && !failed) {
           failed = true;
+          errorKind.value = 'discussion';
           error.value = '讨论回答未完成，请重试';
           writeAssistant(true);
         }
@@ -234,9 +244,14 @@ export function useNextChapterDiscussion(input: {
     }
     organizing.value = true;
     error.value = '';
+    errorKind.value = null;
     const ownGeneration = generation;
     const projectId = resolveProjectId();
     const targetChapterNo = resolveTargetChapterNo();
+    const stillOwned = () =>
+      ownGeneration === generation &&
+      projectId === resolveProjectId() &&
+      targetChapterNo === resolveTargetChapterNo();
     try {
       const result = await input.api.organizeNextChapterOutline(projectId, {
         question: trimmed,
@@ -244,20 +259,32 @@ export function useNextChapterDiscussion(input: {
         history: buildHistory(),
         selectedDirection: selectedDirection.value || undefined,
       });
-      // 切换项目/关闭面板后，旧项目的晚到大纲不得写入新会话。
-      if (ownGeneration !== generation || projectId !== resolveProjectId()) {
+      // 切换项目/目标章或关闭面板后，旧请求的晚到结果不得写入新会话。
+      if (!stillOwned()) {
         return null;
       }
       outlineDraft.value = result.outlineText;
       editedOutline.value = result.outlineText;
       evidenceRefs.value = result.evidenceRefs ?? [];
+      if (result.completed === false) {
+        // 输出预算截断：保留已有草案，明确提示未完整生成，而不是当成正文截断。
+        errorKind.value = 'outline';
+        error.value = '大纲未完整生成，已保留当前草案，请重试重新整理。';
+      }
       emitSnapshot();
       return snapshot();
     } catch (err) {
+      // 旧项目或旧目标章的整理失败不得改写当前会话。
+      if (!stillOwned()) {
+        return null;
+      }
+      errorKind.value = 'outline';
       error.value = err instanceof Error ? err.message : '整理章节大纲失败';
       return null;
     } finally {
-      organizing.value = false;
+      if (stillOwned()) {
+        organizing.value = false;
+      }
     }
   }
 
@@ -266,6 +293,7 @@ export function useNextChapterDiscussion(input: {
     streaming: readonly(streaming),
     organizing: readonly(organizing),
     error: readonly(error),
+    errorKind: readonly(errorKind),
     selectedDirection: readonly(selectedDirection),
     outlineDraft: readonly(outlineDraft),
     editedOutline: readonly(editedOutline),

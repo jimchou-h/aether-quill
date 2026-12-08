@@ -50,14 +50,19 @@ function makePorts(overrides: Partial<NextChapterDiscussionProjectsPort> = {}) {
 }
 
 function makeGateway() {
-  const captured: Array<{ prompt: string; context: Record<string, unknown>; templateKey: string }> =
-    [];
+  const captured: Array<{
+    prompt: string;
+    context: Record<string, unknown>;
+    templateKey: string;
+    maxTokens?: number;
+  }> = [];
   const gateway: NextChapterDiscussionGateway = {
     async generateText(input) {
       captured.push({
         prompt: input.prompt,
         context: input.context,
         templateKey: input.templateKey,
+        maxTokens: input.maxTokens,
       });
       return { ok: true, text: '本章目标：回到河埠。\n关键场景：铜门夜探。', traceId: 'trace-1' };
     },
@@ -277,6 +282,86 @@ describe('整理与采纳', () => {
     assert.equal(result.evidenceRefs[0]!.chapterNo, 12);
     assert.match(result.evidenceRefs[0]!.fingerprint, /^[0-9a-f]{16}$/);
     assert.match(captured[0]!.prompt, /短句推进，少用形容词/);
+  });
+
+  it('追问省略话题实体时沿用前文召回旧章', async () => {
+    const { port } = makePorts();
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '它后来怎么了',
+      targetChapterNo: 4,
+      history: [{ role: 'user', content: '蓝铜钥匙为什么打不开' }],
+    });
+    assert.match(captured[0]!.prompt, /【相关前文依据】/);
+    assert.match(captured[0]!.prompt, /蓝铜钥匙/);
+  });
+
+  it('点名近期章节时情节只进入材料一次', async () => {
+    const summary119 = [
+      '情节：沈砚与阿蘅回到客栈，决定前往河埠。',
+      '人物：沈砚（恢复）；阿蘅（同行）。',
+      '未收线：河埠的船票仍无人认领。',
+    ].join('\n');
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(117, '情节：雨夜赶路。\n人物：沈砚。\n未收线：无', '第一百一十七章正文'),
+        chapter(118, '情节：客栈落脚。\n人物：阿蘅。\n未收线：无', '第一百一十八章正文'),
+        chapter(119, summary119, '第一百一十九章正文'),
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '第119章结尾停在哪儿',
+      targetChapterNo: 120,
+    });
+    const occurrences = (captured[0]!.prompt.match(/船票仍无人认领/gu) ?? []).length;
+    assert.equal(occurrences, 1);
+  });
+
+  it('整理大纲使用统一的输出预算', async () => {
+    const { port } = makePorts();
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '整理成章节大纲',
+      targetChapterNo: 4,
+    });
+    assert.equal(captured[0]!.maxTokens, 2048);
+  });
+
+  it('输出预算截断时保留已有草案并标记未完整', async () => {
+    const { port } = makePorts();
+    const gateway: NextChapterDiscussionGateway = {
+      async generateText() {
+        return {
+          ok: true,
+          text: '本章目标：回到河埠。\n关键场景：铜门',
+          traceId: 'trace-cut',
+          completed: true,
+          finishReason: 'length',
+        };
+      },
+      async streamGeneration() {
+        throw new Error('unused');
+      },
+    };
+    const service = new NextChapterDiscussionService(port, gateway);
+    const result = await service.organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '整理成章节大纲',
+      targetChapterNo: 4,
+    });
+    assert.equal(result.completed, false);
+    assert.match(result.outlineText, /关键场景：铜门/);
   });
 
   it('服务端已有工作台草稿时返回可区分的覆盖冲突', async () => {

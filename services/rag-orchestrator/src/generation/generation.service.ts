@@ -16,6 +16,10 @@
 import axios from 'axios';
 import {
   buildChapterSummaryPromptRules,
+  CHAPTER_SUMMARY_FIELD_LIMITS,
+  CHAPTER_SUMMARY_LABEL_CHARACTERS,
+  CHAPTER_SUMMARY_LABEL_OPEN_THREADS,
+  CHAPTER_SUMMARY_LABEL_PLOT,
   formatChapterSummaryTemplate,
   parseChapterSummaryTemplate,
   resolveGenerationCallProfile,
@@ -141,6 +145,12 @@ export function isUtilityGenerationTruncated(
     (result.usage?.completionTokens ?? 0) >= Math.max(1, maxTokens)
   );
 }
+
+const CHAPTER_SUMMARY_FIELD_LABELS: Record<keyof typeof CHAPTER_SUMMARY_FIELD_LIMITS, string> = {
+  plot: CHAPTER_SUMMARY_LABEL_PLOT,
+  characters: CHAPTER_SUMMARY_LABEL_CHARACTERS,
+  openThreads: CHAPTER_SUMMARY_LABEL_OPEN_THREADS,
+};
 
 export class GenerationService {
   private readonly traceStore = new TraceStore();
@@ -529,10 +539,20 @@ export class GenerationService {
   }): string {
     const fields = parseChapterSummaryTemplate(input.originalSummary);
     const fixed = fields ? formatChapterSummaryTemplate(fields) : input.originalSummary;
+    const retryFields = input.retryFields.filter(
+      (field): field is keyof typeof CHAPTER_SUMMARY_FIELD_LIMITS =>
+        field === 'plot' || field === 'characters' || field === 'openThreads'
+    );
+    // 只告诉模型「超限」不给上限，它会凭感觉再写一遍；写明上限才能一次收敛。
+    const limits = retryFields.map(
+      (field) =>
+        `${CHAPTER_SUMMARY_FIELD_LABELS[field]}：不超过 ${CHAPTER_SUMMARY_FIELD_LIMITS[field]} 字`
+    );
     return [
       '上一版章节摘要的指定栏位超过长度上限。请只精简这些栏位，其余栏位逐字保留。',
       '仍严格按三行模板输出，不得增减行、改标签或添加说明。',
-      `需要精简的栏位：${input.retryFields.join('、')}`,
+      `需要精简的栏位：${retryFields.map((field) => CHAPTER_SUMMARY_FIELD_LABELS[field]).join('、')}`,
+      ...(limits.length > 0 ? [`各栏字数上限（标签与换行不计入）：\n${limits.join('\n')}`] : []),
       `上一版摘要：\n${fixed}`,
       '',
       `章节：第${input.chapterNo}章 ${input.title}`,

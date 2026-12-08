@@ -52,7 +52,7 @@ function makeChapters() {
     {
       chapterNo: 1,
       title: '第1章',
-      content: '旧仓库正文',
+      content: '旧仓库正文：沈砚摸到蓝铜钥匙，想起它只能在水落时开启；门后刻痕尚未破译。',
       summary: SUMMARY_12,
       contentHash: 'body-v1',
       updatedAt: new Date('2026-01-01T00:00:00.000Z'),

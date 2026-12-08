@@ -285,7 +285,13 @@ export async function retrieveMemoryChapterSummaries(
 /** 只接受结构正确、指纹完整的向量行（可单测）。 */
 export function pickDiscussionEntryHitsFromSearchRows(
   rows: unknown[],
-  opts: { targetChapterNo: number; maxCount: number; minScore?: number }
+  opts: {
+    targetChapterNo: number;
+    maxCount: number;
+    minScore?: number;
+    /** 当前章节摘要指纹；提供时先丢弃过期版本，再按章计数。 */
+    chapterFingerprints?: Record<string, string>;
+  }
 ): DiscussionSemanticHit[] {
   const minScore = Number.isFinite(opts.minScore)
     ? Number(opts.minScore)
@@ -321,6 +327,13 @@ export function pickDiscussionEntryHitsFromSearchRows(
     ) {
       continue;
     }
+    // 摘要已更新的旧索引先在这里剔除，避免它们占用按章名额或挤掉新版本。
+    if (opts.chapterFingerprints) {
+      const expected = opts.chapterFingerprints[String(Math.trunc(chapterNo))];
+      if (expected && expected !== fingerprint) {
+        continue;
+      }
+    }
     seen.add(key);
     const no = Math.trunc(chapterNo);
     const hits = byChapter.get(no) ?? [];
@@ -341,7 +354,11 @@ export function pickDiscussionEntryHitsFromSearchRows(
 export async function retrieveDiscussionEntryHits(
   projectId: string,
   query: string,
-  opts: { targetChapterNo: number; maxCount: number }
+  opts: {
+    targetChapterNo: number;
+    maxCount: number;
+    chapterFingerprints?: Record<string, string>;
+  }
 ): Promise<DiscussionSemanticHit[]> {
   const embedText = query.trim().slice(0, MEMORY_CHAPTER_SUMMARY_EMBED_MAX_CHARS);
   if (!embedText || opts.maxCount <= 0) {

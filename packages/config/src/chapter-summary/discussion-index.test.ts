@@ -202,6 +202,23 @@ describe('正文复核', () => {
     assert.doesNotMatch(result.blockText, /水落时开启/);
   });
 
+  it('正文整体替换后，摘要里的旧线索不再作为依据', () => {
+    const result = recallDiscussionChapterEvidence({
+      projectId: 'p1',
+      chapters: [
+        {
+          ...chapter(12, SUMMARY_12),
+          content: '沈砚离开河埠北上，沿途只见到荒野与商队。',
+        },
+      ],
+      targetChapterNo: 13,
+      queryText: '蓝铜钥匙',
+      autoMemoryCount: 3,
+      verifyAgainstContent: true,
+    });
+    assert.equal(result.chapters.length, 0);
+  });
+
   it('正文仍写着的线索保留', () => {
     const result = recallDiscussionChapterEvidence({
       projectId: 'p1',

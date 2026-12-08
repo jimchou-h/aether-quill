@@ -1062,10 +1062,11 @@ app.post('/api/projects/:projectId/chapters/:chapterNo/index-summary', async (re
 
 app.post('/api/projects/:projectId/discussion-entries/search', async (req, res) => {
   const projectId = req.params.projectId;
-  const { query, targetChapterNo, maxCount } = req.body as {
+  const { query, targetChapterNo, maxCount, chapterFingerprints } = req.body as {
     query?: string;
     targetChapterNo?: number;
     maxCount?: number;
+    chapterFingerprints?: Record<string, string>;
   };
   const target = Number(targetChapterNo);
   if (!projectId || !Number.isFinite(target) || target <= 0) {
@@ -1075,6 +1076,9 @@ app.post('/api/projects/:projectId/discussion-entries/search', async (req, res) 
     const hits = await retrieveDiscussionEntryHits(projectId, query ?? '', {
       targetChapterNo: target,
       maxCount: Math.min(20, Math.max(0, Number(maxCount) || 0)),
+      ...(chapterFingerprints && typeof chapterFingerprints === 'object'
+        ? { chapterFingerprints }
+        : {}),
     });
     res.json({ hits });
   } catch (error) {

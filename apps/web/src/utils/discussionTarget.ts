@@ -1,0 +1,35 @@
+export interface DiscussionChapterRef {
+  chapterNo: unknown;
+}
+
+/** 下一待写章：空书为 1，稀疏章号取最大已保存章号加一。 */
+export function nextUnsavedChapterNo(chapters: DiscussionChapterRef[]): number {
+  const saved = chapters
+    .map((chapter) => Math.trunc(Number(chapter.chapterNo)))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return saved.length > 0 ? Math.max(...saved) + 1 : 1;
+}
+
+/**
+ * 面板打开时决定目标章：会话里锁定的目标章只要仍是待写章就沿用；
+ * 已被另一入口保存或章节回退导致不再是待写章时重新计算，避免讨论已存在或不存在的章。
+ */
+export function resolveDiscussionTarget(input: {
+  lockedTargetChapterNo: number | null;
+  chapters: DiscussionChapterRef[];
+}): number {
+  const next = nextUnsavedChapterNo(input.chapters);
+  const locked = Math.trunc(Number(input.lockedTargetChapterNo));
+  return Number.isFinite(locked) && locked === next ? locked : next;
+}
+
+/** 重开面板后目标章发生变化时的提示文案；未变化或首次打开返回 null。 */
+export function buildDiscussionTargetChangeNotice(
+  previous: number | null,
+  resolved: number
+): string | null {
+  if (previous === null || !Number.isFinite(previous) || previous === resolved) {
+    return null;
+  }
+  return `下一章目标已更新为第 ${resolved} 章`;
+}

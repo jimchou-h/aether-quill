@@ -241,6 +241,10 @@ async function submit() {
 }
 
 async function retry() {
+  if (chat.errorKind.value === 'outline') {
+    await organize();
+    return;
+  }
   await chat.send('请继续刚才的讨论。');
 }
 

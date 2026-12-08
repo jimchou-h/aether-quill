@@ -25,3 +25,4 @@ export * from './writing-style-guide';
 export * from './generation-profile';
 export * from './chapter-summary';
 export * from './chapter-summary/discussion-index';
+export * from './next-chapter-discussion';

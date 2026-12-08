@@ -205,9 +205,8 @@ export interface DiscussionRecallHit {
 }
 
 /**
- * 旧线索是否已被当前正文改写。摘要可能滞后于正文：正文提到了线索的部分词，
- * 但大部分结论性词已不在正文里时，不能继续把它当成「已写事实」。
- * 正文完全没有线索词时无法判定改写，保留给语义召回；正文支持时同样保留。
+ * 旧线索是否已无法用当前正文核实。摘要可能滞后于正文：正文只提到线索的部分词、
+ * 或完全不含线索词（正文已被整体替换）时，都不能继续把它当成「已写事实」。
  */
 export function isDiscussionHitRewrittenByContent(hitText: string, content: string): boolean {
   const tokens = tokenizeDiscussionQuery(hitText).filter((token) => token.length >= 2);
@@ -216,7 +215,7 @@ export function isDiscussionHitRewrittenByContent(hitText: string, content: stri
   }
   const haystack = String(content ?? '').toLowerCase();
   const matched = tokens.filter((token) => haystack.includes(token)).length;
-  return matched > 0 && matched / tokens.length < 0.6;
+  return matched / tokens.length < 0.6;
 }
 
 export interface DiscussionRecallChapter {
@@ -453,6 +452,14 @@ export function recallDiscussionChapterEvidence(input: {
       semanticCount: totalSemanticHits,
     },
   };
+}
+
+/** 按统一预算渲染历史线索块（服务端去重后重新组块时复用）。 */
+export function buildDiscussionEvidenceBlock(
+  chapters: DiscussionRecallChapter[],
+  maxChars: number
+): { text: string; truncated: boolean } {
+  return buildBlockText(chapters, maxChars);
 }
 
 /** 从召回结果生成可随大纲交接的、有界引用标识。 */

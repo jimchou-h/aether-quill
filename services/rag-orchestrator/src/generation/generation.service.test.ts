@@ -123,10 +123,25 @@ describe('chapter summary refine prompt', () => {
       originalSummary: '情节：很长的情节\n人物：沈砚（受伤）\n未收线：蓝铜钥匙在涨潮时试开失败',
       retryFields: ['plot'],
     });
-    assert.match(prompt, /需要精简的栏位：plot/);
+    assert.match(prompt, /需要精简的栏位：情节/);
     assert.match(prompt, /人物：沈砚（受伤）/);
     assert.match(prompt, /蓝铜钥匙在涨潮时试开失败/);
     assert.match(prompt, /不得增减行、改标签/);
+  });
+
+  it('states the per-field character limit of each field to shorten', () => {
+    const service = new GenerationService();
+    const prompt = service.buildChapterSummaryRefinePrompt({
+      chapterNo: 3,
+      title: '旧仓库',
+      content: '正文',
+      originalSummary: '情节：很长的情节\n人物：沈砚（受伤）\n未收线：很长很长',
+      retryFields: ['plot', 'openThreads'],
+    });
+    assert.match(prompt, /情节：不超过 200 字/);
+    assert.match(prompt, /未收线：不超过 240 字/);
+    assert.doesNotMatch(prompt, /人物：不超过/);
+    assert.match(prompt, /其余栏位逐字保留/);
   });
 });
 

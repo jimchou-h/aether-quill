@@ -134,3 +134,77 @@ test('semantic hit limit is applied per chapter, not per entry', () => {
   });
   assert.deepEqual([...new Set(hits.map((hit) => hit.chapterNo))], [12, 8]);
 });
+
+function entryRow(input: { chapterNo: number; text: string; fingerprint: string; score: number }) {
+  return {
+    payload: {
+      chapter_no: input.chapterNo,
+      entry_text: input.text,
+      entry_kind: 'open_thread',
+      entry_field: 'openThreads',
+      summary_fingerprint: input.fingerprint,
+    },
+    score: input.score,
+  };
+}
+
+test('过期索引先按当前指纹过滤，再按章计数取用', () => {
+  const stale = Array.from({ length: 10 }, (_, index) =>
+    entryRow({
+      chapterNo: 10 + index,
+      text: `旧线索${index}`,
+      fingerprint: 'expired',
+      score: 0.9 - index * 0.01,
+    })
+  );
+  const fresh = Array.from({ length: 5 }, (_, index) =>
+    entryRow({
+      chapterNo: 1 + index,
+      text: `有效线索${index}`,
+      fingerprint: `f${1 + index}`,
+      score: 0.5,
+    })
+  );
+  const chapterFingerprints: Record<string, string> = {};
+  for (let chapterNo = 1; chapterNo <= 5; chapterNo += 1) {
+    chapterFingerprints[String(chapterNo)] = `f${chapterNo}`;
+  }
+  for (let chapterNo = 10; chapterNo <= 19; chapterNo += 1) {
+    chapterFingerprints[String(chapterNo)] = 'current-but-different';
+  }
+
+  const hits = pickDiscussionEntryHitsFromSearchRows([...stale, ...fresh], {
+    targetChapterNo: 120,
+    maxCount: 5,
+    minScore: 0.2,
+    chapterFingerprints,
+  });
+
+  assert.deepEqual(
+    [...new Set(hits.map((hit) => hit.chapterNo))].sort((a, b) => a - b),
+    [1, 2, 3, 4, 5]
+  );
+});
+
+test('同一线索新旧索引并存时保留当前版本', () => {
+  const hits = pickDiscussionEntryHitsFromSearchRows(
+    [
+      entryRow({
+        chapterNo: 12,
+        text: '蓝铜钥匙只能在水落时开启',
+        fingerprint: 'old',
+        score: 0.95,
+      }),
+      entryRow({ chapterNo: 12, text: '蓝铜钥匙只能在水落时开启', fingerprint: 'cur', score: 0.6 }),
+    ],
+    {
+      targetChapterNo: 120,
+      maxCount: 3,
+      minScore: 0.2,
+      chapterFingerprints: { '12': 'cur' },
+    }
+  );
+
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]?.fingerprint, 'cur');
+});

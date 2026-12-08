@@ -166,6 +166,85 @@ describe('下一章讨论边界回归', () => {
     assert.deepEqual(projects, ['pA', 'pB']);
   });
 
+  it('切项目后旧项目的整理失败不影响新项目的整理状态', async () => {
+    let rejectA: ((error: Error) => void) | null = null;
+    let resolveB:
+      | ((
+          value: Awaited<ReturnType<NextChapterDiscussionApi['organizeNextChapterOutline']>>
+        ) => void)
+      | null = null;
+    const api: NextChapterDiscussionApi = {
+      ...makeApi().api,
+      organizeNextChapterOutline(projectId) {
+        if (projectId === 'pA') {
+          return new Promise((_resolve, reject) => {
+            rejectA = reject;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveB = resolve;
+        });
+      },
+    };
+    let project = 'pA';
+    const chat = useNextChapterDiscussion({
+      projectId: () => project,
+      targetChapterNo: 4,
+      api,
+    });
+    const runA = chat.organize('整理 A 的大纲');
+    assert.equal(chat.organizing.value, true);
+
+    project = 'pB';
+    chat.detach();
+    const runB = chat.organize('整理 B 的大纲');
+    assert.equal(chat.organizing.value, true);
+
+    rejectA?.(new Error('A 项目整理失败'));
+    assert.equal(await runA, null);
+
+    assert.equal(chat.error.value, '');
+    assert.equal(chat.organizing.value, true);
+
+    resolveB?.({
+      outlineText: 'B 项目的大纲',
+      goal: '',
+      evidenceRefs: [],
+    });
+    assert.ok(await runB);
+    assert.equal(chat.outlineDraft.value, 'B 项目的大纲');
+    assert.equal(chat.organizing.value, false);
+  });
+
+  it('整理大纲截断时保留草案并提示未完整生成，重试重新整理', async () => {
+    let calls = 0;
+    const api: NextChapterDiscussionApi = {
+      ...makeApi().api,
+      async organizeNextChapterOutline() {
+        calls += 1;
+        return {
+          outlineText: calls === 1 ? '半截大纲' : '完整大纲',
+          goal: '',
+          evidenceRefs: [],
+          completed: calls > 1,
+        };
+      },
+    };
+    const chat = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+
+    await chat.organize('整理成章节大纲');
+    assert.equal(chat.outlineDraft.value, '半截大纲');
+    assert.equal(chat.editedOutline.value, '半截大纲');
+    assert.equal(chat.errorKind.value, 'outline');
+    assert.match(chat.error.value, /大纲未完整生成/);
+    assert.doesNotMatch(chat.error.value, /正文/);
+
+    await chat.organize('整理成章节大纲');
+    assert.equal(calls, 2);
+    assert.equal(chat.outlineDraft.value, '完整大纲');
+    assert.equal(chat.error.value, '');
+  });
+
   it('刷新后保留作者手改的大纲', () => {
     const chat = useNextChapterDiscussion({
       projectId: 'p1',
