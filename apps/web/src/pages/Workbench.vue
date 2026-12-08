@@ -140,9 +140,14 @@ async function toggleDiscussion(): Promise<void> {
   if (!discussionOpen.value) {
     // 本地列表可能落后于其它入口：先锁本地目标，再用服务端目标校正，
     // 避免重开后仍向已保存的章发起讨论。
+    const projectAtOpen = projectId.value;
     let resolved = lockDiscussionTarget();
     try {
-      const target = await apiClient.getNextChapterDiscussionTarget(projectId.value);
+      const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
+      // 请求期间切换项目时丢弃旧结果，由项目 watcher 恢复新项目的目标。
+      if (projectId.value !== projectAtOpen) {
+        return;
+      }
       resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
       if (discussionTargetChapterNo.value !== resolved) {
         discussionTargetChapterNo.value = resolved;

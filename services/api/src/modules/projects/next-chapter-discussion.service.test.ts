@@ -238,6 +238,7 @@ describe('讨论材料', () => {
       shouldReusePreviousTopic({ question: '回到第12章看看', previousUserTurns }),
       false
     );
+    assert.equal(shouldReusePreviousTopic({ question: '那么玉簪呢', previousUserTurns }), false);
     assert.equal(shouldReusePreviousTopic({ question: '其他的呢', previousUserTurns }), false);
     assert.equal(
       shouldReusePreviousTopic({ question: '它后来怎么了', previousUserTurns: [] }),
