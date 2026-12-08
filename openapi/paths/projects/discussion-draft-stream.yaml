@@ -1,0 +1,98 @@
+post:
+  tags:
+    - Projects
+  summary: Generate a chapter draft from an adopted discussion outline (SSE)
+  description: |
+    Authenticated project entry point for drafts that came from the next-chapter discussion.
+    The project API re-checks the locked chapter number, the final confirmed outline and the
+    current source chapters, then assembles the allowed evidence before calling the orchestrator.
+    Unchanged outlines reuse the verified references; changed outlines are re-queried against the
+    final outline. Browser-supplied chapter snapshots are not used for this decision.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required:
+            - task
+            - confirmedOutlineText
+          properties:
+            task:
+              type: object
+              required:
+                - chapterNo
+              properties:
+                chapterNo:
+                  type: integer
+                  minimum: 1
+                  description: Chapter number locked when the discussion was started.
+                goal:
+                  type: string
+                pov:
+                  type: string
+                mustInclude:
+                  type: array
+                  items:
+                    type: string
+                avoid:
+                  type: array
+                  items:
+                    type: string
+                targetWords:
+                  type: integer
+                appearingCharacters:
+                  type: array
+                  items:
+                    type: string
+            citations:
+              type: array
+              items:
+                type: object
+            confirmedOutlineText:
+              type: string
+            outlineId:
+              type: string
+            outlineTraceId:
+              type: string
+            discussionSources:
+              type: array
+              items:
+                $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionEvidenceRef'
+            selectedEventIds:
+              type: array
+              items:
+                type: string
+  responses:
+    '200':
+      description: Draft generation SSE stream, forwarded from the orchestrator.
+      content:
+        text/event-stream:
+          schema:
+            type: string
+    '400':
+      description: Target chapter or confirmed outline is missing or stale.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

@@ -1,0 +1,134 @@
+import { openDB, type IDBPDatabase } from 'idb';
+
+import type { DiscussionEvidenceRef, DiscussionHistoryMessage } from './api';
+
+/** 与项目编辑对话完全隔离的独立命名空间：按账号 + 项目 + 目标章恢复会话。 */
+export const NEXT_CHAPTER_DISCUSSION_DB_NAME = 'aether-quill-next-chapter-discussion';
+export const NEXT_CHAPTER_DISCUSSION_STORE = 'sessions';
+export const NEXT_CHAPTER_DISCUSSION_DB_VERSION = 1;
+export const NEXT_CHAPTER_DISCUSSION_MAX_MESSAGES = 200;
+
+export interface NextChapterDiscussionSessionRecord {
+  key: string;
+  messages: DiscussionHistoryMessage[];
+  selectedDirection: string;
+  outlineDraft: string;
+  /** 作者在面板里手改后的大纲；刷新时优先恢复，避免被 AI 原稿覆盖。 */
+  editedOutline?: string;
+  evidenceRefs: DiscussionEvidenceRef[];
+  updatedAt: string;
+}
+
+export interface NextChapterDiscussionStorage {
+  load(key: string): Promise<NextChapterDiscussionSessionRecord | null>;
+  save(record: NextChapterDiscussionSessionRecord): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+export function nextChapterDiscussionSessionKey(
+  userId: string,
+  projectId: string,
+  targetChapterNo: number
+): string {
+  return `${userId}:${projectId}:${Math.trunc(Number(targetChapterNo) || 0)}`;
+}
+
+export function trimDiscussionMessages(
+  messages: DiscussionHistoryMessage[]
+): DiscussionHistoryMessage[] {
+  return messages
+    .filter(
+      (message) =>
+        message &&
+        (message.role === 'user' || message.role === 'assistant') &&
+        typeof message.content === 'string'
+    )
+    .slice(-NEXT_CHAPTER_DISCUSSION_MAX_MESSAGES);
+}
+
+export function normalizeNextChapterDiscussionRecord(
+  record: unknown,
+  key: string
+): NextChapterDiscussionSessionRecord | null {
+  if (!record || typeof record !== 'object') {
+    return null;
+  }
+  const candidate = record as Partial<NextChapterDiscussionSessionRecord>;
+  if (!Array.isArray(candidate.messages)) {
+    return null;
+  }
+  const evidenceRefs = Array.isArray(candidate.evidenceRefs)
+    ? candidate.evidenceRefs.filter(
+        (ref) => ref && Number.isFinite(ref.chapterNo) && typeof ref.fingerprint === 'string'
+      )
+    : [];
+  return {
+    key,
+    messages: trimDiscussionMessages(candidate.messages as DiscussionHistoryMessage[]).map(
+      (message) => ({
+        role: message.role,
+        content: message.content,
+        ...(message.incomplete ? { incomplete: true } : {}),
+      })
+    ),
+    selectedDirection:
+      typeof candidate.selectedDirection === 'string' ? candidate.selectedDirection : '',
+    outlineDraft:
+      typeof candidate.outlineDraft === 'string'
+        ? candidate.outlineDraft
+        : typeof (candidate as Record<string, unknown>).outlineText === 'string'
+          ? ((candidate as Record<string, unknown>).outlineText as string)
+          : '',
+    ...(typeof candidate.editedOutline === 'string'
+      ? { editedOutline: candidate.editedOutline }
+      : {}),
+    evidenceRefs,
+    updatedAt: typeof candidate.updatedAt === 'string' ? candidate.updatedAt : '',
+  };
+}
+
+export function createNextChapterDiscussionIdbStorage(): NextChapterDiscussionStorage {
+  let dbPromise: Promise<IDBPDatabase> | null = null;
+  const openDatabase = () => {
+    dbPromise ??= openDB(NEXT_CHAPTER_DISCUSSION_DB_NAME, NEXT_CHAPTER_DISCUSSION_DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains(NEXT_CHAPTER_DISCUSSION_STORE)) {
+          db.createObjectStore(NEXT_CHAPTER_DISCUSSION_STORE, { keyPath: 'key' });
+        }
+      },
+    });
+    return dbPromise;
+  };
+
+  return {
+    async load(key) {
+      try {
+        return normalizeNextChapterDiscussionRecord(
+          await (await openDatabase()).get(NEXT_CHAPTER_DISCUSSION_STORE, key),
+          key
+        );
+      } catch {
+        return null;
+      }
+    },
+    async save(record) {
+      try {
+        await (
+          await openDatabase()
+        ).put(NEXT_CHAPTER_DISCUSSION_STORE, {
+          ...record,
+          messages: trimDiscussionMessages(record.messages),
+        });
+      } catch {
+        // 隐私模式 / 配额拒绝：降级为不持久化，不打断讨论
+      }
+    },
+    async remove(key) {
+      try {
+        await (await openDatabase()).delete(NEXT_CHAPTER_DISCUSSION_STORE, key);
+      } catch {
+        // 内存态已清空，不再写回
+      }
+    },
+  };
+}

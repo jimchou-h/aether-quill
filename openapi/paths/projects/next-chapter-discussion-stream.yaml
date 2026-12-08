@@ -1,0 +1,52 @@
+post:
+  tags:
+    - Projects
+  summary: Discuss the next chapter (SSE)
+  description: |
+    Streams an answer for the next unsaved chapter. The server validates project access and that
+    the target is still the next chapter before opening the stream, then reads the prior chapter
+    tail, bounded recent summaries, typed chapter-summary entries (未收线 / 人物), the author's
+    outline summary and author-named prior chapters. No project material is sent to the model
+    when access is denied. Recalled entries carry source chapter numbers and summary
+    fingerprints; unmatched or stale entries are excluded. Each `data:` line is JSON with
+    `event` of `start` | `content` | `end` | `error`; `end.completed=false` marks an incomplete
+    reply that the client must show as retryable rather than a finished answer.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionRequest'
+  responses:
+    '200':
+      description: SSE stream of the discussion answer
+      content:
+        text/event-stream:
+          schema:
+            type: string
+    '400':
+      description: Invalid or stale target chapter, empty question
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

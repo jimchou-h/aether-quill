@@ -1,0 +1,51 @@
+post:
+  tags:
+    - Projects
+  summary: Organize the selected discussion direction into an editable outline draft
+  description: |
+    Uses the same bounded discussion materials and the chapter-outline writing guidance to turn
+    the author's selected direction into an editable draft. The response includes bounded
+    evidence references (source chapter, matched field and summary fingerprint) for the later
+    hand-off. This endpoint never modifies the project outline, chapters or workbench state.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionRequest'
+  responses:
+    '200':
+      description: Outline draft with evidence references
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionOutlineResult'
+    '400':
+      description: Invalid request or generation failure
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

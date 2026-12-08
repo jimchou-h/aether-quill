@@ -1,0 +1,281 @@
+import { computed, readonly, ref, shallowRef } from 'vue';
+
+import type {
+  DiscussionEvidenceRef,
+  DiscussionHistoryMessage,
+  NextChapterDiscussionEndEvent,
+  SseStreamOptions,
+} from '../services/api';
+
+export interface NextChapterDiscussionSnapshot {
+  messages: DiscussionHistoryMessage[];
+  selectedDirection: string;
+  outlineDraft: string;
+  editedOutline?: string;
+  evidenceRefs: DiscussionEvidenceRef[];
+}
+
+export interface NextChapterDiscussionApi {
+  streamNextChapterDiscussion(
+    projectId: string,
+    payload: {
+      question: string;
+      targetChapterNo: number;
+      history?: DiscussionHistoryMessage[];
+      selectedDirection?: string;
+    },
+    callbacks: {
+      onContent?: (text: string) => void;
+      onEnd?: (event: NextChapterDiscussionEndEvent) => void;
+      onError?: (message: string) => void;
+    },
+    options?: SseStreamOptions
+  ): Promise<void>;
+  organizeNextChapterOutline(
+    projectId: string,
+    payload: {
+      question: string;
+      targetChapterNo: number;
+      history?: DiscussionHistoryMessage[];
+      selectedDirection?: string;
+    }
+  ): Promise<{
+    outlineText: string;
+    goal: string;
+    evidenceRefs: DiscussionEvidenceRef[];
+    traceId?: string;
+  }>;
+}
+
+const HISTORY_WINDOW_MESSAGES = 24;
+
+export function useNextChapterDiscussion(input: {
+  projectId: string | (() => string);
+  targetChapterNo: number | (() => number);
+  api: NextChapterDiscussionApi;
+  onSnapshot?: (snapshot: NextChapterDiscussionSnapshot) => void;
+}) {
+  const resolveProjectId = () =>
+    typeof input.projectId === 'function' ? input.projectId() : input.projectId;
+  const resolveTargetChapterNo = () =>
+    typeof input.targetChapterNo === 'function' ? input.targetChapterNo() : input.targetChapterNo;
+  const messages = shallowRef<DiscussionHistoryMessage[]>([]);
+  const streaming = ref(false);
+  const organizing = ref(false);
+  const error = ref('');
+  const selectedDirection = ref('');
+  const outlineDraft = ref('');
+  const editedOutline = ref('');
+  const evidenceRefs = shallowRef<DiscussionEvidenceRef[]>([]);
+
+  let generation = 0;
+  let inflight: AbortController | null = null;
+
+  function snapshot(): NextChapterDiscussionSnapshot {
+    return {
+      messages: messages.value,
+      selectedDirection: selectedDirection.value,
+      outlineDraft: outlineDraft.value,
+      editedOutline: editedOutline.value,
+      evidenceRefs: evidenceRefs.value,
+    };
+  }
+
+  function emitSnapshot() {
+    input.onSnapshot?.(snapshot());
+  }
+
+  function buildHistory(): DiscussionHistoryMessage[] {
+    return messages.value.slice(-HISTORY_WINDOW_MESSAGES).map((message) => ({ ...message }));
+  }
+
+  function hydrate(restored: NextChapterDiscussionSnapshot) {
+    if (streaming.value || messages.value.length > 0) {
+      return;
+    }
+    messages.value = restored.messages.map((message) => ({
+      role: message.role === 'user' ? 'user' : 'assistant',
+      content: message.content,
+      ...(message.incomplete ? { incomplete: true } : {}),
+    }));
+    selectedDirection.value = restored.selectedDirection ?? '';
+    outlineDraft.value = restored.outlineDraft ?? '';
+    // 作者手改优先于 AI 原稿，否则刷新会把编辑内容冲掉。
+    editedOutline.value = restored.editedOutline ?? restored.outlineDraft ?? '';
+    evidenceRefs.value = restored.evidenceRefs ?? [];
+    emitSnapshot();
+  }
+
+  function detach() {
+    generation += 1;
+    inflight?.abort();
+    inflight = null;
+    messages.value = [];
+    error.value = '';
+    selectedDirection.value = '';
+    outlineDraft.value = '';
+    editedOutline.value = '';
+    evidenceRefs.value = [];
+    streaming.value = false;
+    organizing.value = false;
+  }
+
+  function setDirection(value: string) {
+    selectedDirection.value = String(value ?? '').slice(0, 2000);
+    emitSnapshot();
+  }
+
+  function setEditedOutline(value: string) {
+    editedOutline.value = String(value ?? '');
+    emitSnapshot();
+  }
+
+  async function send(question: string): Promise<boolean> {
+    const trimmed = String(question ?? '').trim();
+    if (!trimmed || streaming.value) {
+      return false;
+    }
+    const history = buildHistory();
+    messages.value = [...messages.value, { role: 'user', content: trimmed }];
+    emitSnapshot();
+
+    streaming.value = true;
+    error.value = '';
+    const ownGeneration = generation;
+    const controller = new AbortController();
+    inflight = controller;
+    let answer = '';
+    let assistantStarted = false;
+    let failed = false;
+    let completed = false;
+
+    const writeAssistant = (incomplete: boolean) => {
+      if (ownGeneration !== generation) {
+        return;
+      }
+      const base = assistantStarted ? messages.value.slice(0, -1) : messages.value;
+      assistantStarted = true;
+      messages.value = [
+        ...base,
+        {
+          role: 'assistant' as const,
+          content: answer,
+          ...(incomplete ? { incomplete: true } : {}),
+        },
+      ];
+    };
+
+    try {
+      await input.api.streamNextChapterDiscussion(
+        resolveProjectId(),
+        {
+          question: trimmed,
+          targetChapterNo: resolveTargetChapterNo(),
+          history: history.length > 0 ? history : undefined,
+          selectedDirection: selectedDirection.value || undefined,
+        },
+        {
+          onContent: (piece) => {
+            answer += piece;
+            writeAssistant(true);
+          },
+          onEnd: (event) => {
+            if (ownGeneration !== generation) {
+              return;
+            }
+            completed = event.completed === true;
+            if (!event.completed) {
+              failed = true;
+              error.value = event.error || '讨论回答未完成，请重试';
+            }
+            writeAssistant(!completed);
+          },
+          onError: (message) => {
+            if (ownGeneration !== generation) {
+              return;
+            }
+            failed = true;
+            error.value = message;
+            writeAssistant(true);
+          },
+        },
+        { signal: controller.signal }
+      );
+    } catch (err) {
+      if (ownGeneration === generation) {
+        failed = true;
+        error.value = err instanceof Error ? err.message : '讨论请求失败';
+        writeAssistant(true);
+      }
+    } finally {
+      if (ownGeneration === generation) {
+        // 流在结束帧前断开时，请求库可能既不报错也不给终态，必须显式提示重试。
+        if (!completed && !failed) {
+          failed = true;
+          error.value = '讨论回答未完成，请重试';
+          writeAssistant(true);
+        }
+        streaming.value = false;
+        if (inflight === controller) {
+          inflight = null;
+        }
+        emitSnapshot();
+      } else {
+        failed = true;
+      }
+    }
+    return !failed;
+  }
+
+  async function organize(question: string): Promise<NextChapterDiscussionSnapshot | null> {
+    const trimmed = String(question ?? '').trim();
+    if (!trimmed || organizing.value || streaming.value) {
+      return null;
+    }
+    organizing.value = true;
+    error.value = '';
+    const ownGeneration = generation;
+    const projectId = resolveProjectId();
+    const targetChapterNo = resolveTargetChapterNo();
+    try {
+      const result = await input.api.organizeNextChapterOutline(projectId, {
+        question: trimmed,
+        targetChapterNo,
+        history: buildHistory(),
+        selectedDirection: selectedDirection.value || undefined,
+      });
+      // 切换项目/关闭面板后，旧项目的晚到大纲不得写入新会话。
+      if (ownGeneration !== generation || projectId !== resolveProjectId()) {
+        return null;
+      }
+      outlineDraft.value = result.outlineText;
+      editedOutline.value = result.outlineText;
+      evidenceRefs.value = result.evidenceRefs ?? [];
+      emitSnapshot();
+      return snapshot();
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : '整理章节大纲失败';
+      return null;
+    } finally {
+      organizing.value = false;
+    }
+  }
+
+  return {
+    messages: readonly(messages),
+    streaming: readonly(streaming),
+    organizing: readonly(organizing),
+    error: readonly(error),
+    selectedDirection: readonly(selectedDirection),
+    outlineDraft: readonly(outlineDraft),
+    editedOutline: readonly(editedOutline),
+    evidenceRefs: readonly(evidenceRefs),
+    hasMessages: computed(() => messages.value.length > 0),
+    hydrate,
+    detach,
+    setDirection,
+    setEditedOutline,
+    send,
+    organize,
+  };
+}

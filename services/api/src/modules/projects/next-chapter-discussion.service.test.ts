@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  chapterOutlineFingerprint,
+  chapterSummaryFingerprint,
+  type DiscussionEvidenceRef,
+} from '@aether-quill/config';
+import {
+  NextChapterDiscussionService,
+  resolveNextChapterNo,
+  type NextChapterDiscussionGateway,
+  type NextChapterDiscussionProjectsPort,
+} from './next-chapter-discussion.service';
+import { assembleNextChapterDiscussionPrompt } from './next-chapter-discussion.prompt.util';
+
+const SUMMARY_12 = [
+  '情节：沈砚在旧仓库找到蓝铜钥匙，却没能打开铜门。',
+  '人物：沈砚（受伤）；阿蘅（沉默）。',
+  '未收线：蓝铜钥匙只能在水落时开启；门后刻痕尚未破译。',
+].join('\n');
+const SUMMARY_119 = [
+  '情节：沈砚与阿蘅回到客栈，决定前往河埠。',
+  '人物：沈砚（恢复）；阿蘅（同行）。',
+  '未收线：河埠的船票仍无人认领。',
+].join('\n');
+
+function chapter(chapterNo: number, summary: string, content: string) {
+  return { chapterNo, title: `第${chapterNo}章`, summary, content };
+}
+
+function makePorts(overrides: Partial<NextChapterDiscussionProjectsPort> = {}) {
+  const captured: { adopted?: { chapterNo: number; payload: unknown } } = {};
+  const port: NextChapterDiscussionProjectsPort = {
+    checkAccess: () => undefined,
+    getChapters: () => [
+      chapter(1, SUMMARY_12, '第一章正文'),
+      chapter(3, SUMMARY_119, '第三章正文'),
+    ],
+    getOutlineSummary: () => '全书规划：卷尾才揭晓铜门秘密',
+    getChapterSummaryMemoryCount: () => 3,
+    resolveProjectSystemPromptText: () => '项目主提示词',
+    getRagOrchestratorUrl: () => 'http://orchestrator.test',
+    adoptDiscussionOutline: (projectId, chapterNo, payload) => {
+      captured.adopted = { chapterNo, payload };
+      return true;
+    },
+    ...overrides,
+  };
+  return { port, captured };
+}
+
+function makeGateway() {
+  const captured: Array<{ prompt: string; context: Record<string, unknown>; templateKey: string }> =
+    [];
+  const gateway: NextChapterDiscussionGateway = {
+    async generateText(input) {
+      captured.push({
+        prompt: input.prompt,
+        context: input.context,
+        templateKey: input.templateKey,
+      });
+      return { ok: true, text: '本章目标：回到河埠。\n关键场景：铜门夜探。', traceId: 'trace-1' };
+    },
+    async streamGeneration(input) {
+      captured.push({
+        prompt: input.prompt,
+        context: input.context,
+        templateKey: input.templateKey,
+      });
+      input.callbacks.onContent?.('第二个方向更稳，但揭晓留到下一章。');
+      return {
+        ok: true,
+        text: '第二个方向更稳，但揭晓留到下一章。',
+        traceId: 'trace-2',
+        completed: true,
+      };
+    },
+  };
+  return { gateway, captured };
+}
+
+function fakeSse() {
+  const events: Array<Record<string, unknown>> = [];
+  return {
+    events,
+    sse: {
+      writeEvent: (event: Record<string, unknown>) => events.push(event) > 0,
+      isAborted: () => false,
+      abortSignal: new AbortController().signal,
+    },
+  };
+}
+
+describe('目标章', () => {
+  it('空书从第一章开始，稀疏章号取最大已保存章号加一', () => {
+    assert.equal(resolveNextChapterNo([]), 1);
+    assert.equal(resolveNextChapterNo([{ chapterNo: 1 }, { chapterNo: 3 }, { chapterNo: 5 }]), 6);
+  });
+
+  it('未保存的工作台材料不改变目标章', () => {
+    const { port } = makePorts();
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    assert.equal(service.getDiscussionTarget('p1', 'u1').targetChapterNo, 4);
+  });
+
+  it('目标过期与无权访问在建流前被拒绝', async () => {
+    const { port } = makePorts({
+      checkAccess: () => {
+        throw new Error('FORBIDDEN');
+      },
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    assert.throws(() => service.getDiscussionTarget('p1', 'u1'), /FORBIDDEN/);
+    assert.throws(
+      () =>
+        service.validate({ projectId: 'p1', userId: 'u1', question: '继续', targetChapterNo: 5 }),
+      /FORBIDDEN/
+    );
+  });
+});
+
+describe('讨论材料', () => {
+  it('把第119章结尾与第12章伏笔一起送入实际 Prompt', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, SUMMARY_12, '旧仓库正文'),
+        chapter(119, SUMMARY_119, '客栈正文结尾：河埠的雾起了。'),
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    const { sse } = fakeSse();
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '蓝铜钥匙为什么打不开门？',
+      targetChapterNo: 120,
+      history: [{ role: 'user', content: '我们选第二个方向' }],
+      selectedDirection: '第二个方向',
+      sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.match(prompt, /【上一章结尾·已写事实】[\s\S]*河埠的雾起了/);
+    assert.match(prompt, /【历史线索·已写事实】[\s\S]*第12章/);
+    assert.match(prompt, /蓝铜钥匙只能在水落时开启/);
+    assert.match(prompt, /【全书规划】/);
+    assert.match(prompt, /【已选方向】[\s\S]*第二个方向/);
+    assert.equal(captured[0]!.templateKey, 'next_chapter_discussion');
+    assert.deepEqual(
+      (captured[0]!.context.discussionEvidence as { recalledChapterNos: number[] })
+        .recalledChapterNos,
+      [12]
+    );
+  });
+
+  it('未完成的回复在历史中被标记，服务端再做一轮长度裁剪', () => {
+    const prompt = assembleNextChapterDiscussionPrompt({
+      question: '继续',
+      targetChapterNo: 4,
+      history: [
+        { role: 'assistant', content: '半截回复', incomplete: true },
+        { role: 'user', content: 'x'.repeat(20_000) },
+      ],
+    });
+    assert.match(prompt, /助手（未完成）：半截回复/);
+    assert.ok(prompt.length < 15_000);
+  });
+
+  it('追问不带线索词时沿用相关近期消息召回，换话题后不再带入', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, SUMMARY_12, '旧仓库正文'),
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    const history = [
+      { role: 'user' as const, content: '蓝铜钥匙为什么打不开门？' },
+      { role: 'assistant' as const, content: '第12章留下了钥匙的线索。' },
+    ];
+    const { sse } = fakeSse();
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '那上一次为什么没打开',
+      targetChapterNo: 120,
+      history,
+      sse,
+    });
+    assert.match(captured[0]!.prompt, /第12章/);
+
+    const { captured: switched } = makeGateway();
+    const service2 = new NextChapterDiscussionService(port, {
+      ...gateway,
+      async streamGeneration(input) {
+        switched.push({
+          prompt: input.prompt,
+          context: input.context,
+          templateKey: input.templateKey,
+        });
+        return { ok: true, text: '动机讨论', traceId: 't3', completed: true };
+      },
+    });
+    await service2.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '阿蘅这次为何沉默',
+      targetChapterNo: 120,
+      history,
+      sse: fakeSse().sse,
+    });
+    assert.doesNotMatch(switched[0]!.prompt, /蓝铜钥匙只能在水落时开启/);
+  });
+
+  it('语义记忆章节数设为0时跳过自动召回，但点名章号仍可读', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, SUMMARY_12, '旧仓库正文'),
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+      getChapterSummaryMemoryCount: () => 0,
+      retrieveDiscussionEntryHits: () => {
+        throw new Error('memoryCount=0 不应发起向量查询');
+      },
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    const { sse } = fakeSse();
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '回到第12章看看',
+      targetChapterNo: 120,
+      sse,
+    });
+    assert.match(captured[0]!.prompt, /【作者点名的前文·已写事实】[\s\S]*第12章/);
+    assert.deepEqual(
+      (captured[0]!.context.discussionEvidence as { selectedCount: number }).selectedCount,
+      0
+    );
+  });
+});
+
+describe('整理与采纳', () => {
+  it('整理大纲时生成有界来源引用并带上已确认文风指南', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, SUMMARY_12, '旧仓库正文'),
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+      getWritingStyleGuide: () => ({
+        version: 3,
+        updatedAt: null,
+        entries: [
+          {
+            id: 'g1',
+            text: '短句推进，少用形容词',
+            scope: 'book',
+            source: 'manual',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    const result = await service.organizeOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '整理成章节大纲，用蓝铜钥匙',
+      targetChapterNo: 120,
+    });
+    assert.match(result.outlineText, /本章目标/);
+    assert.ok(result.evidenceRefs.length > 0);
+    assert.equal(result.evidenceRefs[0]!.chapterNo, 12);
+    assert.match(result.evidenceRefs[0]!.fingerprint, /^[0-9a-f]{16}$/);
+    assert.match(captured[0]!.prompt, /短句推进，少用形容词/);
+  });
+
+  it('服务端已有工作台草稿时返回可区分的覆盖冲突', async () => {
+    const { port } = makePorts({
+      adoptDiscussionOutline: () => 'draft_conflict',
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    await assert.rejects(
+      service.adoptOutline({
+        projectId: 'p1',
+        userId: 'u1',
+        targetChapterNo: 4,
+        outlineText: '本章目标：回到河埠。',
+        goal: '用钥匙',
+        evidenceRefs: [],
+      }),
+      (error: unknown) => {
+        const response = (error as { response?: { error?: string } }).response;
+        return response?.error === 'WORKBENCH_DRAFT_CONFLICT';
+      }
+    );
+  });
+
+  it('采纳后写入工作台待确认状态，目标失效时保留草案', async () => {
+    const { port, captured } = makePorts();
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const refs: DiscussionEvidenceRef[] = [
+      {
+        chapterNo: 1,
+        field: 'openThreads',
+        kind: 'open_thread',
+        fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+        hits: ['蓝铜钥匙'],
+      },
+    ];
+    const outlineText = '本章目标：用蓝铜钥匙回到河埠。';
+    const adopted = await service.adoptOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      targetChapterNo: 4,
+      outlineText,
+      goal: '用钥匙',
+      evidenceRefs: refs,
+    });
+    assert.equal(adopted.targetChapterNo, 4);
+    assert.equal(captured.adopted?.chapterNo, 4);
+    const adoptedRefs = (captured.adopted?.payload as { evidenceRefs: DiscussionEvidenceRef[] })
+      .evidenceRefs;
+    assert.equal(adoptedRefs.length, 1);
+    assert.equal(adoptedRefs[0]?.outlineDigest, chapterOutlineFingerprint(outlineText));
+    await assert.rejects(
+      service.adoptOutline({
+        projectId: 'p1',
+        userId: 'u1',
+        targetChapterNo: 5,
+        outlineText: '本章目标：另开新章。',
+        goal: '',
+        evidenceRefs: [],
+      }),
+      /已不是下一待写章/
+    );
+  });
+
+  it('采纳阶段不做大纲相关性裁剪，交由生成前统一复核', async () => {
+    const { port, captured } = makePorts({
+      retrieveDiscussionEntryHits: async (_projectId, query) =>
+        query.includes('钥匙') || query.includes('落潮')
+          ? [
+              {
+                chapterNo: 1,
+                kind: 'open_thread' as const,
+                field: 'openThreads' as const,
+                text: '蓝铜钥匙只能在水落时开启',
+                fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+                score: 0.8,
+              },
+            ]
+          : [],
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const baseRef: DiscussionEvidenceRef = {
+      chapterNo: 1,
+      field: 'openThreads',
+      kind: 'open_thread',
+      fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+      hits: ['蓝铜钥匙只能在水落时开启'],
+      semantic: true,
+    };
+    await service.adoptOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      targetChapterNo: 4,
+      outlineText: '本章目标：用落潮后的机关开门。',
+      goal: '',
+      evidenceRefs: [baseRef],
+    });
+    assert.equal(
+      (captured.adopted?.payload as { evidenceRefs: DiscussionEvidenceRef[] }).evidenceRefs.length,
+      1
+    );
+
+    await service.adoptOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      targetChapterNo: 4,
+      outlineText: '本章目标：阿蘅在客栈安慰孩子。',
+      goal: '',
+      evidenceRefs: [baseRef],
+    });
+    assert.equal(
+      (captured.adopted?.payload as { evidenceRefs: DiscussionEvidenceRef[] }).evidenceRefs.length,
+      1
+    );
+  });
+
+  it('采纳时 Date 章节时间与 ISO 引用版本按同一值比较', async () => {
+    const iso = '2026-01-01T00:00:00.000Z';
+    const ports = makePorts({
+      getChapters: () => [
+        {
+          ...chapter(1, SUMMARY_12, '第一章正文'),
+          updatedAt: new Date(iso),
+        },
+        chapter(3, SUMMARY_119, '第三章正文'),
+      ],
+    });
+    const service = new NextChapterDiscussionService(ports.port, makeGateway().gateway);
+    await service.adoptOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      targetChapterNo: 4,
+      outlineText: '本章目标：用落潮后的机关开门。',
+      goal: '',
+      evidenceRefs: [
+        {
+          chapterNo: 1,
+          field: 'openThreads',
+          kind: 'open_thread',
+          fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+          hits: ['蓝铜钥匙只能在水落时开启'],
+          contentVersion: iso,
+        },
+      ],
+    });
+    assert.equal(
+      (ports.captured.adopted?.payload as { evidenceRefs: DiscussionEvidenceRef[] }).evidenceRefs
+        .length,
+      1
+    );
+  });
+});
