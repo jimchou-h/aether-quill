@@ -368,9 +368,12 @@ export function recallDiscussionChapterEvidence(input: {
       }
     }
     totalSemanticHits += semanticCount;
-    // 摘要未随正文更新时，逐条用当前正文复核；无法定位的线索不当成已写事实。
+    // 作者按当前正文确认的摘要直接采信；其余摘要才逐条用正文复核字面定位。
+    const confirmedForCurrent =
+      Boolean(chapter.summaryContentVersion) &&
+      chapter.summaryContentVersion === discussionContentVersion(chapter);
     const verifiedHits =
-      input.verifyAgainstContent && chapter.content?.trim()
+      input.verifyAgainstContent && chapter.content?.trim() && !confirmedForCurrent
         ? hits.filter((hit) => !isDiscussionHitRewrittenByContent(hit.text, chapter.content!))
         : hits;
     if (verifiedHits.length === 0 && !explicit.has(chapter.chapterNo)) {
@@ -601,7 +604,8 @@ export function verifyDiscussionEvidenceRefs(input: {
       continue;
     }
     let hits = (ref.hits ?? []).filter((hit) => chapter.summary.includes(hit));
-    if (input.verifyAgainstContent && chapter.content?.trim()) {
+    // 作者已按当前正文重存摘要时，摘要就是权威依据：意译命中不再拿正文逐字剔除。
+    if (input.verifyAgainstContent && chapter.content?.trim() && !confirmedForCurrent) {
       hits = hits.filter((hit) => !isDiscussionHitRewrittenByContent(hit, chapter.content!));
     }
     if (hits.length === 0) {

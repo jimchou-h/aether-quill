@@ -22,11 +22,13 @@
 
     <p class="next-discussion-note">
       {{
-        targetError
-          ? '目标章确认失败。可点击重新确认，或收起后重开；确认前不能发送。'
-          : targetPending
-            ? '正在确认目标章…确认前可以先输入，但发送、整理和采纳会锁定。'
-            : '对话按项目与目标章保存在当前浏览器。引用前文的回答会标注章号。'
+        sessionStatus === 'error'
+          ? '旧会话读取失败，发送与整理已锁定，避免覆盖浏览器存档。'
+          : targetError
+            ? '目标章确认失败。可点击重新确认，或收起后重开；确认前不能发送。'
+            : writesLocked
+              ? '正在确认目标章并恢复旧会话…确认前可以先输入，但发送、整理和采纳会锁定。'
+              : '对话按项目与目标章保存在当前浏览器。引用前文的回答会标注章号。'
       }}
       <button
         v-if="targetError"
@@ -37,6 +39,15 @@
       >
         重新确认
       </button>
+      <button
+        v-if="sessionStatus === 'error'"
+        type="button"
+        class="aq-btn aq-btn-ghost"
+        data-testid="discussion-retry-session"
+        @click="retrySession"
+      >
+        重新读取
+      </button>
     </p>
 
     <div class="next-discussion-field aq-field-group">
@@ -45,7 +56,7 @@
         id="discussion-direction-input"
         class="aq-field-input"
         :value="direction"
-        :disabled="targetPending"
+        :disabled="writesLocked"
         data-testid="discussion-direction"
         placeholder="例如：第二个方向，但揭晓留到下一章"
         @input="onDirectionInput"
@@ -76,7 +87,7 @@
     </div>
 
     <p v-if="error" class="next-discussion-error" role="alert" data-testid="discussion-error">
-      {{ error }}<button type="button" :disabled="targetPending" @click="retry">重试</button>
+      {{ error }}<button type="button" :disabled="writesLocked" @click="retry">重试</button>
     </p>
 
     <footer class="next-discussion-composer">
@@ -98,7 +109,7 @@
           type="button"
           class="aq-btn aq-btn-secondary"
           data-testid="discussion-organize"
-          :disabled="targetPending || !canOrganize"
+          :disabled="writesLocked || !canOrganize"
           @click="organize"
         >
           {{ organizing ? '整理中…' : '整理成章节大纲' }}
@@ -107,7 +118,7 @@
           type="button"
           class="aq-btn aq-btn-primary"
           data-testid="discussion-send"
-          :disabled="targetPending || !draft.trim() || streaming"
+          :disabled="writesLocked || !draft.trim() || streaming"
           @click="submit"
         >
           {{ streaming ? '讨论中…' : '发送' }}
@@ -123,7 +134,7 @@
           :value="editableOutline"
           class="aq-field-textarea"
           rows="6"
-          :disabled="targetPending"
+          :disabled="writesLocked"
           data-testid="discussion-outline-input"
           @input="onOutlineInput"
         ></textarea>
@@ -133,7 +144,7 @@
           type="button"
           class="aq-btn aq-btn-primary"
           data-testid="discussion-adopt"
-          :disabled="targetPending || !editableOutline.trim()"
+          :disabled="writesLocked || !editableOutline.trim()"
           @click="adopt"
         >
           采纳到工作台
@@ -155,6 +166,11 @@ import {
   nextChapterDiscussionSessionKey,
   type NextChapterDiscussionSessionRecord,
 } from '../../services/nextChapterDiscussionStorage';
+import {
+  isDiscussionWriteReady,
+  shouldPersistDiscussionSnapshot,
+  type DiscussionSessionStatus,
+} from '../../utils/discussionTarget';
 
 const props = defineProps<{
   projectId: string;
@@ -181,8 +197,14 @@ const auth = useAuthStore();
 const storage = createNextChapterDiscussionIdbStorage();
 const draft = ref('');
 const listEl = ref<HTMLElement | null>(null);
+/** 旧会话恢复完成前，任何发送/整理/采纳与存档写入都必须等待。 */
+const sessionStatus = ref<DiscussionSessionStatus>('idle');
+const writesLocked = computed(
+  () => !isDiscussionWriteReady(sessionStatus.value, props.targetPending)
+);
 let savedKey = '';
 let detached = false;
+let restoreToken = 0;
 
 const chat = useNextChapterDiscussion({
   projectId: () => props.projectId,
@@ -190,8 +212,15 @@ const chat = useNextChapterDiscussion({
   api: apiClient,
   onSnapshot: (snapshot) => {
     const userId = auth.user?.userId ?? '';
-    // 目标章确认前不写入会话与草案字段，避免临时改动落到旧章存档。
-    if (!userId || detached || props.targetPending) {
+    // 账号、目标章或旧会话任一未就绪都不写存档，避免读取中的快照覆盖原记录。
+    if (
+      !shouldPersistDiscussionSnapshot({
+        userId,
+        detached,
+        targetPending: props.targetPending,
+        sessionStatus: sessionStatus.value,
+      })
+    ) {
       return;
     }
     const key = nextChapterDiscussionSessionKey(userId, props.projectId, props.targetChapterNo);
@@ -218,17 +247,22 @@ const canOrganize = computed(
   () => !streaming.value && !organizing.value && messages.value.length > 0
 );
 
-watch(
-  [() => props.projectId, () => auth.user?.userId ?? '', () => props.targetChapterNo],
-  async ([projectId, userId, targetChapterNo]) => {
-    detached = false;
-    chat.detach();
-    savedKey = nextChapterDiscussionSessionKey(userId, projectId, targetChapterNo);
-    if (!userId) {
-      return;
-    }
+async function restoreSession(
+  projectId: string,
+  userId: string,
+  targetChapterNo: number
+): Promise<void> {
+  const token = ++restoreToken;
+  savedKey = nextChapterDiscussionSessionKey(userId, projectId, targetChapterNo);
+  // 账号资料晚到时 userId 仍为空：保持 loading，写入继续锁定，等 watcher 重跑。
+  if (!userId) {
+    sessionStatus.value = 'loading';
+    return;
+  }
+  sessionStatus.value = 'loading';
+  try {
     const restored = await storage.load(savedKey);
-    if (detached || restored?.key !== savedKey) {
+    if (token !== restoreToken || detached || restored?.key !== savedKey) {
       return;
     }
     chat.hydrate({
@@ -238,9 +272,30 @@ watch(
       ...(restored?.editedOutline !== undefined ? { editedOutline: restored.editedOutline } : {}),
       evidenceRefs: restored?.evidenceRefs ?? [],
     });
+    sessionStatus.value = 'ready';
+  } catch {
+    if (token === restoreToken && !detached) {
+      sessionStatus.value = 'error';
+    }
+  }
+}
+
+watch(
+  [() => props.projectId, () => auth.user?.userId ?? '', () => props.targetChapterNo],
+  ([projectId, userId, targetChapterNo]) => {
+    detached = false;
+    sessionStatus.value = 'loading';
+    chat.detach();
+    void restoreSession(projectId, userId, targetChapterNo);
   },
   { immediate: true }
 );
+
+function retrySession(): void {
+  detached = false;
+  chat.detach();
+  void restoreSession(props.projectId, auth.user?.userId ?? '', props.targetChapterNo);
+}
 
 watch(
   () => messages.value.length,
@@ -261,7 +316,7 @@ function onDirectionInput(event: Event) {
 }
 
 async function submit() {
-  if (props.targetPending) {
+  if (writesLocked.value) {
     return;
   }
   const question = draft.value;
@@ -270,7 +325,7 @@ async function submit() {
 }
 
 async function retry() {
-  if (props.targetPending) {
+  if (writesLocked.value) {
     return;
   }
   if (chat.errorKind.value === 'outline') {
@@ -281,7 +336,7 @@ async function retry() {
 }
 
 async function organize() {
-  if (props.targetPending) {
+  if (writesLocked.value) {
     return;
   }
   const lastUser = [...messages.value].reverse().find((message) => message.role === 'user');
@@ -289,7 +344,7 @@ async function organize() {
 }
 
 function adopt() {
-  if (props.targetPending) {
+  if (writesLocked.value) {
     return;
   }
   emit('adopt', {

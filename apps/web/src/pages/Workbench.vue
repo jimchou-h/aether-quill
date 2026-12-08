@@ -123,13 +123,17 @@ watch(
 );
 
 watch(discussionTargetUserId, (next, previous) => {
-  // 仅在账号确实切换时作废；首次恢复登录用户不打断已打开的面板。
-  if (!previous || previous === next) {
+  if (previous && previous !== next) {
+    // 账号切换：旧账号的目标与会话一律作废。
+    discussionOpen.value = false;
+    invalidateDiscussionTargetRequest();
+    lastDiscussionTargetNo.value = null;
     return;
   }
-  discussionOpen.value = false;
-  invalidateDiscussionTargetRequest();
-  lastDiscussionTargetNo.value = null;
+  // 首次恢复登录用户：此前请求可能带着空账号被丢弃，必须按真实账号重发一次。
+  if (!previous && next && discussionOpen.value && discussionTargetStatus.value !== 'confirmed') {
+    void confirmDiscussionTarget(projectId.value, next);
+  }
 });
 
 function lockDiscussionTarget(): number {
@@ -167,9 +171,19 @@ function closeDiscussion(): void {
 }
 
 /** 服务端确认项目与目标章；成功前面板可输入，但发送、整理与采纳保持锁定。 */
+const DISCUSSION_TARGET_TIMEOUT_MS = 10_000;
+
 async function confirmDiscussionTarget(projectAtOpen: string, userIdAtOpen: string): Promise<void> {
   const requestId = ++discussionTargetRequestId;
   discussionTargetStatus.value = 'loading';
+  // 请求悬挂时也要给作者重试入口，不能一直停在「正在确认目标章」。
+  const timer = setTimeout(() => {
+    if (requestId !== discussionTargetRequestId || !discussionOpen.value) {
+      return;
+    }
+    discussionTargetRequestId += 1;
+    discussionTargetStatus.value = 'error';
+  }, DISCUSSION_TARGET_TIMEOUT_MS);
   const previous = lastDiscussionTargetNo.value;
   const isCurrentResponse = () =>
     isDiscussionTargetResponseCurrent({
@@ -203,6 +217,8 @@ async function confirmDiscussionTarget(projectAtOpen: string, userIdAtOpen: stri
     if (isCurrentResponse()) {
       discussionTargetStatus.value = 'error';
     }
+  } finally {
+    clearTimeout(timer);
   }
 }
 

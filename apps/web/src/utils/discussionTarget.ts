@@ -78,6 +78,36 @@ export function isDiscussionTargetResponseCurrent(input: {
   );
 }
 
+export type DiscussionSessionStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+/**
+ * 发送、整理与采纳必须同时满足：目标章已由服务端确认，且本地旧会话已读取完成。
+ * 账号未知时读取不会开始，状态保持 loading，因此写入始终被挡住。
+ */
+export function isDiscussionWriteReady(
+  sessionStatus: DiscussionSessionStatus,
+  targetPending: boolean
+): boolean {
+  return !targetPending && sessionStatus === 'ready';
+}
+
+/**
+ * 只有账号、目标章与旧会话全部就绪后才允许写存档；
+ * 读取期间的任何快照都不能覆盖旧记录。
+ */
+export function shouldPersistDiscussionSnapshot(input: {
+  userId: string;
+  detached: boolean;
+  targetPending: boolean;
+  sessionStatus: DiscussionSessionStatus;
+}): boolean {
+  return (
+    Boolean(input.userId) &&
+    !input.detached &&
+    isDiscussionWriteReady(input.sessionStatus, input.targetPending)
+  );
+}
+
 /** 重开面板后目标章发生变化时的提示文案；未变化或首次打开返回 null。 */
 export function buildDiscussionTargetChangeNotice(
   previous: number | null,

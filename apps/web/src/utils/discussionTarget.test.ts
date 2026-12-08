@@ -4,10 +4,12 @@ import {
   buildDiscussionTargetChangeNotice,
   isDiscussionTargetReady,
   isDiscussionTargetResponseCurrent,
+  isDiscussionWriteReady,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
   resolveProvisionalDiscussionTarget,
   resolveServerDiscussionTarget,
+  shouldPersistDiscussionSnapshot,
 } from './discussionTarget';
 
 describe('下一章讨论目标章', () => {
@@ -105,6 +107,29 @@ describe('下一章讨论目标章', () => {
       isDiscussionTargetResponseCurrent({ ...base, currentUserId: 'u2', open: true }),
       false
     );
+  });
+
+  it('目标章确认后仍要等旧会话读取完成才开放写入', () => {
+    assert.equal(isDiscussionWriteReady('ready', false), true);
+    assert.equal(isDiscussionWriteReady('loading', false), false);
+    assert.equal(isDiscussionWriteReady('idle', false), false);
+    assert.equal(isDiscussionWriteReady('error', false), false);
+    assert.equal(isDiscussionWriteReady('ready', true), false);
+  });
+
+  it('账号、目标章与会话恢复任一未就绪时，读取中的快照不得写存档', () => {
+    const ready = {
+      userId: 'u1',
+      detached: false,
+      targetPending: false,
+      sessionStatus: 'ready' as const,
+    };
+    assert.equal(shouldPersistDiscussionSnapshot(ready), true);
+    // 账号资料晚到：不得用空账号或旧会话未恢复的状态覆盖存档。
+    assert.equal(shouldPersistDiscussionSnapshot({ ...ready, userId: '' }), false);
+    assert.equal(shouldPersistDiscussionSnapshot({ ...ready, sessionStatus: 'loading' }), false);
+    assert.equal(shouldPersistDiscussionSnapshot({ ...ready, targetPending: true }), false);
+    assert.equal(shouldPersistDiscussionSnapshot({ ...ready, detached: true }), false);
   });
 
   it('重开面板目标章变化时给出提示，未变化或首次打开不提示', () => {

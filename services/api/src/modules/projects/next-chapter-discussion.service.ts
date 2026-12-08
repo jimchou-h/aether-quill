@@ -352,6 +352,34 @@ const FUNCTION_CHARS = new Set(
   )
 );
 
+/** 连接词/口头语不算话题对象：「先看看」不能把上一轮的对象带回来。 */
+const DISCOURSE_BIGRAMS = new Set([
+  '看看',
+  '先看',
+  '再说',
+  '说说',
+  '聊聊',
+  '讨论',
+  '想问',
+  '请问',
+  '继续',
+  '接着',
+  '然后',
+  '关于',
+  '这个',
+  '那个',
+]);
+
+function isSubstantiveTopicToken(token: string): boolean {
+  if (token.length < 2) {
+    return false;
+  }
+  if (ANAPHORA_SCAFFOLD_TERMS.includes(token) || PREDICATE_BIGRAMS.has(token)) {
+    return false;
+  }
+  return !DISCOURSE_BIGRAMS.has(token) && ![...token].some((char) => FUNCTION_CHARS.has(char));
+}
+
 function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boolean {
   const history = previousUserTurns.join('\n').toLowerCase();
   let rest = question;
@@ -457,14 +485,16 @@ export class NextChapterDiscussionService {
       ...refStaleNos,
       ...findSummaryPredatingContentChapterNos(chapters),
     ]);
-    // 追问沿用与当前话题相关的近期线索；换话题时不再把旧方向计入召回。
+    // 只有共享实质话题词才并入近期问题；普通措辞重合（「先看看」）不得把旧对象带回来。
     const questionTokens = new Set(tokenizeDiscussionQuery(input.question));
     const relatedHistory = (input.history ?? [])
       .filter((message) => message.role === 'user')
       .slice(-3)
       .map((message) => message.content)
       .filter((content) =>
-        tokenizeDiscussionQuery(content).some((token) => questionTokens.has(token))
+        tokenizeDiscussionQuery(content).some(
+          (token) => questionTokens.has(token) && isSubstantiveTopicToken(token)
+        )
       );
     const direction = String(input.selectedDirection ?? '').trim();
     const directionRelevant =
@@ -479,6 +509,16 @@ export class NextChapterDiscussionService {
       question: input.question,
       previousUserTurns,
     });
+    const substantiveTokens = (turns: string[]) =>
+      new Set(
+        turns.flatMap((turn) => tokenizeDiscussionQuery(turn)).filter(isSubstantiveTopicToken)
+      );
+    const currentTopicTokens = substantiveTokens([input.question]);
+    const previousTopicTokens = substantiveTokens(previousUserTurns);
+    const explicitTopicSwitch =
+      previousUserTurns.length > 0 &&
+      !reuseTopic &&
+      ![...currentTopicTokens].some((token) => previousTopicTokens.has(token));
     const queryText = [
       input.question,
       ...relatedHistory,
@@ -560,6 +600,17 @@ export class NextChapterDiscussionService {
       .filter(
         (chapter) => !recalledNos.has(chapter.chapterNo) && chapter.chapterNo !== explicitChapterNo
       )
+      // 明确换话题时，只在近期摘要里保留与新话题相关或中性的章；
+      // 仍属于旧话题的摘要不得借「近期」身份把旧线索带回 Prompt。
+      .filter((chapter) => {
+        if (!explicitTopicSwitch) {
+          return true;
+        }
+        const tokens = tokenizeDiscussionQuery(chapter.summary);
+        const relatedToNewTopic = tokens.some((token) => currentTopicTokens.has(token));
+        const relatedToOldTopic = tokens.some((token) => previousTopicTokens.has(token));
+        return relatedToNewTopic || !relatedToOldTopic;
+      })
       .flatMap((chapter) => {
         if (!recallStaleNos.has(chapter.chapterNo)) {
           return [
@@ -882,10 +933,11 @@ export class NextChapterDiscussionService {
     }
 
     // 大纲语义变了：按最终大纲重新召回；即使草案没有旧引用也要召回新线索。
-    // 重选只过滤「摘要基于旧正文」的材料：作者重新保存摘要后即可用于新版正文。
+    // 重选同样先排除失效章：旧引用已证明正文换版、摘要又未按新版重存时，
+    // 不能仅因缺少 summaryContentVersion/时间戳就放行；作者重存摘要后该章自动恢复。
     if (outlineChanged) {
       const recalledChapterInputs = chapterInputs.filter(
-        (chapter) => !recallStaleNos.has(chapter.chapterNo)
+        (chapter) => !excludedNos.has(chapter.chapterNo)
       );
       const memoryCount = this.projects.getChapterSummaryMemoryCount(input.projectId);
       const chapterFingerprints: Record<string, string> = {};
@@ -904,7 +956,7 @@ export class NextChapterDiscussionService {
                 maxCount: Math.max(3, memoryCount * 2),
                 chapterFingerprints,
               })
-            ).filter((hit) => !recallStaleNos.has(hit.chapterNo))
+            ).filter((hit) => !excludedNos.has(hit.chapterNo))
           : [];
       const recall = recallDiscussionChapterEvidence({
         projectId: input.projectId,
