@@ -62,6 +62,46 @@ test('as-of chapter earlier than first snapshot shows empty text', () => {
   assert.equal(result.usedSnapshot, false);
 });
 
+test('as-of 视图与最新视图共用解析：JSON 快照转为中文字段', () => {
+  const result = resolvePersonaStatusForView(
+    {
+      state: '最新状态：已突破金丹',
+      chapterStates: [
+        {
+          chapterNo: 3,
+          appeared: true,
+          snapshot: {},
+          summaryLine: '状态：{"clothing":"青衫","status":"负伤"}',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+    { asOfChapterNo: 4 }
+  );
+  assert.equal(result.text, '着装：青衫；状态：负伤');
+  assert.equal(result.sourceChapterNo, 3);
+});
+
+test('as-of 视图对截断快照显示不完整提示', () => {
+  const result = resolvePersonaStatusForView(
+    {
+      state: '最新状态',
+      chapterStates: [
+        {
+          chapterNo: 2,
+          appeared: true,
+          snapshot: {},
+          summaryLine: '{"clothing":"斗篷",',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    },
+    { asOfChapterNo: 2 }
+  );
+  assert.ok(result.text.includes('不完整'));
+  assert.equal(result.text.includes('{"clothing"'), false);
+});
+
 test('collectPersonaStatusChapterOptions merges snapshots, appearances, and extras', () => {
   const options = collectPersonaStatusChapterOptions(
     [

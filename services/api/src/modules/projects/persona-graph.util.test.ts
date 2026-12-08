@@ -13,6 +13,7 @@ import {
   renumberAppearancesAfterDelete,
   unlinkRelationEventFromPersonas,
   updateAppearancesForChapter,
+  personaAppearsInChapterContent,
 } from './persona-graph.util.js';
 
 function makePersona(id: string, name: string) {
@@ -32,6 +33,15 @@ describe('persona-graph.util', () => {
     updateAppearancesForChapter(personas, 1, '清歌在雨中回头');
     assert.deepEqual(personas[0]?.appearedChapterNos, []);
     assert.deepEqual(personas[1]?.appearedChapterNos, [1]);
+  });
+
+  it('detects appearance from registered name even when only nickname is used', () => {
+    const roster = [
+      { id: 'p1', name: '叶清歌' },
+      { id: 'p2', name: '林月' },
+    ];
+    assert.equal(personaAppearsInChapterContent(roster[0]!, roster, '清歌推门而入'), true);
+    assert.equal(personaAppearsInChapterContent(roster[0]!, roster, '众人沉默不语'), false);
   });
 
   it('tracks chapter appearances by exact substring match', () => {

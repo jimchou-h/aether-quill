@@ -28,6 +28,10 @@ test('formatChapterAfterSaveProgressMessage uses Chinese labels instead of raw a
     formatChapterAfterSaveProgressMessage('structuredInfo', 'failed', 7),
     '第 7 章后处理失败：解析结构化信息'
   );
+  assert.equal(
+    formatChapterAfterSaveProgressMessage('persona', 'skipped', 7),
+    '第 7 章已跳过：更新人物出场与状态'
+  );
   assert.doesNotMatch(
     formatChapterAfterSaveProgressMessage('summarize', 'processing', 3),
     /summarize\s*\(/

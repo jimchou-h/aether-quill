@@ -17,6 +17,8 @@ import WorkbenchStepper from '../components/workbench/WorkbenchStepper.vue';
 import type { WorkbenchStepItem } from '../components/workbench/WorkbenchStepper.vue';
 import WorkbenchOutputPanel from '../components/workbench/WorkbenchOutputPanel.vue';
 import { presentErrorFromCaught, presentInfo, presentSuccess } from '../utils/pageFeedback';
+import { confirmChapterAfterSaveActions } from '../utils/chapterAfterSave';
+import { runChapterPostSaveFlow } from '../utils/chapterPostSaveFlow';
 import {
   resolveEffectiveStructuredMatchingText,
   resolveWorkbenchStructuredInfo,
@@ -33,6 +35,11 @@ import {
   lockDiscussionAdoptTarget,
   type DiscussionAdoptTarget,
 } from '../utils/discussionAdoptTarget';
+import {
+  buildDiscussionTargetChangeNotice,
+  nextUnsavedChapterNo,
+  resolveDiscussionTarget,
+} from '../utils/discussionTarget';
 import '../components/workbench/workbench-tokens.css';
 
 const route = useRoute();
@@ -76,12 +83,7 @@ const previewIntent = ref<'outline' | 'draft'>('outline');
 const outputTab = ref<'outline' | 'draft' | 'evidence'>('outline');
 
 const discussionOpen = ref(false);
-const targetChapterNo = computed(() => {
-  const saved = editorStore.chapters
-    .map((chapter) => Math.trunc(Number(chapter.chapterNo)))
-    .filter((value) => Number.isFinite(value) && value > 0);
-  return saved.length > 0 ? Math.max(...saved) + 1 : 1;
-});
+const targetChapterNo = computed(() => nextUnsavedChapterNo(editorStore.chapters));
 
 function discussionTargetStorageKey(): string {
   return `aq:next-chapter-discussion-target:${projectId.value}`;
@@ -89,21 +91,28 @@ function discussionTargetStorageKey(): string {
 
 /** 讨论一旦开始，目标章锁定到发起时的章号；刷新/冲突重试不改变它。 */
 const discussionTargetChapterNo = ref<number | null>(null);
+/** 上次收起时的目标章，用于重开后判断目标是否已被其它入口推进。 */
+const lastDiscussionTargetNo = ref<number | null>(null);
 watch(
   projectId,
   () => {
     const stored = Number(sessionStorage.getItem(discussionTargetStorageKey()));
     discussionTargetChapterNo.value = Number.isFinite(stored) && stored > 0 ? stored : null;
+    lastDiscussionTargetNo.value = null;
   },
   { immediate: true }
 );
 
 function lockDiscussionTarget(): number {
-  if (discussionTargetChapterNo.value === null) {
-    discussionTargetChapterNo.value = targetChapterNo.value;
-    sessionStorage.setItem(discussionTargetStorageKey(), String(targetChapterNo.value));
+  const resolved = resolveDiscussionTarget({
+    lockedTargetChapterNo: discussionTargetChapterNo.value,
+    chapters: editorStore.chapters,
+  });
+  if (discussionTargetChapterNo.value !== resolved) {
+    discussionTargetChapterNo.value = resolved;
+    sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
   }
-  return discussionTargetChapterNo.value;
+  return resolved;
 }
 
 function clearDiscussionTarget(): void {
@@ -111,18 +120,33 @@ function clearDiscussionTarget(): void {
   sessionStorage.removeItem(discussionTargetStorageKey());
 }
 
-function closeDiscussion(): void {
-  discussionOpen.value = false;
+/** 只读当前讨论目标：采纳等操作不得触发重算，避免草案落到新章号。 */
+function peekDiscussionTarget(): number {
+  return discussionTargetChapterNo.value ?? nextUnsavedChapterNo(editorStore.chapters);
+}
+
+function rememberDiscussionTarget(): void {
+  lastDiscussionTargetNo.value = discussionTargetChapterNo.value;
   clearDiscussionTarget();
 }
 
+function closeDiscussion(): void {
+  discussionOpen.value = false;
+  rememberDiscussionTarget();
+}
+
 function toggleDiscussion(): void {
-  discussionOpen.value = !discussionOpen.value;
-  if (discussionOpen.value) {
-    lockDiscussionTarget();
+  if (!discussionOpen.value) {
+    const resolved = lockDiscussionTarget();
+    const notice = buildDiscussionTargetChangeNotice(lastDiscussionTargetNo.value, resolved);
+    discussionOpen.value = true;
+    if (notice) {
+      presentInfo(notice);
+    }
   } else {
     // 目标章可能已被另一入口占用；收起后重新打开应重新计算下一章。
-    clearDiscussionTarget();
+    discussionOpen.value = false;
+    rememberDiscussionTarget();
   }
 }
 
@@ -554,6 +578,38 @@ async function handleAcceptDraft() {
   generationStore.reset();
   outputTab.value = 'outline';
   await loadWorkspace();
+
+  const outcome = await runChapterPostSaveFlow(chNo, saved.pendingActions ?? [], {
+    confirm: confirmChapterAfterSaveActions,
+    run: async ({ actions, onProgress }) => {
+      let lastError: string | null = null;
+      let doneCompleted = true;
+      await apiClient.chapterAfterSaveSSE(projectId.value, chNo, actions, {
+        onProgress: (event) => {
+          if (event.status === 'started') {
+            return;
+          }
+          onProgress(event);
+        },
+        onDone: (result) => {
+          doneCompleted = result.completed;
+        },
+        onError: (message) => {
+          lastError = message;
+        },
+      });
+      if (lastError) {
+        throw new Error(lastError);
+      }
+      return { completed: doneCompleted };
+    },
+    onProgress: (message) => presentInfo(message),
+    onComplete: (message) => presentSuccess(message),
+    onError: (message) => presentErrorFromCaught(new Error(message), message),
+  });
+  if (outcome === 'ran' || outcome === 'failed') {
+    await loadWorkspace();
+  }
 }
 
 async function handleRegenerateDraft() {
@@ -572,7 +628,7 @@ async function handleAdoptDiscussion(
   lockedTarget?: DiscussionAdoptTarget
 ) {
   // 发起时就锁定项目与章号；确认框与冲突重试沿用同一目标，不能随路由变化。
-  const target = lockedTarget ?? lockDiscussionAdoptTarget(projectId.value, lockDiscussionTarget());
+  const target = lockedTarget ?? lockDiscussionAdoptTarget(projectId.value, peekDiscussionTarget());
   let allowOverwrite = overwrite;
   const hasUnsaved =
     generationStore.isStreaming ||

@@ -36,6 +36,9 @@ export function formatChapterAfterSaveProgressMessage(
   if (normalized === 'failed' || normalized === 'error') {
     return `第 ${chapterNo} 章后处理失败：${label}`;
   }
+  if (normalized === 'skipped') {
+    return `第 ${chapterNo} 章已跳过：${label}`;
+  }
   if (normalized === 'completed' || normalized === 'done' || normalized === 'success') {
     return `第 ${chapterNo} 章已完成：${label}`;
   }

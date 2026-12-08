@@ -1,69 +1,58 @@
-const SNAPSHOT_JSON_FIELD_RE =
-  /"(clothing|appearance|status|location|possessions)"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)/gu;
+const SNAPSHOT_FIELDS = ['clothing', 'appearance', 'status', 'location', 'possessions'] as const;
 
-type PersonaSnapshotFields = {
-  clothing?: string;
-  appearance?: string;
-  status?: string;
-  location?: string;
-  possessions?: string;
+type PersonaSnapshotFields = Partial<Record<(typeof SNAPSHOT_FIELDS)[number], string>>;
+
+export const PERSONA_STATE_INCOMPLETE_HINT = '状态内容不完整，建议重新生成人物状态';
+
+const STATUS_LABEL_RE = /^(?:最新)?(?:人物)?状态\s*[：:]\s*/u;
+const FENCED_JSON_RE = /```(?:json)?\s*([\s\S]*?)```/i;
+const SNAPSHOT_JSON_START_RE = /\{(?=\s*"(?:clothing|appearance|status|location|possessions)"\s*:)/;
+
+const FIELD_LABELS: Record<(typeof SNAPSHOT_FIELDS)[number], string> = {
+  clothing: '着装',
+  appearance: '外貌',
+  status: '状态',
+  location: '位置',
+  possessions: '持有',
 };
 
-function unescapeJsonString(value: string): string {
-  return value.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+function stripContainer(text: string): string {
+  const withoutLabel = text.trim().replace(STATUS_LABEL_RE, '').trim();
+  const fenced = withoutLabel.match(FENCED_JSON_RE);
+  if (fenced) {
+    return fenced[1].trim();
+  }
+  if (/^```/.test(withoutLabel)) {
+    return withoutLabel
+      .replace(/^```(?:json)?[ \t]*\r?\n?/i, '')
+      .replace(/```\s*$/u, '')
+      .trim();
+  }
+  return withoutLabel;
 }
 
-function extractSnapshotFieldsFromBrokenJson(text: string): PersonaSnapshotFields {
+function pickSnapshotFields(parsed: unknown): PersonaSnapshotFields {
   const snapshot: PersonaSnapshotFields = {};
-  for (const match of text.matchAll(SNAPSHOT_JSON_FIELD_RE)) {
-    const field = match[1] as keyof PersonaSnapshotFields;
-    const rawValue = unescapeJsonString(match[2] ?? '').trim();
-    if (rawValue) {
-      snapshot[field] = rawValue;
+  if (typeof parsed !== 'object' || parsed === null) {
+    return snapshot;
+  }
+  const record = parsed as Record<string, unknown>;
+  for (const key of SNAPSHOT_FIELDS) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) {
+      snapshot[key] = value.trim();
     }
   }
   return snapshot;
 }
 
-function tryParseSnapshotFromText(text: string): PersonaSnapshotFields | null {
-  if (!text.trim().startsWith('{')) {
-    return null;
-  }
-
-  const fenced = text.trim().match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const jsonText = (fenced ? fenced[1] : text).trim();
-
-  try {
-    const parsed = JSON.parse(jsonText) as Record<string, unknown>;
-    const snapshot: PersonaSnapshotFields = {};
-    for (const key of ['clothing', 'appearance', 'status', 'location', 'possessions'] as const) {
-      if (typeof parsed[key] === 'string' && parsed[key].trim()) {
-        snapshot[key] = parsed[key].trim();
-      }
-    }
-    return Object.keys(snapshot).length > 0 ? snapshot : null;
-  } catch {
-    const partial = extractSnapshotFieldsFromBrokenJson(jsonText);
-    return Object.keys(partial).length > 0 ? partial : null;
-  }
-}
-
 function buildSummaryLine(snapshot: PersonaSnapshotFields): string {
   const parts: string[] = [];
-  if (snapshot.clothing) {
-    parts.push(`着装：${snapshot.clothing}`);
-  }
-  if (snapshot.appearance) {
-    parts.push(`外貌：${snapshot.appearance}`);
-  }
-  if (snapshot.status) {
-    parts.push(`状态：${snapshot.status}`);
-  }
-  if (snapshot.location) {
-    parts.push(`位置：${snapshot.location}`);
-  }
-  if (snapshot.possessions) {
-    parts.push(`持有：${snapshot.possessions}`);
+  for (const key of SNAPSHOT_FIELDS) {
+    const value = snapshot[key];
+    if (value) {
+      parts.push(`${FIELD_LABELS[key]}：${value}`);
+    }
   }
   return parts.join('；');
 }
@@ -74,11 +63,31 @@ export function formatPersonaStateDisplay(state: string | undefined | null): str
     return '待更新';
   }
 
-  const snapshot = tryParseSnapshotFromText(trimmed);
-  if (snapshot) {
-    const summaryLine = buildSummaryLine(snapshot);
-    if (summaryLine) {
-      return summaryLine;
+  const candidate = stripContainer(trimmed);
+  if (candidate.startsWith('{')) {
+    try {
+      const summaryLine = buildSummaryLine(pickSnapshotFields(JSON.parse(candidate)));
+      if (summaryLine) {
+        return summaryLine;
+      }
+    } catch {
+      return PERSONA_STATE_INCOMPLETE_HINT;
+    }
+  } else {
+    // 混合文本（如「着装：斗篷；{"clothing":...」）也不能把 JSON 片段直接漏给作者。
+    const jsonStart = candidate.search(SNAPSHOT_JSON_START_RE);
+    if (jsonStart >= 0) {
+      try {
+        const summaryLine = buildSummaryLine(
+          pickSnapshotFields(JSON.parse(candidate.slice(jsonStart)))
+        );
+        if (summaryLine) {
+          return summaryLine;
+        }
+      } catch {
+        // fall through to the incomplete hint
+      }
+      return PERSONA_STATE_INCOMPLETE_HINT;
     }
   }
 

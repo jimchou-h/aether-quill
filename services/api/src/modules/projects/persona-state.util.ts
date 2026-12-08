@@ -5,40 +5,21 @@ import {
   type PersonaSnapshot,
 } from './persona-snapshot.util';
 
-export function buildFallbackPersonaState(chapterNo: number, chapterContent: string) {
-  const firstSentence = chapterContent
-    .replace(/\s+/g, ' ')
-    .split(/[。！？\n]/u)
-    .map((item) => item.trim())
-    .find(Boolean);
-
-  if (!firstSentence) {
-    return `第${chapterNo}章已更新，状态待补充`;
-  }
-
-  return `第${chapterNo}章后：${firstSentence.slice(0, 48)}`;
-}
-
-export function trimForPrompt(content: string, maxLength: number) {
-  if (content.length <= maxLength) {
-    return content;
-  }
-
-  return `${content.slice(0, maxLength)}\n...(已截断)`;
-}
+const STATUS_LABEL_RE = /^(?:最新)?(?:人物)?状态\s*[：:]\s*/u;
+const FENCED_JSON_RE = /```(?:json)?\s*([\s\S]*?)```/i;
 
 export function normalizePersonaStateOutput(raw: string) {
-  const normalized = raw
-    .trim()
-    .replace(/^人物状态[:：]\s*/u, '')
-    .split('\n')
-    .map((line) => line.trim())
-    .find(Boolean);
+  const withoutLabel = raw.trim().replace(STATUS_LABEL_RE, '').trim();
+  const fenced = withoutLabel.match(FENCED_JSON_RE);
+  const body = fenced
+    ? fenced[1]
+    : /^```/.test(withoutLabel)
+      ? withoutLabel.replace(/^```(?:json)?[ \t]*\r?\n?/i, '').replace(/```\s*$/u, '')
+      : withoutLabel;
+  const normalized = body.trim();
 
   return normalized || null;
 }
-
-export const PERSONA_STATE_MAX_LENGTH = 120;
 
 export interface ChapterPersonaStateItem {
   name: string;
@@ -49,31 +30,49 @@ export interface ChapterPersonaStateItem {
   summaryLine?: string;
 }
 
-export function resolvePersonaStateText(raw: string): string {
-  const normalized = normalizePersonaStateOutput(raw) || raw.trim();
-  if (!normalized) {
-    return '';
+function parseCompleteSnapshot(normalized: string): PersonaSnapshot | null {
+  if (!normalized.startsWith('{')) {
+    return null;
   }
-
-  const fromJson = tryParsePersonaSnapshotFromText(normalized);
-  if (fromJson) {
-    return buildSummaryLineFromSnapshot(fromJson);
+  try {
+    const normalizedSnapshot = normalizePersonaSnapshot(JSON.parse(normalized));
+    const snapshot: PersonaSnapshot = {};
+    for (const [key, value] of Object.entries(normalizedSnapshot)) {
+      if (typeof value === 'string' && value) {
+        snapshot[key as keyof PersonaSnapshot] = value;
+      }
+    }
+    return Object.keys(snapshot).length > 0 ? snapshot : null;
+  } catch {
+    return null;
   }
-
-  if (normalized === '待更新') {
-    return '';
-  }
-  return normalized;
 }
 
-export function clampPersonaStateText(state: string): string {
-  const resolved = resolvePersonaStateText(state);
-  if (!resolved) {
-    return '';
+export interface ParsedPersonaStateOutput {
+  snapshot: PersonaSnapshot;
+  summaryLine: string;
+}
+
+export function parsePersonaStateModelOutput(raw: string): ParsedPersonaStateOutput | null {
+  const normalized = normalizePersonaStateOutput(raw);
+  if (!normalized || normalized === '待更新') {
+    return null;
   }
-  return resolved.length > PERSONA_STATE_MAX_LENGTH
-    ? resolved.slice(0, PERSONA_STATE_MAX_LENGTH)
-    : resolved;
+
+  if (normalized.startsWith('{')) {
+    const snapshot = parseCompleteSnapshot(normalized);
+    if (!snapshot) {
+      return null;
+    }
+    const summaryLine = buildSummaryLineFromSnapshot(snapshot);
+    return summaryLine ? { snapshot, summaryLine } : null;
+  }
+
+  return { snapshot: { status: normalized }, summaryLine: normalized };
+}
+
+export function resolvePersonaStateText(raw: string): string {
+  return parsePersonaStateModelOutput(raw)?.summaryLine ?? '';
 }
 
 export function parseChapterPersonaStatesFromModelContent(raw: unknown): ChapterPersonaStateItem[] {
@@ -111,12 +110,11 @@ export function parseChapterPersonaStatesFromModelContent(raw: unknown): Chapter
       snapshot = tryParsePersonaSnapshotFromText(legacyState) ?? snapshot;
     }
     const summaryLineRaw = typeof record.summaryLine === 'string' ? record.summaryLine.trim() : '';
-    const summaryLine = (
+    const summaryLine =
       summaryLineRaw ||
       buildSummaryLineFromSnapshot(snapshot) ||
       resolvePersonaStateText(legacyState) ||
-      legacyState
-    ).slice(0, 120);
+      legacyState;
     if (!name || !summaryLine) {
       continue;
     }

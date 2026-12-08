@@ -1392,7 +1392,7 @@ export class ProjectsController {
     const sse = createSseStreamContext(req, res);
 
     try {
-      await this.projectsService.executeChapterAfterSave(
+      const result = await this.projectsService.executeChapterAfterSave(
         id,
         Number(chapterNo),
         body,
@@ -1404,7 +1404,7 @@ export class ProjectsController {
         }
       );
       if (!sse.isAborted()) {
-        sse.writeEvent({ event: 'done' });
+        sse.writeEvent({ event: 'done', completed: result.completed });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'after-save failed';

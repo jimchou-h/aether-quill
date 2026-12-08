@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { ProjectsService, type ChapterRecord } from './projects.service';
+import { ProjectsService, type ChapterRecord, type PersonaRecord } from './projects.service';
 import type { PersistedProjectState } from './persisted-workspace.types';
 
 const PROJECT_ID = 'p-lock-1';
@@ -280,6 +280,48 @@ test('新建章节默认未锁定；插入章节不丢已有标记', async () =>
   const shifted = chaptersOf(PROJECT_ID).find((item) => item.title === '第2章');
   assert.equal(shifted?.chapterNo, 3);
   assert.equal(shifted?.isLocked, true);
+});
+
+test('中插章节时人物出场与章节快照随之平移并落人物 scope', async () => {
+  const { service, internals, persistCalls } = createHarness();
+  internals.personasStore.set(PROJECT_ID, [
+    {
+      id: 'per-1',
+      name: '沈砚',
+      profile: '主角',
+      state: '着装：斗篷',
+      status: 'published',
+      relationEventIds: [],
+      appearedChapterNos: [1, 2],
+      lastAppearedChapterNo: 2,
+      chapterStates: [
+        {
+          chapterNo: 1,
+          appeared: true,
+          snapshot: { clothing: '斗篷' },
+          summaryLine: '着装：斗篷',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      createdAt: BASE_UPDATED_AT,
+      updatedAt: BASE_UPDATED_AT,
+    } satisfies PersonaRecord,
+  ]);
+
+  await service.insertChapter(
+    PROJECT_ID,
+    { chapterNo: 1, title: '插入章', content: '插入正文。' },
+    OWNER
+  );
+
+  const persona = internals.personasStore.get(PROJECT_ID)![0] as PersonaRecord;
+  assert.deepEqual(persona.appearedChapterNos, [2, 3]);
+  assert.equal(persona.lastAppearedChapterNo, 3);
+  assert.deepEqual(
+    persona.chapterStates?.map((state) => state.chapterNo),
+    [2]
+  );
+  assert.ok(persistCalls.some((scope) => scope.type === 'personas'));
 });
 
 test('导入覆盖保留已有标记，导入新章默认未锁定', async () => {

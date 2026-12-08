@@ -520,7 +520,7 @@ export const apiClient = {
     actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>,
     callbacks: {
       onProgress?: (event: { event: string; action: string; status: string }) => void;
-      onDone?: () => void;
+      onDone?: (result: { completed: boolean }) => void;
       onError?: (message: string) => void;
     },
     options?: SseStreamOptions
@@ -540,6 +540,7 @@ export const apiClient = {
             action?: string;
             status?: string;
             message?: string;
+            completed?: boolean;
           };
           if (data.event === 'progress' && data.action && data.status) {
             callbacks.onProgress?.({
@@ -548,7 +549,7 @@ export const apiClient = {
               status: data.status,
             });
           } else if (data.event === 'done') {
-            callbacks.onDone?.();
+            callbacks.onDone?.({ completed: data.completed !== false });
           } else if (data.event === 'error') {
             callbacks.onError?.(data.message || 'after-save failed');
           }
@@ -1382,6 +1383,7 @@ export const apiClient = {
       goal: string;
       evidenceRefs: DiscussionEvidenceRef[];
       traceId?: string;
+      completed?: boolean;
     }>(response.data);
   },
 

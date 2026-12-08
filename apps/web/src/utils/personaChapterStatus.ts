@@ -26,7 +26,7 @@ function displayFromRecord(
 ): string {
   const summary = record.summaryLine?.trim();
   if (summary) {
-    return summary;
+    return formatPersonaStateDisplay(summary);
   }
   return formatPersonaStateDisplay(fallbackState);
 }

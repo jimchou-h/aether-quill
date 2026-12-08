@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import { apiClient } from '../services/api';
+import { normalizeAuthUser } from '../utils/authUser';
 
 const ACCESS_REFRESH_THRESHOLD_SECONDS = 5 * 60;
 
@@ -72,7 +73,7 @@ export const useAuthStore = defineStore('auth', () => {
     refreshTokenValue.value = data.refreshToken || '';
     localStorage.setItem('token', token.value);
     localStorage.setItem('refreshToken', refreshTokenValue.value);
-    user.value = data.user || null;
+    user.value = normalizeAuthUser(data.user);
   }
 
   /**
@@ -83,11 +84,7 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const response = (await apiClient.auth.me()) as any;
       const data = response?.data ?? response;
-      user.value = {
-        userId: data.userId || data.id || '',
-        email: data.email || '',
-        name: data.name || '',
-      };
+      user.value = normalizeAuthUser(data);
     } catch (error: unknown) {
       if (isUnauthorizedHttpError(error)) {
         logout();

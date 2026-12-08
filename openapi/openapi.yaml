@@ -129,6 +129,8 @@ paths:
     $ref: './paths/projects/chapter-event-cards-generate.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/structured-info/parse:
     $ref: './paths/projects/chapter-structured-info-parse.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/after-save:
+    $ref: './paths/projects/chapter-after-save.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/lock:
     $ref: './paths/projects/chapter-lock-by-no.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/plan:
@@ -3738,6 +3740,7 @@ components:
         - outlineText
         - goal
         - evidenceRefs
+        - completed
       properties:
         outlineText:
           type: string
@@ -3745,6 +3748,9 @@ components:
           type: string
         traceId:
           type: string
+        completed:
+          type: boolean
+          description: 大纲是否完整生成；false 时 outlineText 为已生成的部分草案，可重试重新整理
         evidenceRefs:
           type: array
           maxItems: 12

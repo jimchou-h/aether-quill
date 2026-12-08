@@ -21,6 +21,7 @@ import {
 } from './workspace-pg-extensions.util';
 
 type PersistedChapter = PersistedProjectState['knowledge'][string]['chapters'][number];
+type PersistedPersona = PersistedProjectState['personas'][string][number];
 
 /** 全量 workspace 同步（章节多、体积大） */
 export const WORKSPACE_PG_FULL_TX_OPTIONS = {
@@ -165,6 +166,36 @@ export async function syncProjectChaptersToPostgres(
       await createManyInBatches(chapterRows, CHAPTER_CREATE_MANY_BATCH_SIZE, (batch) =>
         tx.chapter.createMany({ data: batch })
       );
+    }
+  }, WORKSPACE_PG_FULL_TX_OPTIONS);
+}
+
+export async function syncPersonasToPostgres(
+  prisma: PrismaClient,
+  projectId: string,
+  personas: PersistedPersona[]
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    for (const per of personas) {
+      const data = {
+        name: per.name,
+        profile: per.profile,
+        state: per.state?.trim() ? per.state : '待更新',
+        tone: per.tone ?? null,
+        constraints: per.constraints ?? Prisma.JsonNull,
+        status: per.status,
+        relationEventIds: per.relationEventIds ?? [],
+        appearedChapterNos: per.appearedChapterNos ?? [],
+        lastAppearedChapterNo: per.lastAppearedChapterNo ?? null,
+        chapterStates: per.chapterStates ?? Prisma.JsonNull,
+        createdAt: new Date(per.createdAt),
+        updatedAt: new Date(per.updatedAt),
+      };
+      await tx.persona.upsert({
+        where: { id: per.id },
+        create: { id: per.id, projectId, ...data },
+        update: data,
+      });
     }
   }, WORKSPACE_PG_FULL_TX_OPTIONS);
 }

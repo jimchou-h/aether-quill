@@ -1,44 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildFallbackPersonaState,
-  clampPersonaStateText,
   normalizePersonaStateOutput,
   parseChapterPersonaStatesFromModelContent,
+  parsePersonaStateModelOutput,
   resolvePersonaStateText,
-  trimForPrompt,
 } from './persona-state.util';
-
-test('buildFallbackPersonaState returns placeholder for empty content', () => {
-  assert.equal(buildFallbackPersonaState(3, '   \n\t'), '第3章已更新，状态待补充');
-});
-
-test('buildFallbackPersonaState uses first sentence from chapter content', () => {
-  assert.equal(
-    buildFallbackPersonaState(5, '他端起酒杯一饮而尽。随后沉默。'),
-    '第5章后：他端起酒杯一饮而尽'
-  );
-});
-
-test('trimForPrompt keeps short content intact', () => {
-  assert.equal(trimForPrompt('短文本', 10), '短文本');
-});
-
-test('trimForPrompt truncates long content with marker', () => {
-  const content = '章'.repeat(20);
-  const trimmed = trimForPrompt(content, 10);
-  assert.equal(trimmed, `${'章'.repeat(10)}\n...(已截断)`);
-});
 
 test('normalizePersonaStateOutput strips label and blank lines', () => {
   assert.equal(normalizePersonaStateOutput('人物状态：已饮酒，情绪失控'), '已饮酒，情绪失控');
+  assert.equal(normalizePersonaStateOutput('状态：已饮酒'), '已饮酒');
   assert.equal(normalizePersonaStateOutput('\n\n  清醒，尚未饮酒  \n'), '清醒，尚未饮酒');
   assert.equal(normalizePersonaStateOutput('   '), null);
 });
 
-test('clampPersonaStateText truncates long state', () => {
-  const longState = '状'.repeat(140);
-  assert.equal(clampPersonaStateText(longState).length, 120);
+test('normalizePersonaStateOutput keeps multi-line json whole', () => {
+  const raw = '人物状态：\n```json\n{\n  "clothing": "斗篷",\n  "status": "冷静"\n}\n```';
+  assert.equal(normalizePersonaStateOutput(raw), '{\n  "clothing": "斗篷",\n  "status": "冷静"\n}');
 });
 
 test('resolvePersonaStateText converts snapshot json to summary line', () => {
@@ -48,6 +26,62 @@ test('resolvePersonaStateText converts snapshot json to summary line', () => {
   assert.ok(resolved.includes('着装：穿着休闲装'));
   assert.ok(resolved.includes('外貌：顶级神颜'));
   assert.ok(resolved.includes('状态：冷静'));
+});
+
+test('resolvePersonaStateText parses labelled or fenced json', () => {
+  assert.equal(
+    resolvePersonaStateText('状态：{"clothing":"斗篷","status":"镇定"}'),
+    '着装：斗篷；状态：镇定'
+  );
+  assert.equal(
+    resolvePersonaStateText('```json\n{\n  "clothing": "斗篷",\n  "location": "城门"\n}\n```'),
+    '着装：斗篷；位置：城门'
+  );
+});
+
+test('resolvePersonaStateText returns empty for broken json instead of raw fragment', () => {
+  assert.equal(resolvePersonaStateText('状态：{"clothing":"斗篷",'), '');
+  assert.equal(resolvePersonaStateText('{"status":"重伤"'), '');
+  assert.equal(resolvePersonaStateText('```json\n{"clothing":"斗篷",'), '');
+});
+
+test('resolvePersonaStateText parses complete json inside unclosed fence', () => {
+  assert.equal(
+    resolvePersonaStateText('```json\n{"clothing":"斗篷","status":"镇定"}'),
+    '着装：斗篷；状态：镇定'
+  );
+});
+
+test('resolvePersonaStateText keeps plain text and drops placeholder', () => {
+  assert.equal(resolvePersonaStateText('已突破金丹'), '已突破金丹');
+  assert.equal(resolvePersonaStateText('待更新'), '');
+  assert.equal(resolvePersonaStateText(''), '');
+});
+
+test('resolvePersonaStateText does not truncate long plain state', () => {
+  const longState = '状'.repeat(140);
+  assert.equal(resolvePersonaStateText(longState).length, 140);
+});
+
+test('parsePersonaStateModelOutput returns snapshot and summary for json', () => {
+  const parsed = parsePersonaStateModelOutput('{"clothing":"斗篷","status":"冷静"}');
+  assert.deepEqual(parsed, {
+    snapshot: { clothing: '斗篷', status: '冷静' },
+    summaryLine: '着装：斗篷；状态：冷静',
+  });
+});
+
+test('parsePersonaStateModelOutput wraps plain text as status snapshot', () => {
+  assert.deepEqual(parsePersonaStateModelOutput('人物状态：已突破金丹'), {
+    snapshot: { status: '已突破金丹' },
+    summaryLine: '已突破金丹',
+  });
+});
+
+test('parsePersonaStateModelOutput returns null for broken json or empty output', () => {
+  assert.equal(parsePersonaStateModelOutput('状态：{"clothing":"斗篷",'), null);
+  assert.equal(parsePersonaStateModelOutput(''), null);
+  assert.equal(parsePersonaStateModelOutput('待更新'), null);
 });
 
 test('parseChapterPersonaStatesFromModelContent parses fenced json array', () => {
@@ -67,6 +101,16 @@ test('parseChapterPersonaStatesFromModelContent parses fenced json array', () =>
     state: '未出场',
     summaryLine: '未出场',
   });
+});
+
+test('parseChapterPersonaStatesFromModelContent keeps long summary line intact', () => {
+  const longLine = '状'.repeat(140);
+  const items = parseChapterPersonaStatesFromModelContent([
+    { name: '叶辰', appeared: true, summaryLine: longLine },
+  ]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.summaryLine, longLine);
+  assert.equal(items[0]?.state, longLine);
 });
 
 test('parseChapterPersonaStatesFromModelContent parses structured snapshot', () => {

@@ -19,15 +19,9 @@ export interface PersonaChapterStateRecord {
   updatedAt: string;
 }
 
-const SNAPSHOT_FIELD_LIMIT = 80;
-const SUMMARY_LINE_LIMIT = 120;
-
-function clampField(value: string | undefined, max = SNAPSHOT_FIELD_LIMIT): string | undefined {
+function clampField(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+  return trimmed || undefined;
 }
 
 export function normalizePersonaSnapshot(raw: unknown): PersonaSnapshot {
@@ -126,10 +120,7 @@ export function buildSummaryLineFromSnapshot(snapshot: PersonaSnapshot): string 
     parts.push(`持有：${snapshot.possessions}`);
   }
   const line = parts.join('；');
-  if (!line) {
-    return '';
-  }
-  return line.length > SUMMARY_LINE_LIMIT ? line.slice(0, SUMMARY_LINE_LIMIT) : line;
+  return line;
 }
 
 export function resolvePersonaSnapshotAsOfChapter(
@@ -148,6 +139,37 @@ export function resolvePersonaSnapshotAsOfChapter(
   return best;
 }
 
+export function renumberChapterStatesAfterDelete(
+  chapterStates: PersonaChapterStateRecord[] | undefined,
+  deletedChapterNo: number
+): PersonaChapterStateRecord[] | undefined {
+  if (!chapterStates?.length) {
+    return chapterStates;
+  }
+  const next = chapterStates
+    .filter((record) => record.chapterNo !== deletedChapterNo)
+    .map((record) =>
+      record.chapterNo > deletedChapterNo ? { ...record, chapterNo: record.chapterNo - 1 } : record
+    )
+    .sort((a, b) => a.chapterNo - b.chapterNo);
+  return next.length > 0 ? next : undefined;
+}
+
+export function renumberChapterStatesByMap(
+  chapterStates: PersonaChapterStateRecord[] | undefined,
+  oldToNew: Map<number, number>
+): PersonaChapterStateRecord[] | undefined {
+  if (!chapterStates?.length || oldToNew.size === 0) {
+    return chapterStates;
+  }
+  return chapterStates
+    .map((record) => ({
+      ...record,
+      chapterNo: oldToNew.get(record.chapterNo) ?? record.chapterNo,
+    }))
+    .sort((a, b) => a.chapterNo - b.chapterNo);
+}
+
 export function upsertPersonaChapterState(
   chapterStates: PersonaChapterStateRecord[] | undefined,
   input: {
@@ -162,9 +184,7 @@ export function upsertPersonaChapterState(
     chapterNo: input.chapterNo,
     appeared: input.appeared,
     snapshot: normalizePersonaSnapshot(input.snapshot),
-    summaryLine:
-      input.summaryLine.trim().slice(0, SUMMARY_LINE_LIMIT) ||
-      buildSummaryLineFromSnapshot(input.snapshot),
+    summaryLine: input.summaryLine.trim() || buildSummaryLineFromSnapshot(input.snapshot),
     updatedAt: input.updatedAt ?? new Date().toISOString(),
   };
   const list = [...(chapterStates ?? [])];
