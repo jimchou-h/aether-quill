@@ -4,8 +4,10 @@ import {
   buildDiscussionEvidenceRefs,
   chapterOutlineFingerprint,
   chapterSummaryFingerprint,
+  chapterSummaryPredatesContent,
   discussionContentVersion,
   deriveChapterSummaryIndexEntries,
+  findSummaryPredatingContentChapterNos,
   recallDiscussionChapterEvidence,
   verifyDiscussionEvidenceRefs,
   type DiscussionChapterInput,
@@ -352,6 +354,68 @@ describe('引用复核', () => {
       maxChapters: 3,
     });
     assert.equal(current.chapters.length, 1);
+  });
+});
+
+describe('摘要是否基于当前正文', () => {
+  const base = {
+    chapterNo: 12,
+    title: '旧仓库',
+    summary: SUMMARY_12,
+  };
+
+  it('摘要早于正文修改时视为基于旧正文', () => {
+    assert.equal(
+      chapterSummaryPredatesContent({
+        ...base,
+        summaryUpdatedAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      }),
+      true
+    );
+  });
+
+  it('作者重新保存摘要后（含原样重存）重新确认用于新版正文', () => {
+    assert.equal(
+      chapterSummaryPredatesContent({
+        ...base,
+        summaryUpdatedAt: '2026-12-02T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      }),
+      false
+    );
+    assert.equal(
+      chapterSummaryPredatesContent({
+        ...base,
+        summaryUpdatedAt: new Date('2026-12-03T00:00:00.000Z'),
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      }),
+      false
+    );
+  });
+
+  it('无摘要或缺时间戳时不判定为过期，只返回可比较章号', () => {
+    assert.equal(chapterSummaryPredatesContent({ ...base, summary: '' }), false);
+    assert.equal(
+      chapterSummaryPredatesContent({ ...base, updatedAt: '2026-12-02T00:00:00.000Z' }),
+      false
+    );
+    assert.deepEqual(
+      findSummaryPredatingContentChapterNos([
+        {
+          ...base,
+          summaryUpdatedAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+        {
+          ...base,
+          chapterNo: 13,
+          summaryUpdatedAt: '2026-12-02T00:00:00.000Z',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      ]),
+      [12]
+    );
   });
 });
 

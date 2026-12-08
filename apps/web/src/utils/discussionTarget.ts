@@ -38,6 +38,31 @@ export function resolveServerDiscussionTarget(
   return nextUnsavedChapterNo(chapters);
 }
 
+export type DiscussionTargetStatus = 'idle' | 'loading' | 'confirmed' | 'error';
+
+/** 服务端确认目标章后才开放发送、整理与采纳；作者仍可先输入。 */
+export function isDiscussionTargetReady(status: DiscussionTargetStatus): boolean {
+  return status === 'confirmed';
+}
+
+/**
+ * 晚到的目标响应只在面板仍打开、请求未被作废、项目未切换时可应用；
+ * 收起、切项目、重新打开都走同一判断。
+ */
+export function isDiscussionTargetResponseCurrent(input: {
+  requestId: number;
+  activeRequestId: number;
+  openedProjectId: string;
+  currentProjectId: string;
+  open: boolean;
+}): boolean {
+  return (
+    input.open &&
+    input.requestId === input.activeRequestId &&
+    input.openedProjectId === input.currentProjectId
+  );
+}
+
 /** 重开面板后目标章发生变化时的提示文案；未变化或首次打开返回 null。 */
 export function buildDiscussionTargetChangeNotice(
   previous: number | null,

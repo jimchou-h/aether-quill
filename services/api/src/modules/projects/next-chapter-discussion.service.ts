@@ -13,6 +13,7 @@ import {
   chapterSummaryFingerprint,
   discussionContentVersion,
   findStaleSummaryChapterNos,
+  findSummaryPredatingContentChapterNos,
   recallDiscussionChapterEvidence,
   tokenizeDiscussionQuery,
   type DiscussionChapterInput,
@@ -274,6 +275,80 @@ const ANAPHORA_SCAFFOLD_TERMS = [
   '这',
 ].sort((a, b) => b.length - a.length);
 
+/**
+ * 追问里的谓语/否定词不构成「新对象」：例如「为什么没打开」只是接着问，
+ * 不能因此拒绝复用当前讨论对象。
+ */
+const PREDICATE_BIGRAMS = new Set([
+  '打开',
+  '没打',
+  '打不',
+  '不开',
+  '没用',
+  '管用',
+  '有用',
+  '失败',
+  '成功',
+  '发生',
+  '出现',
+  '知道',
+  '发现',
+  '看到',
+  '听到',
+  '找到',
+  '失去',
+  '离开',
+  '回来',
+  '进入',
+  '拒绝',
+  '答应',
+  '变成',
+  '成为',
+  '反应',
+  '原因',
+  '结果',
+  '一样',
+  '不同',
+  '容易',
+  '困难',
+  '可能',
+  '应该',
+  '需要',
+  '希望',
+  '打算',
+  '决定',
+  '告诉',
+  '认为',
+  '觉得',
+  '担心',
+  '害怕',
+  '生气',
+  '难过',
+  '高兴',
+  '沉默',
+  '回答',
+  '解释',
+  '说起',
+  '问到',
+  '想去',
+  '来到',
+  '回去',
+  '出去',
+  '上来',
+  '下来',
+  '过去',
+  '过来',
+  '起来',
+  '下去',
+]);
+
+/** 虚词/否定/指代字符：含有它们的二字片段不足以判定为新话题对象。 */
+const FUNCTION_CHARS = new Set(
+  '没不未别再又还也都就才已正在要会能可想让把被给对向从到和与及或而但却只更最很太越过着得地上里外前后中间为何什么怎这那有是的了呢吗吧啊'.split(
+    ''
+  )
+);
+
 function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boolean {
   const history = previousUserTurns.join('\n').toLowerCase();
   const historyChars = new Set(history);
@@ -284,8 +359,16 @@ function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boo
   for (const run of rest.match(/[\u4e00-\u9fff]+/gu) ?? []) {
     for (let index = 0; index + 1 < run.length; index += 1) {
       const pair = run.slice(index, index + 2);
-      // 两个字都从未出现过，说明本轮点的是上一话题之外的新对象。
-      if (!historyChars.has(pair[0]) && !historyChars.has(pair[1])) {
+      if (PREDICATE_BIGRAMS.has(pair)) {
+        continue;
+      }
+      // 含虚词/否定字的片段不是对象名；两字都从未出现过才是真正的新对象。
+      if (
+        !FUNCTION_CHARS.has(pair[0]) &&
+        !FUNCTION_CHARS.has(pair[1]) &&
+        !historyChars.has(pair[0]) &&
+        !historyChars.has(pair[1])
+      ) {
         return true;
       }
     }
@@ -370,7 +453,13 @@ export class NextChapterDiscussionService {
       input.projectId,
       input.targetChapterNo
     )?.discussionEvidenceRefs ?? []) as DiscussionEvidenceRef[];
-    const staleNos = new Set(findStaleSummaryChapterNos(adoptedRefs, chapters));
+    const refStaleNos = new Set(findStaleSummaryChapterNos(adoptedRefs, chapters));
+    // 派生条目比正文旧（摘要没基于当前正文重算）时同样不参与召回；
+    // 作者重新保存摘要后 summaryUpdatedAt 追平正文，该章自动恢复可用。
+    const recallStaleNos = new Set([
+      ...refStaleNos,
+      ...findSummaryPredatingContentChapterNos(chapters),
+    ]);
     // 追问沿用与当前话题相关的近期线索；换话题时不再把旧方向计入召回。
     const questionTokens = new Set(tokenizeDiscussionQuery(input.question));
     const relatedHistory = (input.history ?? [])
@@ -399,7 +488,11 @@ export class NextChapterDiscussionService {
     // 把当前摘要指纹带给检索层：过期索引先被剔除，再按章计数。
     const chapterFingerprints: Record<string, string> = {};
     for (const chapter of chapters) {
-      if (chapter.chapterNo < input.targetChapterNo && chapter.summary?.trim()) {
+      if (
+        chapter.chapterNo < input.targetChapterNo &&
+        chapter.summary?.trim() &&
+        !recallStaleNos.has(chapter.chapterNo)
+      ) {
         chapterFingerprints[String(chapter.chapterNo)] = chapterSummaryFingerprint(chapter.summary);
       }
     }
@@ -413,7 +506,7 @@ export class NextChapterDiscussionService {
                 maxCount: Math.max(3, memoryCount * 2),
                 chapterFingerprints,
               })
-            ).filter((hit) => !staleNos.has(hit.chapterNo))
+            ).filter((hit) => !recallStaleNos.has(hit.chapterNo))
           : [];
       return recallDiscussionChapterEvidence({
         projectId: input.projectId,
@@ -444,15 +537,17 @@ export class NextChapterDiscussionService {
       recall.chapters.length === 0 &&
       shouldReusePreviousTopic({ question: input.question, previousUserTurns })
     ) {
-      // 指代式追问常省略话题实体（「那它当时为什么没反应」），本轮没有命中时用上一轮话题补足检索；
-      // 点名的其它话题或章号自成锚点，不能借旧问题把上一话题的线索带回来。
-      recall = await recallWith([queryText, ...previousUserTurns].join('\n'));
+      // 指代式追问常省略话题实体（「那它当时为什么没反应」），本轮没有命中时用当前讨论对象补足检索：
+      // 已选方向优先于更早的闲聊，避免被无关轮次带偏。
+      recall = await recallWith(
+        [queryText, direction, ...previousUserTurns].filter(Boolean).join('\n')
+      );
     }
     // 字面/语义命中同样按章剔除摘要已滞后的章，避免旧伏笔经召回进入讨论 Prompt。
-    if (staleNos.size > 0) {
+    if (recallStaleNos.size > 0) {
       recall = {
         ...recall,
-        chapters: recall.chapters.filter((chapter) => !staleNos.has(chapter.chapterNo)),
+        chapters: recall.chapters.filter((chapter) => !recallStaleNos.has(chapter.chapterNo)),
       };
     }
 
@@ -472,7 +567,7 @@ export class NextChapterDiscussionService {
         (chapter) => !recalledNos.has(chapter.chapterNo) && chapter.chapterNo !== explicitChapterNo
       )
       .flatMap((chapter) => {
-        if (!staleNos.has(chapter.chapterNo)) {
+        if (!recallStaleNos.has(chapter.chapterNo)) {
           return [
             { chapterNo: chapter.chapterNo, title: chapter.title, text: summaryText(chapter) },
           ];
@@ -493,7 +588,7 @@ export class NextChapterDiscussionService {
       ? [{ chapterNo: historyChapters[0]?.chapterNo ?? 0, blockText: historyBlock.text }]
       : [];
     const explicitChapterMaterials =
-      explicitChapter && staleNos.has(explicitChapter.chapterNo)
+      explicitChapter && recallStaleNos.has(explicitChapter.chapterNo)
         ? (() => {
             // 点名章摘要已滞后：只给当前正文摘录，不给旧摘要。
             const excerpt = tailOf(explicitChapter.content, 400);
@@ -764,6 +859,14 @@ export class NextChapterDiscussionService {
       // 摘要可能滞后于正文，两条复核路径都要用当前正文核对旧线索。
       ...(chapter.content ? { content: chapter.content } : {}),
       ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+      ...(chapter.summaryUpdatedAt
+        ? {
+            summaryUpdatedAt:
+              chapter.summaryUpdatedAt instanceof Date
+                ? chapter.summaryUpdatedAt.toISOString()
+                : chapter.summaryUpdatedAt,
+          }
+        : {}),
       ...(chapter.updatedAt
         ? {
             updatedAt:
@@ -773,13 +876,20 @@ export class NextChapterDiscussionService {
           }
         : {}),
     }));
-    const staleChapterNos = findStaleSummaryChapterNos(sourceRefs, chapterInputs);
+    // 采纳后正文变了（ref 版本不一致）或摘要比正文旧，都不再作为本次取材来源。
+    const refStaleNos = new Set(findStaleSummaryChapterNos(sourceRefs, chapterInputs));
+    const recallStaleNos = new Set(findSummaryPredatingContentChapterNos(chapterInputs));
+    const excludedNos = new Set([...refStaleNos, ...recallStaleNos]);
 
     // 大纲语义变了：按最终大纲重新召回；即使草案没有旧引用也要召回新线索。
+    // 重选只过滤「摘要基于旧正文」的材料：作者重新保存摘要后即可用于新版正文。
     if (outlineChanged) {
+      const recalledChapterInputs = chapterInputs.filter(
+        (chapter) => !recallStaleNos.has(chapter.chapterNo)
+      );
       const memoryCount = this.projects.getChapterSummaryMemoryCount(input.projectId);
       const chapterFingerprints: Record<string, string> = {};
-      for (const chapter of chapterInputs) {
+      for (const chapter of recalledChapterInputs) {
         if (chapter.chapterNo < chapterNo && chapter.summary?.trim()) {
           chapterFingerprints[String(chapter.chapterNo)] = chapterSummaryFingerprint(
             chapter.summary
@@ -788,15 +898,17 @@ export class NextChapterDiscussionService {
       }
       const semanticHits: DiscussionSemanticHit[] =
         memoryCount > 0 && this.projects.retrieveDiscussionEntryHits
-          ? await this.projects.retrieveDiscussionEntryHits(input.projectId, outlineText, {
-              targetChapterNo: chapterNo,
-              maxCount: Math.max(3, memoryCount * 2),
-              chapterFingerprints,
-            })
+          ? (
+              await this.projects.retrieveDiscussionEntryHits(input.projectId, outlineText, {
+                targetChapterNo: chapterNo,
+                maxCount: Math.max(3, memoryCount * 2),
+                chapterFingerprints,
+              })
+            ).filter((hit) => !recallStaleNos.has(hit.chapterNo))
           : [];
       const recall = recallDiscussionChapterEvidence({
         projectId: input.projectId,
-        chapters: chapterInputs,
+        chapters: recalledChapterInputs,
         targetChapterNo: chapterNo,
         queryText: outlineText,
         // 大纲已换线索时不能再被采纳时的旧方向带偏。
@@ -813,7 +925,7 @@ export class NextChapterDiscussionService {
         chapterNo,
         outlineDigest,
         discussionSources,
-        staleChapterNos,
+        staleChapterNos: [...excludedNos].sort((a, b) => a - b),
         reselected: true,
       };
     }
@@ -827,7 +939,9 @@ export class NextChapterDiscussionService {
       verifyAgainstContent: true,
       maxChapters: 12,
     });
-    const discussionSources = buildDiscussionEvidenceRefs(verified.chapters).map((ref) => ({
+    const discussionSources = buildDiscussionEvidenceRefs(
+      verified.chapters.filter((chapter) => !excludedNos.has(chapter.chapterNo))
+    ).map((ref) => ({
       ...ref,
       outlineDigest,
     }));
@@ -835,7 +949,7 @@ export class NextChapterDiscussionService {
       chapterNo,
       outlineDigest,
       discussionSources,
-      staleChapterNos,
+      staleChapterNos: [...excludedNos].sort((a, b) => a - b),
       reselected: discussionSources.length !== sourceRefs.length,
     };
   }

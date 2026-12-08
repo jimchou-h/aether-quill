@@ -515,6 +515,38 @@ export function findStaleSummaryChapterNos(
   return [...stale].sort((a, b) => a - b);
 }
 
+function toEpoch(value?: Date | string): number | null {
+  if (!value) {
+    return null;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date.getTime() : null;
+}
+
+/**
+ * 摘要是否早于正文最近的修改：这类摘要没有基于当前正文重新生成/核对。
+ * 派生的伏笔条目与命中不能在讨论和重选中当成已写事实，除非作者重新保存摘要
+ * （summaryUpdatedAt 追平或晚于 updatedAt 即视为已确认）。
+ */
+export function chapterSummaryPredatesContent(chapter: DiscussionChapterInput): boolean {
+  if (!chapter.summary?.trim()) {
+    return false;
+  }
+  const summaryAt = toEpoch(chapter.summaryUpdatedAt);
+  const contentAt = toEpoch(chapter.updatedAt);
+  return summaryAt !== null && contentAt !== null && summaryAt < contentAt;
+}
+
+export function findSummaryPredatingContentChapterNos(
+  chapters: DiscussionChapterInput[]
+): number[] {
+  return (chapters ?? [])
+    .filter((chapter) => chapterSummaryPredatesContent(chapter))
+    .map((chapter) => Math.trunc(Number(chapter.chapterNo)))
+    .filter((chapterNo) => Number.isFinite(chapterNo) && chapterNo > 0)
+    .sort((a, b) => a - b);
+}
+
 /** 引用复核：目标章之前、摘要指纹一致、命中文本仍存在于当前摘要才可用。 */
 export function verifyDiscussionEvidenceRefs(input: {
   refs: DiscussionEvidenceRef[];

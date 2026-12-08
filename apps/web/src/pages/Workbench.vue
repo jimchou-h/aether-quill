@@ -37,6 +37,8 @@ import {
 } from '../utils/discussionAdoptTarget';
 import {
   buildDiscussionTargetChangeNotice,
+  isDiscussionTargetReady,
+  isDiscussionTargetResponseCurrent,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
   resolveServerDiscussionTarget,
@@ -94,9 +96,20 @@ function discussionTargetStorageKey(): string {
 const discussionTargetChapterNo = ref<number | null>(null);
 /** 上次收起时的目标章，用于重开后判断目标是否已被其它入口推进。 */
 const lastDiscussionTargetNo = ref<number | null>(null);
+/** 目标章须由服务端确认后，才允许发送、整理与采纳。 */
+const discussionTargetStatus = ref<'idle' | 'loading' | 'confirmed' | 'error'>('idle');
+let discussionTargetRequestId = 0;
+
+/** 收起、切项目、重新打开共用：让在途的目标请求失效，晚到响应不得改写目标锁。 */
+function invalidateDiscussionTargetRequest(): void {
+  discussionTargetRequestId += 1;
+  discussionTargetStatus.value = 'idle';
+}
+
 watch(
   projectId,
   () => {
+    invalidateDiscussionTargetRequest();
     const stored = Number(sessionStorage.getItem(discussionTargetStorageKey()));
     discussionTargetChapterNo.value = Number.isFinite(stored) && stored > 0 ? stored : null;
     lastDiscussionTargetNo.value = null;
@@ -117,6 +130,7 @@ function lockDiscussionTarget(): number {
 }
 
 function clearDiscussionTarget(): void {
+  invalidateDiscussionTargetRequest();
   discussionTargetChapterNo.value = null;
   sessionStorage.removeItem(discussionTargetStorageKey());
 }
@@ -136,45 +150,51 @@ function closeDiscussion(): void {
   rememberDiscussionTarget();
 }
 
-let discussionTargetRequestId = 0;
-
 async function toggleDiscussion(): Promise<void> {
   if (discussionOpen.value) {
-    // 收起时让在途的目标请求失效，避免它把已收起的面板重新校正。
-    discussionTargetRequestId += 1;
     discussionOpen.value = false;
+    // 收起会作废在途请求；晚到响应不再改写目标锁。
     rememberDiscussionTarget();
     return;
   }
-  // 先按本地待写章立即打开，再用服务端目标异步校正：
-  // 慢网/超时下点击不会像无响应，也不阻塞作者开始输入。
+  // 先按本地待写章立即打开，作者可以马上输入；服务端确认后才开放发送。
   const projectAtOpen = projectId.value;
   const requestId = ++discussionTargetRequestId;
   const previous = lastDiscussionTargetNo.value;
   const localTarget = lockDiscussionTarget();
   discussionOpen.value = true;
+  discussionTargetStatus.value = 'loading';
   const localNotice = buildDiscussionTargetChangeNotice(previous, localTarget);
   if (localNotice) {
     presentInfo(localNotice);
   }
   try {
     const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
-    // 请求期间切换项目或已收起面板时丢弃旧结果。
-    if (projectId.value !== projectAtOpen || requestId !== discussionTargetRequestId) {
+    // 收起、切项目、重新打开后，晚到的响应不再应用。
+    if (
+      !isDiscussionTargetResponseCurrent({
+        requestId,
+        activeRequestId: discussionTargetRequestId,
+        openedProjectId: projectAtOpen,
+        currentProjectId: projectId.value,
+        open: discussionOpen.value,
+      })
+    ) {
       return;
     }
     const resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
-    if (discussionTargetChapterNo.value === resolved) {
-      return;
+    if (discussionTargetChapterNo.value !== resolved) {
+      discussionTargetChapterNo.value = resolved;
+      sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
+      const notice = buildDiscussionTargetChangeNotice(previous, resolved);
+      if (notice && notice !== localNotice) {
+        presentInfo(notice);
+      }
     }
-    discussionTargetChapterNo.value = resolved;
-    sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
-    const notice = buildDiscussionTargetChangeNotice(previous, resolved);
-    if (notice && notice !== localNotice) {
-      presentInfo(notice);
-    }
+    discussionTargetStatus.value = 'confirmed';
   } catch {
-    // 服务端不可用时沿用本地待写章，发送时服务端仍会拒绝过期目标。
+    // 沿用本地待写章展示，但发送保持禁用；重新打开会重试确认。
+    discussionTargetStatus.value = 'error';
   }
 }
 
@@ -851,6 +871,8 @@ onMounted(() => {
             :project-id="projectId"
             :target-chapter-no="discussionTargetChapterNo ?? targetChapterNo"
             :open="discussionOpen"
+            :target-pending="!isDiscussionTargetReady(discussionTargetStatus)"
+            :target-error="discussionTargetStatus === 'error'"
             @close="closeDiscussion"
             @adopt="handleAdoptDiscussion"
           />

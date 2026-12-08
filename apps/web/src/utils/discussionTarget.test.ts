@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildDiscussionTargetChangeNotice,
+  isDiscussionTargetReady,
+  isDiscussionTargetResponseCurrent,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
   resolveServerDiscussionTarget,
@@ -60,6 +62,35 @@ describe('下一章讨论目标章', () => {
     assert.equal(resolveServerDiscussionTarget(undefined, chapters), 3);
     assert.equal(resolveServerDiscussionTarget(0, chapters), 3);
     assert.equal(resolveServerDiscussionTarget(Number.NaN, chapters), 3);
+  });
+
+  it('服务端确认前发送、整理、采纳保持锁定', () => {
+    assert.equal(isDiscussionTargetReady('confirmed'), true);
+    assert.equal(isDiscussionTargetReady('loading'), false);
+    assert.equal(isDiscussionTargetReady('error'), false);
+    assert.equal(isDiscussionTargetReady('idle'), false);
+  });
+
+  it('收起或重新打开后晚到的目标响应被丢弃，不覆盖目标锁', () => {
+    const base = {
+      requestId: 2,
+      activeRequestId: 2,
+      openedProjectId: 'p1',
+      currentProjectId: 'p1',
+    };
+    assert.equal(isDiscussionTargetResponseCurrent({ ...base, open: true }), true);
+    // 面板内点「收起」：同一请求晚到也不得改写目标。
+    assert.equal(isDiscussionTargetResponseCurrent({ ...base, open: false }), false);
+    // 重新打开会发新请求，旧请求号作废。
+    assert.equal(
+      isDiscussionTargetResponseCurrent({ ...base, activeRequestId: 3, open: true }),
+      false
+    );
+    // 切项目后旧项目的响应作废。
+    assert.equal(
+      isDiscussionTargetResponseCurrent({ ...base, currentProjectId: 'p2', open: true }),
+      false
+    );
   });
 
   it('重开面板目标章变化时给出提示，未变化或首次打开不提示', () => {

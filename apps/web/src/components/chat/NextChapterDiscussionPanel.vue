@@ -21,7 +21,13 @@
     </header>
 
     <p class="next-discussion-note">
-      对话按项目与目标章保存在当前浏览器。引用前文的回答会标注章号。
+      {{
+        targetError
+          ? '目标章确认失败，收起后重新打开可重试。确认前不能发送。'
+          : targetPending
+            ? '正在确认目标章…确认前可以先输入，但发送、整理和采纳会锁定。'
+            : '对话按项目与目标章保存在当前浏览器。引用前文的回答会标注章号。'
+      }}
     </p>
 
     <div class="next-discussion-field aq-field-group">
@@ -82,7 +88,7 @@
           type="button"
           class="aq-btn aq-btn-secondary"
           data-testid="discussion-organize"
-          :disabled="!canOrganize"
+          :disabled="targetPending || !canOrganize"
           @click="organize"
         >
           {{ organizing ? '整理中…' : '整理成章节大纲' }}
@@ -91,7 +97,7 @@
           type="button"
           class="aq-btn aq-btn-primary"
           data-testid="discussion-send"
-          :disabled="!draft.trim() || streaming"
+          :disabled="targetPending || !draft.trim() || streaming"
           @click="submit"
         >
           {{ streaming ? '讨论中…' : '发送' }}
@@ -116,7 +122,7 @@
           type="button"
           class="aq-btn aq-btn-primary"
           data-testid="discussion-adopt"
-          :disabled="!editableOutline.trim()"
+          :disabled="targetPending || !editableOutline.trim()"
           @click="adopt"
         >
           采纳到工作台
@@ -139,7 +145,14 @@ import {
   type NextChapterDiscussionSessionRecord,
 } from '../../services/nextChapterDiscussionStorage';
 
-const props = defineProps<{ projectId: string; targetChapterNo: number; open: boolean }>();
+const props = defineProps<{
+  projectId: string;
+  targetChapterNo: number;
+  open: boolean;
+  /** 服务端尚未确认目标章：作者可输入，但发送/整理/采纳不可用。 */
+  targetPending: boolean;
+  targetError?: boolean;
+}>();
 const emit = defineEmits<{
   (event: 'close'): void;
   (
@@ -235,6 +248,9 @@ function onDirectionInput(event: Event) {
 }
 
 async function submit() {
+  if (props.targetPending) {
+    return;
+  }
   const question = draft.value;
   draft.value = '';
   await chat.send(question);
@@ -249,11 +265,17 @@ async function retry() {
 }
 
 async function organize() {
+  if (props.targetPending) {
+    return;
+  }
   const lastUser = [...messages.value].reverse().find((message) => message.role === 'user');
   await chat.organize(lastUser?.content ?? direction.value);
 }
 
 function adopt() {
+  if (props.targetPending) {
+    return;
+  }
   emit('adopt', {
     outlineText: editableOutline.value.trim(),
     goal: direction.value,

@@ -219,6 +219,55 @@ describe('讨论材料', () => {
     assert.doesNotMatch(switched[0]!.prompt, /蓝铜钥匙只能在水落时开启/);
   });
 
+  it('围绕钥匙追问时把上一轮话题并入材料，请求仍发往已确认目标章', async () => {
+    const KEY_SUMMARY = [
+      '情节：沈砚在仓底收好钥匙。',
+      '人物：沈砚。',
+      '未收线：蓝铜钥匙会在落潮时开启。',
+    ].join('\n');
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, KEY_SUMMARY, '仓底正文'),
+        chapter(119, SUMMARY_119, '客栈正文'),
+      ],
+      // 本轮问题单独检索没有命中，必须靠上一轮话题补足钥匙依据。
+      retrieveDiscussionEntryHits: async (_projectId, query) =>
+        query.includes('蓝铜') || query.includes('钥匙')
+          ? [
+              {
+                chapterNo: 12,
+                kind: 'open_thread' as const,
+                field: 'openThreads' as const,
+                text: '蓝铜钥匙会在落潮时开启',
+                fingerprint: chapterSummaryFingerprint(KEY_SUMMARY),
+                score: 0.85,
+              },
+            ]
+          : [],
+    });
+    const { gateway, captured } = makeGateway();
+    const service = new NextChapterDiscussionService(port, gateway);
+    await service.streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '那上一次为什么没打开',
+      targetChapterNo: 120,
+      history: [{ role: 'user', content: '我想让蓝铜钥匙派上用场' }],
+      sse: fakeSse().sse,
+    });
+
+    const prompt = captured[0]!.prompt;
+    // 请求确实发到了服务端确认的目标章。
+    assert.match(prompt, /【目标章】第 120 章/);
+    // 模型实际收到了第 12 章的钥匙依据。
+    assert.match(prompt, /【历史线索·已写事实】[\s\S]*第12章[\s\S]*蓝铜钥匙/);
+    assert.deepEqual(
+      (captured[0]!.context.discussionEvidence as { recalledChapterNos: number[] })
+        .recalledChapterNos,
+      [12]
+    );
+  });
+
   it('只有指代式追问才沿用上一话题，点名新话题或章号不回带旧线索', () => {
     const previousUserTurns = ['蓝铜钥匙为什么打不开门？'];
     assert.equal(
@@ -226,6 +275,13 @@ describe('讨论材料', () => {
       true
     );
     assert.equal(shouldReusePreviousTopic({ question: '它后来怎么了', previousUserTurns }), true);
+    assert.equal(
+      shouldReusePreviousTopic({
+        question: '那上一次为什么没打开',
+        previousUserTurns: ['我想让蓝铜钥匙派上用场'],
+      }),
+      true
+    );
     assert.equal(
       shouldReusePreviousTopic({ question: '阿蘅这次为何沉默', previousUserTurns }),
       false
@@ -717,5 +773,79 @@ describe('正文生成前的来源复核', () => {
       evidenceRefs: [],
     });
     assert.deepEqual(result.staleChapterNos, []);
+  });
+
+  const negatedBody =
+    '沈砚翻旧档后明确否定旧线索：蓝铜钥匙只能在水落时开启是记错了，铜门早已焊死。';
+
+  function negatedPorts(input: { summaryUpdatedAt: string }) {
+    return makePorts({
+      getChapters: () => [
+        {
+          ...chapter(1, SUMMARY_12, negatedBody),
+          contentHash: 'content-v2',
+          summaryUpdatedAt: input.summaryUpdatedAt,
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+        chapter(3, SUMMARY_119, '第三章正文'),
+      ],
+      getWorkbenchDiscussionState: () => ({
+        outlineDigest: chapterOutlineFingerprint(outline),
+        discussionEvidenceRefs: [
+          {
+            chapterNo: 1,
+            field: 'openThreads',
+            kind: 'open_thread',
+            fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+            hits: ['蓝铜钥匙只能在水落时开启'],
+            contentVersion: 'content-v1',
+          },
+        ],
+      }),
+      // 新正文仍出现相同字词，检索层会把旧条目重新召回。
+      retrieveDiscussionEntryHits: async () => [
+        {
+          chapterNo: 1,
+          kind: 'open_thread' as const,
+          field: 'openThreads' as const,
+          text: '蓝铜钥匙只能在水落时开启',
+          fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+          score: 0.9,
+        },
+      ],
+    });
+  }
+
+  it('旧章否定原线索且摘要未重算时，重选大纲也不把旧线索绑回正文', async () => {
+    const { port } = negatedPorts({ summaryUpdatedAt: '2026-12-01T00:00:00.000Z' });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const result = await service.reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: '本章让蓝铜钥匙再次出现。',
+      evidenceRefs: [],
+    });
+    assert.equal(
+      result.discussionSources.some((source) => source.chapterNo === 1),
+      false
+    );
+    assert.deepEqual(result.staleChapterNos, [1]);
+  });
+
+  it('作者重新保存摘要后，该章重新确认适用于新版正文', async () => {
+    const { port } = negatedPorts({ summaryUpdatedAt: '2026-12-03T00:00:00.000Z' });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    const result = await service.reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: '本章让蓝铜钥匙再次出现。',
+      evidenceRefs: [],
+    });
+    assert.equal(
+      result.discussionSources.some((source) => source.chapterNo === 1),
+      true
+    );
   });
 });
