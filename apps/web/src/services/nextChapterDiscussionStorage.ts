@@ -99,7 +99,11 @@ export function createNextChapterDiscussionIdbStorage(
 ): NextChapterDiscussionStorage {
   let dbPromise: Promise<Pick<IDBPDatabase, 'get' | 'put' | 'delete'>> | null = null;
   const openDatabase = () => {
-    dbPromise ??= open();
+    // 打开失败不得缓存：否则故障解除后「重新读取」仍复用同一个失败请求，永远恢复不了。
+    dbPromise ??= open().catch((error: unknown) => {
+      dbPromise = null;
+      throw error;
+    });
     return dbPromise;
   };
 

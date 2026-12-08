@@ -71,6 +71,27 @@ describe('下一章讨论本地会话', () => {
     await assert.rejects(() => broken.load('u1:p1:4'), /INDEXEDDB_DENIED/);
   });
 
+  it('首次打开失败后重试必须重新发起打开，不能复用失败的连接', async () => {
+    const noop = async () => undefined;
+    let attempts = 0;
+    const storage = createNextChapterDiscussionIdbStorage(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('INDEXEDDB_BLOCKED');
+      }
+      return {
+        get: async () => ({ key: 'u1:p1:4', messages: [], updatedAt: '' }),
+        put: noop,
+        delete: noop,
+      };
+    });
+
+    await assert.rejects(() => storage.load('u1:p1:4'), /INDEXEDDB_BLOCKED/);
+    const restored = await storage.load('u1:p1:4');
+    assert.equal(attempts, 2);
+    assert.equal(restored?.key, 'u1:p1:4');
+  });
+
   it('只保留最近有限条消息', () => {
     const messages = Array.from({ length: 300 }, (_, index) => ({
       role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),

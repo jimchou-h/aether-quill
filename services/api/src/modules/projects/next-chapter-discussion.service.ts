@@ -667,6 +667,8 @@ export class NextChapterDiscussionService {
       recentSummaries,
       historicalEvidence,
       explicitChapterMaterials,
+      // Prompt 组装沿用检索的同一判断：被判为无关的旧方向不得再作为本轮当前指示。
+      relevantDirection: directionRelevant || reuseTopic ? direction : '',
     };
   }
 
@@ -692,7 +694,7 @@ export class NextChapterDiscussionService {
       question: input.question.trim(),
       targetChapterNo: input.targetChapterNo,
       history: input.history,
-      selectedDirection: input.selectedDirection,
+      selectedDirection: materials.relevantDirection,
       priorTail: materials.priorTail,
       recentSummaries: materials.recentSummaries,
       historicalEvidence: materials.historicalEvidence,
@@ -790,7 +792,7 @@ export class NextChapterDiscussionService {
     const prompt = assembleOutlineOrganizePrompt({
       question: input.question.trim(),
       history: input.history,
-      selectedDirection: input.selectedDirection,
+      selectedDirection: materials.relevantDirection,
       targetChapterNo: input.targetChapterNo,
       outlineSummary: this.projects.getOutlineSummary(input.projectId),
       historicalEvidence: materials.historicalEvidence,
@@ -825,7 +827,7 @@ export class NextChapterDiscussionService {
     const evidenceRefs = buildDiscussionEvidenceRefs(materials.recall.chapters);
     return {
       outlineText,
-      goal: (input.selectedDirection || input.question).trim().slice(0, 500),
+      goal: (materials.relevantDirection || input.question).trim().slice(0, 500),
       evidenceRefs,
       traceId: result.traceId,
       // 达到输出上限时保留已生成草案，由前端提示「大纲未完整生成」并允许重试。
