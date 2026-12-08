@@ -151,6 +151,7 @@ export class ProjectsController {
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: ProjectContentSafetyRule[];
       chapterReviewRules?: ProjectChapterReviewRule[];
+      chapterReviewRulesAppend?: ProjectChapterReviewRule;
       generationWritingModel?: string | null;
       generationUtilityModel?: string | null;
       writingGenerationTemperature?: number | null;

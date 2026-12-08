@@ -2632,6 +2632,8 @@ export interface components {
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: components['schemas']['ProjectContentSafetyRule'][];
       chapterReviewRules?: components['schemas']['ProjectChapterReviewRule'][];
+      /** @description 服务端原子追加一条验收规则；同 id 已存在时不重复添加 */
+      chapterReviewRulesAppend?: components['schemas']['ProjectChapterReviewRule'];
     };
     ProjectContentSafetyRule: {
       id: string;

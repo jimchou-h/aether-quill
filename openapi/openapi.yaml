@@ -1037,6 +1037,10 @@ components:
           maxItems: 50
           items:
             $ref: '#/components/schemas/ProjectChapterReviewRule'
+        chapterReviewRulesAppend:
+          allOf:
+            - $ref: '#/components/schemas/ProjectChapterReviewRule'
+          description: 服务端原子追加一条验收规则；同 id 已存在时不重复添加，不能与 chapterReviewRules 同时传
     ProjectContentSafetyRule:
       type: object
       required:

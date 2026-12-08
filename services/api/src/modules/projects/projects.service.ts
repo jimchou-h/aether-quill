@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
+  CHAPTER_REVIEW_RULES_MAX,
   computeChapterReviewRulesVersion,
   GENERATION_MODEL_ID_MAX_LENGTH,
   mergeContentSafetyRules,
@@ -803,6 +804,7 @@ export class ProjectsService implements OnModuleInit {
       contentSafetyScanEnabled?: boolean;
       contentSafetyCustomRules?: ProjectContentSafetyRule[];
       chapterReviewRules?: ProjectChapterReviewRule[];
+      chapterReviewRulesAppend?: ProjectChapterReviewRule;
       generationWritingModel?: string | null;
       generationUtilityModel?: string | null;
       writingGenerationTemperature?: number | null;
@@ -953,6 +955,24 @@ export class ProjectsService implements OnModuleInit {
         throw new BadRequestException(validated.message);
       }
       settings.chapterReviewRules = validated.rules;
+    }
+
+    if (payload.chapterReviewRulesAppend !== undefined) {
+      if (payload.chapterReviewRules !== undefined) {
+        throw new BadRequestException('不能同时整表替换和追加验收规则');
+      }
+      const validated = validateProjectChapterReviewRulesInput([payload.chapterReviewRulesAppend]);
+      if (!validated.ok) {
+        throw new BadRequestException(validated.message);
+      }
+      const rule = validated.rules[0]!;
+      const exists = settings.chapterReviewRules.some((item) => item.id === rule.id);
+      if (!exists) {
+        if (settings.chapterReviewRules.length >= CHAPTER_REVIEW_RULES_MAX) {
+          throw new BadRequestException(`验收规则最多 ${CHAPTER_REVIEW_RULES_MAX} 条`);
+        }
+        settings.chapterReviewRules.push(rule);
+      }
     }
 
     settings.updatedAt = new Date();
