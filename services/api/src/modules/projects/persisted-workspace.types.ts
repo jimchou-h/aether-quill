@@ -133,6 +133,7 @@ export interface PersistedProjectState {
         summary: string;
         summarySource?: string;
         summaryUpdatedAt?: string;
+        summaryContentVersion?: string;
         structuredInfo?: ChapterStructuredInfoPersisted;
         updatedAt: string;
         /** AQ-396 锁定标记；旧数据缺字段时按 false 恢复 */

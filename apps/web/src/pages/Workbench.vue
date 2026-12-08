@@ -109,6 +109,8 @@ function invalidateDiscussionTargetRequest(): void {
 watch(
   projectId,
   () => {
+    // 切项目后旧项目会话不再适用：收起面板并作废在途目标请求。
+    discussionOpen.value = false;
     invalidateDiscussionTargetRequest();
     const stored = Number(sessionStorage.getItem(discussionTargetStorageKey()));
     discussionTargetChapterNo.value = Number.isFinite(stored) && stored > 0 ? stored : null;
@@ -168,18 +170,18 @@ async function toggleDiscussion(): Promise<void> {
   if (localNotice) {
     presentInfo(localNotice);
   }
+  const isCurrentResponse = () =>
+    isDiscussionTargetResponseCurrent({
+      requestId,
+      activeRequestId: discussionTargetRequestId,
+      openedProjectId: projectAtOpen,
+      currentProjectId: projectId.value,
+      open: discussionOpen.value,
+    });
   try {
     const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
-    // 收起、切项目、重新打开后，晚到的响应不再应用。
-    if (
-      !isDiscussionTargetResponseCurrent({
-        requestId,
-        activeRequestId: discussionTargetRequestId,
-        openedProjectId: projectAtOpen,
-        currentProjectId: projectId.value,
-        open: discussionOpen.value,
-      })
-    ) {
+    // 收起、切项目、重新打开后，晚到的成功响应不再应用。
+    if (!isCurrentResponse()) {
       return;
     }
     const resolved = resolveServerDiscussionTarget(target?.targetChapterNo, editorStore.chapters);
@@ -193,8 +195,10 @@ async function toggleDiscussion(): Promise<void> {
     }
     discussionTargetStatus.value = 'confirmed';
   } catch {
-    // 沿用本地待写章展示，但发送保持禁用；重新打开会重试确认。
-    discussionTargetStatus.value = 'error';
+    // 失败响应也须作废判断，避免旧请求把已确认的新会话改成失败状态。
+    if (isCurrentResponse()) {
+      discussionTargetStatus.value = 'error';
+    }
   }
 }
 

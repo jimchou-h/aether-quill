@@ -160,6 +160,9 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
               content: chapter.content,
               summary: chapter.summary,
               ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
+              ...(chapter.summaryContentVersion
+                ? { summaryContentVersion: chapter.summaryContentVersion }
+                : {}),
               ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
               ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
               ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),

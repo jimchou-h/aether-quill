@@ -104,6 +104,7 @@ model Chapter {
   summary          String    @default("") @map("summary") @db.Text
   summarySource    String?   @map("summary_source")
   summaryUpdatedAt DateTime? @map("summary_updated_at")
+  summaryContentVersion String? @map("summary_content_version")
   structuredInfo   Json?     @map("structured_info")
   isLocked         Boolean   @default(false) @map("is_locked")
   updatedAt        DateTime  @map("updated_at")

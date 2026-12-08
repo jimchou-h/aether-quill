@@ -66,7 +66,7 @@
     </div>
 
     <p v-if="error" class="next-discussion-error" role="alert" data-testid="discussion-error">
-      {{ error }}<button type="button" @click="retry">重试</button>
+      {{ error }}<button type="button" :disabled="targetPending" @click="retry">重试</button>
     </p>
 
     <footer class="next-discussion-composer">
@@ -257,6 +257,9 @@ async function submit() {
 }
 
 async function retry() {
+  if (props.targetPending) {
+    return;
+  }
   if (chat.errorKind.value === 'outline') {
     await organize();
     return;

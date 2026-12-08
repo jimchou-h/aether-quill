@@ -342,16 +342,18 @@ const PREDICATE_BIGRAMS = new Set([
   '下去',
 ]);
 
-/** 虚词/否定/指代字符：含有它们的二字片段不足以判定为新话题对象。 */
+/**
+ * 虚词/否定/指代字符：含有它们的二字片段不足以判定为新话题对象。
+ * 方位字（上/后/中/地等）不在此列：「后院」「地契」等是对象名的一部分。
+ */
 const FUNCTION_CHARS = new Set(
-  '没不未别再又还也都就才已正在要会能可想让把被给对向从到和与及或而但却只更最很太越过着得地上里外前后中间为何什么怎这那有是的了呢吗吧啊'.split(
+  '没不未别再又还也都就才已正在要会能可想让把被给对向从到和与及或而但却只更最很太越过着得为何什么怎这那有是的了呢吗吧啊'.split(
     ''
   )
 );
 
 function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boolean {
   const history = previousUserTurns.join('\n').toLowerCase();
-  const historyChars = new Set(history);
   let rest = question;
   for (const term of ANAPHORA_SCAFFOLD_TERMS) {
     rest = rest.split(term).join(' ');
@@ -362,13 +364,8 @@ function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boo
       if (PREDICATE_BIGRAMS.has(pair)) {
         continue;
       }
-      // 含虚词/否定字的片段不是对象名；两字都从未出现过才是真正的新对象。
-      if (
-        !FUNCTION_CHARS.has(pair[0]) &&
-        !FUNCTION_CHARS.has(pair[1]) &&
-        !historyChars.has(pair[0]) &&
-        !historyChars.has(pair[1])
-      ) {
+      // 含虚词/否定字的片段不是对象名；上一轮原样出现过才算同一对象。
+      if (!FUNCTION_CHARS.has(pair[0]) && !FUNCTION_CHARS.has(pair[1]) && !history.includes(pair)) {
         return true;
       }
     }
@@ -455,7 +452,7 @@ export class NextChapterDiscussionService {
     )?.discussionEvidenceRefs ?? []) as DiscussionEvidenceRef[];
     const refStaleNos = new Set(findStaleSummaryChapterNos(adoptedRefs, chapters));
     // 派生条目比正文旧（摘要没基于当前正文重算）时同样不参与召回；
-    // 作者重新保存摘要后 summaryUpdatedAt 追平正文，该章自动恢复可用。
+    // 作者重新保存摘要后记录当前正文版本，该章自动恢复可用。
     const recallStaleNos = new Set([
       ...refStaleNos,
       ...findSummaryPredatingContentChapterNos(chapters),
@@ -473,11 +470,23 @@ export class NextChapterDiscussionService {
     const directionRelevant =
       Boolean(direction) &&
       [...questionTokens].some((token) => token.length >= 2 && direction.includes(token));
+    const previousUserTurns = (input.history ?? [])
+      .filter((message) => message.role === 'user')
+      .map((message) => message.content)
+      .slice(-2);
+    // 指代式追问优先复用当前讨论对象（已选方向 + 上一轮），不依赖本轮字面命中。
+    const reuseTopic = shouldReusePreviousTopic({
+      question: input.question,
+      previousUserTurns,
+    });
     const queryText = [
       input.question,
       ...relatedHistory,
-      ...(directionRelevant ? [direction] : []),
-    ].join('\n');
+      ...(directionRelevant || reuseTopic ? [direction] : []),
+      ...(reuseTopic ? previousUserTurns : []),
+    ]
+      .filter(Boolean)
+      .join('\n');
     const explicitNo = extractExplicitChapterNo(input.question);
     const explicitChapter =
       explicitNo && explicitNo < input.targetChapterNo
@@ -515,13 +524,16 @@ export class NextChapterDiscussionService {
           title: chapter.title,
           summary: summaryText(chapter),
           ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
+          ...(chapter.summaryContentVersion
+            ? { summaryContentVersion: chapter.summaryContentVersion }
+            : {}),
           ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
           ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
           ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
         })),
         targetChapterNo: input.targetChapterNo,
         queryText: query,
-        selectedDirection: directionRelevant ? direction : '',
+        selectedDirection: directionRelevant || reuseTopic ? direction : '',
         autoMemoryCount: memoryCount,
         maxChars: DISCUSSION_MAX_CHARS,
         semanticHits,
@@ -529,20 +541,6 @@ export class NextChapterDiscussionService {
     };
 
     let recall = await recallWith(queryText);
-    const previousUserTurns = (input.history ?? [])
-      .filter((message) => message.role === 'user')
-      .map((message) => message.content)
-      .slice(-2);
-    if (
-      recall.chapters.length === 0 &&
-      shouldReusePreviousTopic({ question: input.question, previousUserTurns })
-    ) {
-      // 指代式追问常省略话题实体（「那它当时为什么没反应」），本轮没有命中时用当前讨论对象补足检索：
-      // 已选方向优先于更早的闲聊，避免被无关轮次带偏。
-      recall = await recallWith(
-        [queryText, direction, ...previousUserTurns].filter(Boolean).join('\n')
-      );
-    }
     // 字面/语义命中同样按章剔除摘要已滞后的章，避免旧伏笔经召回进入讨论 Prompt。
     if (recallStaleNos.size > 0) {
       recall = {
@@ -867,6 +865,9 @@ export class NextChapterDiscussionService {
                 : chapter.summaryUpdatedAt,
           }
         : {}),
+      ...(chapter.summaryContentVersion
+        ? { summaryContentVersion: chapter.summaryContentVersion }
+        : {}),
       ...(chapter.updatedAt
         ? {
             updatedAt:
@@ -992,10 +993,16 @@ export class NextChapterDiscussionService {
       }
       const summary = summaryText(chapter);
       const contentVersion = discussionContentVersion(chapter);
+      // 作者按原内容重存摘要后，该章以当前正文版本确认，旧引用版本不再作为失效依据。
+      const confirmedForCurrent =
+        Boolean(chapter.summaryContentVersion) && chapter.summaryContentVersion === contentVersion;
       return (
         (ref.hits ?? []).some((hit) => summary.includes(hit)) &&
         ref.fingerprint === chapterSummaryFingerprint(summary) &&
-        (!ref.contentVersion || !contentVersion || ref.contentVersion === contentVersion)
+        (confirmedForCurrent ||
+          !ref.contentVersion ||
+          !contentVersion ||
+          ref.contentVersion === contentVersion)
       );
     });
     // 语义引用绑定采纳时的大纲版本；标点变化不改变绑定。

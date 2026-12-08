@@ -7,6 +7,7 @@ import {
   chapterSummaryPredatesContent,
   discussionContentVersion,
   deriveChapterSummaryIndexEntries,
+  findStaleSummaryChapterNos,
   findSummaryPredatingContentChapterNos,
   recallDiscussionChapterEvidence,
   verifyDiscussionEvidenceRefs,
@@ -375,6 +376,29 @@ describe('摘要是否基于当前正文', () => {
     );
   });
 
+  it('记录摘要依据版本时按版本判断，标题修改等正文未变不误判', () => {
+    // 仅标题/结构化解析 bump updatedAt，正文版本（contentHash）未变。
+    assert.equal(
+      chapterSummaryPredatesContent({
+        ...base,
+        contentHash: 'body-v1',
+        summaryContentVersion: 'body-v1',
+        summaryUpdatedAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      }),
+      false
+    );
+    assert.equal(
+      chapterSummaryPredatesContent({
+        ...base,
+        contentHash: 'body-v2',
+        summaryContentVersion: 'body-v1',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+      }),
+      true
+    );
+  });
+
   it('作者重新保存摘要后（含原样重存）重新确认用于新版正文', () => {
     assert.equal(
       chapterSummaryPredatesContent({
@@ -416,6 +440,33 @@ describe('摘要是否基于当前正文', () => {
       ]),
       [12]
     );
+  });
+});
+
+describe('引用滞后的确认版本', () => {
+  const ref: DiscussionEvidenceRef = {
+    chapterNo: 12,
+    field: 'openThreads',
+    kind: 'open_thread',
+    fingerprint: chapterSummaryFingerprint(SUMMARY_12),
+    hits: ['蓝铜钥匙只能在水落时开启'],
+    contentVersion: 'body-v1',
+  };
+
+  it('作者按当前正文重存摘要后不再标记滞后', () => {
+    const confirmed = [
+      {
+        ...chapter(12, SUMMARY_12),
+        contentHash: 'body-v2',
+        summaryContentVersion: 'body-v2',
+      },
+    ];
+    assert.deepEqual(findStaleSummaryChapterNos([ref], confirmed), []);
+  });
+
+  it('未记录确认版本且摘要未重算时仍标记滞后', () => {
+    const unconfirmed = [{ ...chapter(12, SUMMARY_12), contentHash: 'body-v2' }];
+    assert.deepEqual(findStaleSummaryChapterNos([ref], unconfirmed), [12]);
   });
 });
 

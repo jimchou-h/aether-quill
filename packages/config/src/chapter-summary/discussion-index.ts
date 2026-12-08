@@ -34,6 +34,8 @@ export interface DiscussionChapterInput {
   summary: string;
   content?: string;
   summaryUpdatedAt?: Date | string;
+  /** 保存摘要时记录的正文版本；有值时优先用它判断摘要是否基于当前正文。 */
+  summaryContentVersion?: string;
   summarySource?: string;
   /** 正文版本：摘要未变但正文已改时，旧依据同样失效 */
   contentHash?: string;
@@ -507,6 +509,10 @@ export function findStaleSummaryChapterNos(
     if (!current || current === ref.contentVersion) {
       continue;
     }
+    // 作者已按当前正文重新保存摘要（即使原样重存），引用失效但摘要本身已确认。
+    if (chapter.summaryContentVersion && chapter.summaryContentVersion === current) {
+      continue;
+    }
     // 摘要已在正文更新后重新生成（指纹变化）时，当前摘要就是最新版本。
     if (ref.fingerprint === chapterSummaryFingerprint(chapter.summary)) {
       stale.add(chapterNo);
@@ -524,13 +530,18 @@ function toEpoch(value?: Date | string): number | null {
 }
 
 /**
- * 摘要是否早于正文最近的修改：这类摘要没有基于当前正文重新生成/核对。
- * 派生的伏笔条目与命中不能在讨论和重选中当成已写事实，除非作者重新保存摘要
- * （summaryUpdatedAt 追平或晚于 updatedAt 即视为已确认）。
+ * 摘要是否早于正文：这类摘要没有基于当前正文重新生成/核对。
+ * 优先比较摘要记录的正文版本与当前正文版本（标题修改等非正文写入不会误判）；
+ * 旧数据没有记录版本时退回时间戳比较。作者重新保存摘要即视为已确认。
  */
 export function chapterSummaryPredatesContent(chapter: DiscussionChapterInput): boolean {
   if (!chapter.summary?.trim()) {
     return false;
+  }
+  const recorded = chapter.summaryContentVersion?.trim();
+  if (recorded) {
+    const current = discussionContentVersion(chapter);
+    return Boolean(current) && recorded !== current;
   }
   const summaryAt = toEpoch(chapter.summaryUpdatedAt);
   const contentAt = toEpoch(chapter.updatedAt);
@@ -577,7 +588,12 @@ export function verifyDiscussionEvidenceRefs(input: {
       continue;
     }
     const currentContentVersion = discussionContentVersion(chapter);
+    // 作者已按当前正文重存摘要时，旧引用的正文版本不再使其失效。
+    const confirmedForCurrent =
+      Boolean(chapter.summaryContentVersion) &&
+      chapter.summaryContentVersion === currentContentVersion;
     if (
+      !confirmedForCurrent &&
       ref.contentVersion &&
       currentContentVersion &&
       ref.contentVersion !== currentContentVersion

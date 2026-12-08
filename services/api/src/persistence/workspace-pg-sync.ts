@@ -59,6 +59,7 @@ export function buildChapterRow(
     summary: chapter.summary ?? '',
     summarySource: chapter.summarySource ?? null,
     summaryUpdatedAt: chapter.summaryUpdatedAt ? new Date(chapter.summaryUpdatedAt) : null,
+    summaryContentVersion: chapter.summaryContentVersion ?? null,
     ...(chapter.structuredInfo !== undefined && chapter.structuredInfo !== null
       ? { structuredInfo: chapter.structuredInfo as unknown as Prisma.InputJsonValue }
       : {}),
@@ -110,6 +111,7 @@ export async function upsertChapterInPostgres(
         summary: row.summary,
         summarySource: row.summarySource,
         summaryUpdatedAt: row.summaryUpdatedAt,
+        summaryContentVersion: row.summaryContentVersion,
         structuredInfo: row.structuredInfo,
         updatedAt: row.updatedAt,
         isLocked: row.isLocked,
@@ -298,6 +300,7 @@ export async function loadWorkspaceFromPostgres(
         summary: ch.summary,
         summarySource: (ch.summarySource as 'llm' | 'fallback' | undefined) ?? undefined,
         summaryUpdatedAt: ch.summaryUpdatedAt ? ch.summaryUpdatedAt.toISOString() : undefined,
+        ...(ch.summaryContentVersion ? { summaryContentVersion: ch.summaryContentVersion } : {}),
         structuredInfo:
           ch.structuredInfo &&
           typeof ch.structuredInfo === 'object' &&

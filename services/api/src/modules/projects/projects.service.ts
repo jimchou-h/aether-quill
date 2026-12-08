@@ -16,6 +16,7 @@ import {
   CHAPTER_REVIEW_RULES_MAX,
   chapterSummaryFingerprint,
   computeChapterReviewRulesVersion,
+  discussionContentVersion,
   formatChapterSummaryTemplate,
   parseChapterSummaryTemplate,
   emptyWritingStyleGuide,
@@ -396,6 +397,8 @@ export interface ChapterRecord {
   summary: string;
   summarySource?: ChapterSummarySource;
   summaryUpdatedAt?: Date;
+  /** 保存摘要时记录的正文版本（contentHash 优先），用于判断摘要是否基于当前正文。 */
+  summaryContentVersion?: string;
   updatedAt: Date;
   /** 用于知识库标题匹配的结构化解析结果（AQ-124+） */
   structuredInfo?: ChapterStructuredInfoPersisted;
@@ -1452,6 +1455,26 @@ export class ProjectsService implements OnModuleInit {
     return { renumberedCount: oldToNew.size };
   }
 
+  /** 旧数据缺少依据版本时，只有来源或时间戳能确认摘要基于当前正文才可补齐。 */
+  private canConfirmLegacySummary(chapter: {
+    summary?: string;
+    summarySource?: string;
+    summaryUpdatedAt?: Date | string;
+    updatedAt?: Date | string;
+  }): boolean {
+    if (!chapter.summary?.trim()) {
+      return false;
+    }
+    if (chapter.summarySource === 'fallback') {
+      return true;
+    }
+    const summaryAt = chapter.summaryUpdatedAt
+      ? new Date(chapter.summaryUpdatedAt).getTime()
+      : Number.NaN;
+    const contentAt = chapter.updatedAt ? new Date(chapter.updatedAt).getTime() : Number.NaN;
+    return Number.isFinite(summaryAt) && Number.isFinite(contentAt) && summaryAt >= contentAt;
+  }
+
   async upsertChapter(
     projectId: string,
     payload: { chapterNo: number; title: string; content: string },
@@ -1490,6 +1513,15 @@ export class ProjectsService implements OnModuleInit {
     if (existing && !contentChanged) {
       existing.title = payload.title.trim();
       existing.contentHash = nextHash;
+      // 仅标题等非正文修改不改变摘要依据；旧数据仅在可确认摘要基于当前正文时补齐版本，
+      // 无法确认则留空，宁可降级取材也不把旧摘要升级为已确认。
+      if (
+        !existing.summaryContentVersion &&
+        existing.contentHash &&
+        this.canConfirmLegacySummary(existing)
+      ) {
+        existing.summaryContentVersion = existing.contentHash;
+      }
       existing.updatedAt = now;
       await this.persistStateAndAwaitPgSync({
         type: 'chapter',
@@ -1519,6 +1551,10 @@ export class ProjectsService implements OnModuleInit {
       existing.summary = summaryFields.summary;
       existing.summarySource = summaryFields.summarySource;
       existing.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
+      // 仅自动摘要随正文重算；保留人工/AI 摘要时版本停留在原正文。
+      if (summaryFields.summarySource === 'fallback') {
+        existing.summaryContentVersion = nextHash;
+      }
       existing.updatedAt = now;
       targetChapter = existing;
     } else {
@@ -1530,6 +1566,7 @@ export class ProjectsService implements OnModuleInit {
         summary: summaryFields.summary,
         summarySource: summaryFields.summarySource,
         summaryUpdatedAt: summaryFields.summaryUpdatedAt,
+        ...(summaryFields.summarySource === 'fallback' ? { summaryContentVersion: nextHash } : {}),
         updatedAt: now,
         isLocked: false,
       };
@@ -1664,6 +1701,8 @@ export class ProjectsService implements OnModuleInit {
     chapter.summary = summary;
     chapter.summarySource = 'manual';
     chapter.summaryUpdatedAt = updatedAt;
+    // 人工保存即确认摘要适用于当前正文（含原样重存），下次正文变更后才再次过期。
+    chapter.summaryContentVersion = discussionContentVersion(chapter);
     await this.persistStateAndAwaitPgSync({ type: 'chapter', projectId, chapterNo: normalizedNo });
     void this.indexChapterSummaryVector(projectId, chapter).catch((error) => {
       console.error(
@@ -2016,6 +2055,7 @@ export class ProjectsService implements OnModuleInit {
       summary: nextSummary,
       summarySource: 'fallback',
       summaryUpdatedAt: now,
+      summaryContentVersion: hashChapterContent(payload.content),
       updatedAt: now,
       isLocked: false,
     };
@@ -2124,6 +2164,7 @@ export class ProjectsService implements OnModuleInit {
         existing.summary = nextSummary;
         existing.summarySource = 'fallback';
         existing.summaryUpdatedAt = now;
+        existing.summaryContentVersion = hashChapterContent(chapter.content);
         existing.updatedAt = now;
         imported.push(existing);
       } else {
@@ -2135,6 +2176,7 @@ export class ProjectsService implements OnModuleInit {
           summary: nextSummary,
           summarySource: 'fallback',
           summaryUpdatedAt: now,
+          summaryContentVersion: hashChapterContent(chapter.content),
           updatedAt: now,
           isLocked: false,
         };
@@ -2282,6 +2324,14 @@ export class ProjectsService implements OnModuleInit {
       const now = new Date();
       if (chapter) {
         chapter.structuredInfo = structuredInfo;
+        // 结构化解析不改正文：仅在可确认摘要基于当前正文时补齐依据版本。
+        if (
+          !chapter.summaryContentVersion &&
+          chapter.contentHash &&
+          this.canConfirmLegacySummary(chapter)
+        ) {
+          chapter.summaryContentVersion = chapter.contentHash;
+        }
         chapter.updatedAt = now;
         delete workbenchDrafts[chapterNo];
         this.persistState();
@@ -2475,6 +2525,12 @@ export class ProjectsService implements OnModuleInit {
         chapter.summary = summaryFields.summary;
         chapter.summarySource = summaryFields.summarySource;
         chapter.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
+        if (summaryFields.summarySource === 'fallback') {
+          // 无 contentHash 的旧章按当前正文补算哈希，避免随后的 updatedAt 变更造成自我失效。
+          const contentVersion = chapter.contentHash ?? hashChapterContent(chapter.content);
+          chapter.contentHash = contentVersion;
+          chapter.summaryContentVersion = contentVersion;
+        }
         chapter.updatedAt = now;
       }
 
@@ -5177,6 +5233,12 @@ export class ProjectsService implements OnModuleInit {
     chapter.summary = summaryFields.summary;
     chapter.summarySource = summaryFields.summarySource;
     chapter.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
+    if (summaryFields.reindexSummaryVector) {
+      chapter.summaryContentVersion = discussionContentVersion({
+        contentHash: chapter.contentHash,
+        updatedAt: chapter.updatedAt,
+      });
+    }
     chapter.updatedAt = now;
     knowledge.indexVersion += 1;
 
@@ -6170,6 +6232,10 @@ export class ProjectsService implements OnModuleInit {
         chapter.summarySource = result.summarySource;
         chapter.summaryUpdatedAt = new Date();
         chapter.updatedAt = new Date();
+        chapter.summaryContentVersion = discussionContentVersion({
+          contentHash: chapter.contentHash,
+          updatedAt: chapter.updatedAt,
+        });
         if (result.summarySource === 'llm') {
           try {
             await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter);
@@ -6655,6 +6721,7 @@ export class ProjectsService implements OnModuleInit {
         contentTail: string;
         structuredMatchingText?: string;
         contentHash?: string;
+        summaryContentVersion?: string;
         updatedAt?: string;
       }
     >();
@@ -6668,6 +6735,9 @@ export class ProjectsService implements OnModuleInit {
         contentTail: sliceContentTail(chapter.content, tailK),
         structuredMatchingText: resolveStructuredMatchingTextForSync(chapter.structuredInfo ?? {}),
         contentHash: chapter.contentHash,
+        ...(chapter.summaryContentVersion
+          ? { summaryContentVersion: chapter.summaryContentVersion }
+          : {}),
         updatedAt: chapter.updatedAt.toISOString(),
       });
     }

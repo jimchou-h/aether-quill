@@ -159,6 +159,8 @@ interface ContextChapter {
   structuredMatchingText?: string;
   /** 正文版本：摘要未改但正文已改时，已采纳的旧依据必须失效 */
   contentHash?: string;
+  /** 摘要记录的依据版本：与当前正文版本一致时视为摘要基于当前正文 */
+  summaryContentVersion?: string;
   updatedAt?: string;
 }
 
@@ -1720,6 +1722,9 @@ app.post('/api/generate/draft', async (req, res) => {
       title: chapter.title,
       summary: chapter.summary,
       ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+      ...(chapter.summaryContentVersion
+        ? { summaryContentVersion: chapter.summaryContentVersion }
+        : {}),
       ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
     })),
     targetChapterNo: chapterNo,

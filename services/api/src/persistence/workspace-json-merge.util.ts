@@ -11,6 +11,7 @@ export type KnowledgeChapterMergeRecord = {
   summary?: string;
   summarySource?: string;
   summaryUpdatedAt?: Date | string;
+  summaryContentVersion?: string;
   contentHash?: string;
   structuredInfo?: unknown;
 };
