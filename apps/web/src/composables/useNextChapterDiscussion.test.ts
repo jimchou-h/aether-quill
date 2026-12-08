@@ -6,11 +6,17 @@ import {
 } from './useNextChapterDiscussion';
 
 function makeApi(options: { completed?: boolean; error?: string } = {}) {
-  const calls: Array<{ question: string; history?: unknown[]; selectedDirection?: string }> = [];
+  const calls: Array<{
+    question: string;
+    targetChapterNo: number;
+    history?: unknown[];
+    selectedDirection?: string;
+  }> = [];
   const api: NextChapterDiscussionApi = {
     async streamNextChapterDiscussion(_projectId, payload, callbacks) {
       calls.push({
         question: payload.question,
+        targetChapterNo: payload.targetChapterNo,
         history: payload.history,
         selectedDirection: payload.selectedDirection,
       });
@@ -71,6 +77,23 @@ describe('下一章讨论会话', () => {
     assert.deepEqual(
       (calls[1]?.history ?? []).map((m) => (m as { content: string }).content),
       ['选第二个，但把揭晓留到下一章', '第二个方向更稳']
+    );
+  });
+
+  it('目标章确认变更后，后续请求发往新确认的章', async () => {
+    const { api, calls } = makeApi();
+    let target = 4;
+    const chat = useNextChapterDiscussion({
+      projectId: 'p1',
+      targetChapterNo: () => target,
+      api,
+    });
+    await chat.send('先说说第 4 章的方向');
+    target = 5;
+    await chat.send('确认后继续第 5 章');
+    assert.deepEqual(
+      calls.map((call) => call.targetChapterNo),
+      [4, 5]
     );
   });
 

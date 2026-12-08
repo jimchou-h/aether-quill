@@ -519,18 +519,21 @@ export class NextChapterDiscussionService {
           : [];
       return recallDiscussionChapterEvidence({
         projectId: input.projectId,
-        chapters: chapters.map((chapter) => ({
-          chapterNo: chapter.chapterNo,
-          title: chapter.title,
-          summary: summaryText(chapter),
-          ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
-          ...(chapter.summaryContentVersion
-            ? { summaryContentVersion: chapter.summaryContentVersion }
-            : {}),
-          ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
-          ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
-          ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
-        })),
+        // 过期摘要先剔除再按章计数，避免失效旧章挤掉有效候选。
+        chapters: chapters
+          .filter((chapter) => !recallStaleNos.has(chapter.chapterNo))
+          .map((chapter) => ({
+            chapterNo: chapter.chapterNo,
+            title: chapter.title,
+            summary: summaryText(chapter),
+            ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
+            ...(chapter.summaryContentVersion
+              ? { summaryContentVersion: chapter.summaryContentVersion }
+              : {}),
+            ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
+            ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
+            ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
+          })),
         targetChapterNo: input.targetChapterNo,
         queryText: query,
         selectedDirection: directionRelevant || reuseTopic ? direction : '',
@@ -540,14 +543,7 @@ export class NextChapterDiscussionService {
       });
     };
 
-    let recall = await recallWith(queryText);
-    // 字面/语义命中同样按章剔除摘要已滞后的章，避免旧伏笔经召回进入讨论 Prompt。
-    if (recallStaleNos.size > 0) {
-      recall = {
-        ...recall,
-        chapters: recall.chapters.filter((chapter) => !recallStaleNos.has(chapter.chapterNo)),
-      };
-    }
+    const recall = await recallWith(queryText);
 
     const priorChapter = chapters.find(
       (chapter) => chapter.chapterNo === input.targetChapterNo - 1
@@ -840,15 +836,6 @@ export class NextChapterDiscussionService {
         ? input.evidenceRefs
         : ((draftState?.discussionEvidenceRefs as DiscussionEvidenceRef[] | undefined) ?? []);
     const outlineChanged = Boolean(adoptedDigest && adoptedDigest !== outlineDigest);
-    if (sourceRefs.length === 0 && !outlineChanged) {
-      return {
-        chapterNo,
-        outlineDigest,
-        discussionSources: [],
-        staleChapterNos: [],
-        reselected: false,
-      };
-    }
 
     const chapterInputs: DiscussionChapterInput[] = chapters.map((chapter) => ({
       chapterNo: chapter.chapterNo,
@@ -881,6 +868,18 @@ export class NextChapterDiscussionService {
     const refStaleNos = new Set(findStaleSummaryChapterNos(sourceRefs, chapterInputs));
     const recallStaleNos = new Set(findSummaryPredatingContentChapterNos(chapterInputs));
     const excludedNos = new Set([...refStaleNos, ...recallStaleNos]);
+
+    // 即使没有引用且大纲未改，也要把已知过期章交给生成侧降级，
+    // 防止它们从近期摘要或语义记忆回流到正文 Prompt。
+    if (sourceRefs.length === 0 && !outlineChanged) {
+      return {
+        chapterNo,
+        outlineDigest,
+        discussionSources: [],
+        staleChapterNos: [...excludedNos].sort((a, b) => a - b),
+        reselected: false,
+      };
+    }
 
     // 大纲语义变了：按最终大纲重新召回；即使草案没有旧引用也要召回新线索。
     // 重选只过滤「摘要基于旧正文」的材料：作者重新保存摘要后即可用于新版正文。

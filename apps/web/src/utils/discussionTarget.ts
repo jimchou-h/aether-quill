@@ -24,6 +24,18 @@ export function resolveDiscussionTarget(input: {
 }
 
 /**
+ * 面板打开瞬间的目标：已有锁定章沿用，不因本地章节列表滞后而临时改章；
+ * 没有锁定时才按本地待写章给出，最终以服务端确认为准。
+ */
+export function resolveProvisionalDiscussionTarget(
+  lockedTargetChapterNo: number | null,
+  chapters: DiscussionChapterRef[]
+): number {
+  const locked = Math.trunc(Number(lockedTargetChapterNo));
+  return Number.isFinite(locked) && locked > 0 ? locked : nextUnsavedChapterNo(chapters);
+}
+
+/**
  * 重开面板时以服务端目标为准：其它入口可能已保存新章，本地章节列表会滞后。
  * 服务端目标有效时直接采用，请求失败（传 null）或值无效时回退本地待写章。
  */
@@ -46,12 +58,14 @@ export function isDiscussionTargetReady(status: DiscussionTargetStatus): boolean
 }
 
 /**
- * 晚到的目标响应只在面板仍打开、请求未被作废、项目未切换时可应用；
- * 收起、切项目、重新打开都走同一判断。
+ * 晚到的目标响应只在面板仍打开、请求未被作废、账号与项目均未切换时可应用；
+ * 收起、切项目、退出登录、重新打开都走同一判断。
  */
 export function isDiscussionTargetResponseCurrent(input: {
   requestId: number;
   activeRequestId: number;
+  openedUserId: string;
+  currentUserId: string;
   openedProjectId: string;
   currentProjectId: string;
   open: boolean;
@@ -59,6 +73,7 @@ export function isDiscussionTargetResponseCurrent(input: {
   return (
     input.open &&
     input.requestId === input.activeRequestId &&
+    input.openedUserId === input.currentUserId &&
     input.openedProjectId === input.currentProjectId
   );
 }

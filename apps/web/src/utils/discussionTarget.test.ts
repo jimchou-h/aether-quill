@@ -6,6 +6,7 @@ import {
   isDiscussionTargetResponseCurrent,
   nextUnsavedChapterNo,
   resolveDiscussionTarget,
+  resolveProvisionalDiscussionTarget,
   resolveServerDiscussionTarget,
 } from './discussionTarget';
 
@@ -48,6 +49,12 @@ describe('下一章讨论目标章', () => {
     );
   });
 
+  it('重开面板先沿用已确认目标，本地章节列表滞后也不临时改章', () => {
+    const staleLocal = [{ chapterNo: 1 }, { chapterNo: 2 }, { chapterNo: 3 }];
+    assert.equal(resolveProvisionalDiscussionTarget(5, staleLocal), 5);
+    assert.equal(resolveProvisionalDiscussionTarget(null, staleLocal), 4);
+  });
+
   it('重开面板时以服务端目标为准，本地章节滞后也不会沿用已保存的章', () => {
     // 本地仍显示到第 3 章；另一入口已保存第 4 章，服务端目标为第 5 章。
     const staleLocal = [{ chapterNo: 1 }, { chapterNo: 2 }, { chapterNo: 3 }];
@@ -71,10 +78,12 @@ describe('下一章讨论目标章', () => {
     assert.equal(isDiscussionTargetReady('idle'), false);
   });
 
-  it('收起或重新打开后晚到的目标响应被丢弃，不覆盖目标锁', () => {
+  it('收起、换号或重新打开后晚到的目标响应被丢弃，不覆盖目标锁', () => {
     const base = {
       requestId: 2,
       activeRequestId: 2,
+      openedUserId: 'u1',
+      currentUserId: 'u1',
       openedProjectId: 'p1',
       currentProjectId: 'p1',
     };
@@ -89,6 +98,11 @@ describe('下一章讨论目标章', () => {
     // 切项目后旧项目的响应作废。
     assert.equal(
       isDiscussionTargetResponseCurrent({ ...base, currentProjectId: 'p2', open: true }),
+      false
+    );
+    // 退出登录或切换账号后，旧账号的响应作废。
+    assert.equal(
+      isDiscussionTargetResponseCurrent({ ...base, currentUserId: 'u2', open: true }),
       false
     );
   });

@@ -268,6 +268,118 @@ describe('讨论材料', () => {
     );
   });
 
+  it('追问遇干扰命中时，合并话题仍把原对象依据送进本轮材料', async () => {
+    const KEY_SUMMARY = [
+      '情节：沈砚在仓底收好钥匙。',
+      '人物：沈砚。',
+      '未收线：蓝铜钥匙会在落潮时开启。',
+    ].join('\n');
+    const DOOR_SUMMARY = [
+      '情节：有人打开了客栈木门。',
+      '人物：阿蘅。',
+      '未收线：木门仍未上闩。',
+    ].join('\n');
+    const { port } = makePorts({
+      getChapters: () => [
+        chapter(12, KEY_SUMMARY, '仓底正文'),
+        chapter(16, DOOR_SUMMARY, '客栈正文'),
+        chapter(119, SUMMARY_119, '回程正文'),
+      ],
+      // 单独检索「没打开」只会命中第 16 章；合并上一轮话题后必须带回第 12 章钥匙。
+      retrieveDiscussionEntryHits: async (_projectId, query) => {
+        const hits: Array<Record<string, unknown>> = [];
+        if (query.includes('打开') || query.includes('没打')) {
+          hits.push({
+            chapterNo: 16,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '木门仍未上闩',
+            fingerprint: chapterSummaryFingerprint(DOOR_SUMMARY),
+            score: 0.92,
+          });
+        }
+        if (query.includes('蓝铜') || query.includes('钥匙')) {
+          hits.push({
+            chapterNo: 12,
+            kind: 'open_thread',
+            field: 'openThreads',
+            text: '蓝铜钥匙会在落潮时开启',
+            fingerprint: chapterSummaryFingerprint(KEY_SUMMARY),
+            score: 0.8,
+          });
+        }
+        return hits as never;
+      },
+    });
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '那上一次为什么没打开',
+      targetChapterNo: 120,
+      history: [{ role: 'user', content: '我想让蓝铜钥匙派上用场' }],
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.match(prompt, /【历史线索·已写事实】[\s\S]*第12章[\s\S]*蓝铜钥匙/);
+    assert.match(prompt, /第16章/);
+  });
+
+  it('过期旧章先过滤再按章计数，不挤掉有效候选', async () => {
+    const KEY_SUMMARY = [
+      '情节：沈砚在仓底收好钥匙。',
+      '人物：沈砚。',
+      '未收线：蓝铜钥匙会在落潮时开启。',
+    ].join('\n');
+    const NEEDLE_SUMMARY = [
+      '情节：阿蘅在渡口拾到蓝铜针。',
+      '人物：阿蘅。',
+      '未收线：蓝铜针的来历未明。',
+    ].join('\n');
+    const { port } = makePorts({
+      getChapters: () => [
+        {
+          ...chapter(12, KEY_SUMMARY, '沈砚只看到门后刻痕。'),
+          contentHash: 'body-v2',
+          summaryContentVersion: 'body-v1',
+        },
+        chapter(16, NEEDLE_SUMMARY, '渡口正文'),
+        chapter(119, SUMMARY_119, '回程正文'),
+      ],
+      getChapterSummaryMemoryCount: () => 1,
+      retrieveDiscussionEntryHits: async () => [
+        {
+          chapterNo: 12,
+          kind: 'open_thread' as const,
+          field: 'openThreads' as const,
+          text: '蓝铜钥匙会在落潮时开启',
+          fingerprint: chapterSummaryFingerprint(KEY_SUMMARY),
+          score: 0.95,
+        },
+        {
+          chapterNo: 16,
+          kind: 'open_thread' as const,
+          field: 'openThreads' as const,
+          text: '蓝铜针的来历未明',
+          fingerprint: chapterSummaryFingerprint(NEEDLE_SUMMARY),
+          score: 0.8,
+        },
+      ],
+    });
+    const { gateway, captured } = makeGateway();
+    await new NextChapterDiscussionService(port, gateway).streamDiscussion({
+      projectId: 'p1',
+      userId: 'u1',
+      question: '蓝铜的东西都去哪了',
+      targetChapterNo: 120,
+      sse: fakeSse().sse,
+    });
+    const prompt = captured[0]!.prompt;
+    assert.doesNotMatch(prompt, /蓝铜钥匙会在落潮时开启/);
+    assert.match(prompt, /第16章[\s\S]*蓝铜针/);
+    assert.doesNotMatch(prompt, /【历史线索·已写事实】[\s\S]*第12章/);
+  });
+
   it('只有指代式追问才沿用上一话题，点名新话题或章号不回带旧线索', () => {
     const previousUserTurns = ['蓝铜钥匙为什么打不开门？'];
     assert.equal(
@@ -310,6 +422,14 @@ describe('讨论材料', () => {
     );
     assert.equal(
       shouldReusePreviousTopic({ question: '后来玉簪去哪了', previousUserTurns }),
+      false
+    );
+    // 姓名共用单字不构成本轮新对象，也不能反过来当成同一话题。
+    assert.equal(
+      shouldReusePreviousTopic({
+        question: '上次提到的周家仓房呢',
+        previousUserTurns: ['周鸣为什么改口'],
+      }),
       false
     );
     for (const question of [
@@ -804,6 +924,35 @@ describe('正文生成前的来源复核', () => {
       confirmedOutlineText: outline,
       evidenceRefs: [],
     });
+    assert.deepEqual(result.staleChapterNos, [1]);
+  });
+
+  it('没有采纳引用且大纲未改时，仍然把摘要滞后章交给生成侧', async () => {
+    const { port } = makePorts({
+      getChapters: () => [
+        {
+          ...chapter(1, SUMMARY_12, '第一章正文'),
+          contentHash: 'body-v2',
+          summaryContentVersion: 'body-v1',
+        },
+        chapter(3, SUMMARY_119, '第三章正文'),
+      ],
+      getWorkbenchDiscussionState: () => ({
+        outlineDigest: chapterOutlineFingerprint(outline),
+        discussionEvidenceRefs: [],
+      }),
+    });
+    const result = await new NextChapterDiscussionService(
+      port,
+      makeGateway().gateway
+    ).reconcileDraftSources({
+      projectId: 'p1',
+      userId: 'u1',
+      chapterNo: 4,
+      confirmedOutlineText: outline,
+      evidenceRefs: [],
+    });
+    assert.deepEqual(result.discussionSources, []);
     assert.deepEqual(result.staleChapterNos, [1]);
   });
 

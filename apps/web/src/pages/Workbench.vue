@@ -11,6 +11,7 @@ import {
 import RetrievalPreviewDialog from '../components/workbench/RetrievalPreviewDialog.vue';
 import { useGenerationStore } from '../stores/generation';
 import { useEditorStore } from '../stores/editor';
+import { useAuthStore } from '../stores/auth';
 import KnowledgePanel from '../components/workbench/KnowledgePanel.vue';
 import PromptConsole from '../components/workbench/PromptConsole.vue';
 import WorkbenchStepper from '../components/workbench/WorkbenchStepper.vue';
@@ -40,7 +41,7 @@ import {
   isDiscussionTargetReady,
   isDiscussionTargetResponseCurrent,
   nextUnsavedChapterNo,
-  resolveDiscussionTarget,
+  resolveProvisionalDiscussionTarget,
   resolveServerDiscussionTarget,
 } from '../utils/discussionTarget';
 import '../components/workbench/workbench-tokens.css';
@@ -51,6 +52,7 @@ const workbenchStructuredByChapter = ref<Record<string, ChapterStructuredInfo>>(
 
 const generationStore = useGenerationStore();
 const editorStore = useEditorStore();
+const auth = useAuthStore();
 
 const loading = ref(false);
 const errorMessage = ref('');
@@ -98,9 +100,10 @@ const discussionTargetChapterNo = ref<number | null>(null);
 const lastDiscussionTargetNo = ref<number | null>(null);
 /** 目标章须由服务端确认后，才允许发送、整理与采纳。 */
 const discussionTargetStatus = ref<'idle' | 'loading' | 'confirmed' | 'error'>('idle');
+const discussionTargetUserId = computed(() => auth.user?.userId ?? '');
 let discussionTargetRequestId = 0;
 
-/** 收起、切项目、重新打开共用：让在途的目标请求失效，晚到响应不得改写目标锁。 */
+/** 收起、切项目、退出登录、重新打开共用：让在途的目标请求失效，晚到响应不得改写目标锁。 */
 function invalidateDiscussionTargetRequest(): void {
   discussionTargetRequestId += 1;
   discussionTargetStatus.value = 'idle';
@@ -119,11 +122,22 @@ watch(
   { immediate: true }
 );
 
+watch(discussionTargetUserId, (next, previous) => {
+  // 仅在账号确实切换时作废；首次恢复登录用户不打断已打开的面板。
+  if (!previous || previous === next) {
+    return;
+  }
+  discussionOpen.value = false;
+  invalidateDiscussionTargetRequest();
+  lastDiscussionTargetNo.value = null;
+});
+
 function lockDiscussionTarget(): number {
-  const resolved = resolveDiscussionTarget({
-    lockedTargetChapterNo: discussionTargetChapterNo.value,
-    chapters: editorStore.chapters,
-  });
+  // 已有锁定章时不在本地重算，避免章节列表滞后把界面临时改回旧章。
+  const resolved = resolveProvisionalDiscussionTarget(
+    discussionTargetChapterNo.value,
+    editorStore.chapters
+  );
   if (discussionTargetChapterNo.value !== resolved) {
     discussionTargetChapterNo.value = resolved;
     sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
@@ -152,35 +166,24 @@ function closeDiscussion(): void {
   rememberDiscussionTarget();
 }
 
-async function toggleDiscussion(): Promise<void> {
-  if (discussionOpen.value) {
-    discussionOpen.value = false;
-    // 收起会作废在途请求；晚到响应不再改写目标锁。
-    rememberDiscussionTarget();
-    return;
-  }
-  // 先按本地待写章立即打开，作者可以马上输入；服务端确认后才开放发送。
-  const projectAtOpen = projectId.value;
+/** 服务端确认项目与目标章；成功前面板可输入，但发送、整理与采纳保持锁定。 */
+async function confirmDiscussionTarget(projectAtOpen: string, userIdAtOpen: string): Promise<void> {
   const requestId = ++discussionTargetRequestId;
-  const previous = lastDiscussionTargetNo.value;
-  const localTarget = lockDiscussionTarget();
-  discussionOpen.value = true;
   discussionTargetStatus.value = 'loading';
-  const localNotice = buildDiscussionTargetChangeNotice(previous, localTarget);
-  if (localNotice) {
-    presentInfo(localNotice);
-  }
+  const previous = lastDiscussionTargetNo.value;
   const isCurrentResponse = () =>
     isDiscussionTargetResponseCurrent({
       requestId,
       activeRequestId: discussionTargetRequestId,
+      openedUserId: userIdAtOpen,
+      currentUserId: discussionTargetUserId.value,
       openedProjectId: projectAtOpen,
       currentProjectId: projectId.value,
       open: discussionOpen.value,
     });
   try {
     const target = await apiClient.getNextChapterDiscussionTarget(projectAtOpen);
-    // 收起、切项目、重新打开后，晚到的成功响应不再应用。
+    // 收起、切项目、退出登录或重新打开后，晚到的成功响应不再应用。
     if (!isCurrentResponse()) {
       return;
     }
@@ -188,18 +191,46 @@ async function toggleDiscussion(): Promise<void> {
     if (discussionTargetChapterNo.value !== resolved) {
       discussionTargetChapterNo.value = resolved;
       sessionStorage.setItem(discussionTargetStorageKey(), String(resolved));
-      const notice = buildDiscussionTargetChangeNotice(previous, resolved);
-      if (notice && notice !== localNotice) {
-        presentInfo(notice);
-      }
     }
     discussionTargetStatus.value = 'confirmed';
+    // 仅按服务端确认的章号提示一次；本地推算不触发提示。
+    const notice = buildDiscussionTargetChangeNotice(previous, resolved);
+    if (notice) {
+      presentInfo(notice);
+    }
   } catch {
     // 失败响应也须作废判断，避免旧请求把已确认的新会话改成失败状态。
     if (isCurrentResponse()) {
       discussionTargetStatus.value = 'error';
     }
   }
+}
+
+async function retryDiscussionTarget(): Promise<void> {
+  if (!discussionOpen.value) {
+    return;
+  }
+  if (discussionTargetStatus.value === 'confirmed' || discussionTargetStatus.value === 'loading') {
+    return;
+  }
+  await confirmDiscussionTarget(projectId.value, discussionTargetUserId.value);
+}
+
+async function toggleDiscussion(): Promise<void> {
+  if (discussionOpen.value) {
+    discussionOpen.value = false;
+    // 收起会作废在途请求；晚到响应不再改写目标锁。
+    rememberDiscussionTarget();
+    return;
+  }
+  // 先按已有目标或本地待写章立即打开，作者可以马上输入；服务端确认后才开放发送。
+  const projectAtOpen = projectId.value;
+  const userIdAtOpen = discussionTargetUserId.value;
+  if (discussionTargetChapterNo.value === null) {
+    lockDiscussionTarget();
+  }
+  discussionOpen.value = true;
+  await confirmDiscussionTarget(projectAtOpen, userIdAtOpen);
 }
 
 const readinessVisible = ref(false);
@@ -878,6 +909,7 @@ onMounted(() => {
             :target-pending="!isDiscussionTargetReady(discussionTargetStatus)"
             :target-error="discussionTargetStatus === 'error'"
             @close="closeDiscussion"
+            @retry-target="retryDiscussionTarget"
             @adopt="handleAdoptDiscussion"
           />
         </aside>

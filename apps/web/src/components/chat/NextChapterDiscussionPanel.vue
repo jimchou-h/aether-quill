@@ -23,11 +23,20 @@
     <p class="next-discussion-note">
       {{
         targetError
-          ? '目标章确认失败，收起后重新打开可重试。确认前不能发送。'
+          ? '目标章确认失败。可点击重新确认，或收起后重开；确认前不能发送。'
           : targetPending
             ? '正在确认目标章…确认前可以先输入，但发送、整理和采纳会锁定。'
             : '对话按项目与目标章保存在当前浏览器。引用前文的回答会标注章号。'
       }}
+      <button
+        v-if="targetError"
+        type="button"
+        class="aq-btn aq-btn-ghost"
+        data-testid="discussion-retry-target"
+        @click="$emit('retry-target')"
+      >
+        重新确认
+      </button>
     </p>
 
     <div class="next-discussion-field aq-field-group">
@@ -36,6 +45,7 @@
         id="discussion-direction-input"
         class="aq-field-input"
         :value="direction"
+        :disabled="targetPending"
         data-testid="discussion-direction"
         placeholder="例如：第二个方向，但揭晓留到下一章"
         @input="onDirectionInput"
@@ -113,6 +123,7 @@
           :value="editableOutline"
           class="aq-field-textarea"
           rows="6"
+          :disabled="targetPending"
           data-testid="discussion-outline-input"
           @input="onOutlineInput"
         ></textarea>
@@ -155,6 +166,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   (event: 'close'): void;
+  (event: 'retry-target'): void;
   (
     event: 'adopt',
     payload: {
@@ -178,7 +190,8 @@ const chat = useNextChapterDiscussion({
   api: apiClient,
   onSnapshot: (snapshot) => {
     const userId = auth.user?.userId ?? '';
-    if (!userId || detached) {
+    // 目标章确认前不写入会话与草案字段，避免临时改动落到旧章存档。
+    if (!userId || detached || props.targetPending) {
       return;
     }
     const key = nextChapterDiscussionSessionKey(userId, props.projectId, props.targetChapterNo);
