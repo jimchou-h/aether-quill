@@ -35,6 +35,10 @@ export interface PersistedDocumentsPayload {
     personaId?: string | null;
     indexStatus: string;
     version: number;
+    indexAttemptId?: string | null;
+    indexAttemptVersion?: number | null;
+    publishedIndexAttemptId?: string | null;
+    versionedIndexing?: boolean;
     createdAt: string;
     updatedAt: string;
   }>;
@@ -85,6 +89,10 @@ export async function loadDocumentsFromPostgres(
     personaId: (d as { personaId?: string | null }).personaId ?? null,
     indexStatus: d.indexStatus as DocumentRecord['indexStatus'],
     version: d.version,
+    indexAttemptId: d.indexAttemptId,
+    indexAttemptVersion: d.indexAttemptVersion,
+    publishedIndexAttemptId: d.publishedIndexAttemptId,
+    versionedIndexing: d.versionedIndexing,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,
   }));
@@ -188,6 +196,10 @@ async function upsertDocumentGraph(
       personaId: d.personaId ?? null,
       indexStatus: d.indexStatus,
       version: d.version,
+      indexAttemptId: d.indexAttemptId ?? null,
+      indexAttemptVersion: d.indexAttemptVersion ?? null,
+      publishedIndexAttemptId: d.publishedIndexAttemptId ?? null,
+      versionedIndexing: d.versionedIndexing ?? false,
       createdAt: new Date(d.createdAt),
       updatedAt: new Date(d.updatedAt),
     },
@@ -199,6 +211,10 @@ async function upsertDocumentGraph(
       personaId: d.personaId ?? null,
       indexStatus: d.indexStatus,
       version: d.version,
+      indexAttemptId: d.indexAttemptId ?? null,
+      indexAttemptVersion: d.indexAttemptVersion ?? null,
+      publishedIndexAttemptId: d.publishedIndexAttemptId ?? null,
+      versionedIndexing: d.versionedIndexing ?? false,
       updatedAt: new Date(d.updatedAt),
     },
   });

@@ -36,7 +36,14 @@ import {
   withChatThinkingMode,
 } from '@aether-quill/model-providers';
 import { TraceRecord, GenerateRequest } from './types';
-import { consumeProviderSseStreamChunk, flushProviderSseStreamBuffer } from './provider-sse-stream';
+import {
+  consumeProviderSseStreamChunk,
+  flushProviderSseStreamBuffer,
+  type ProviderUsage,
+} from './provider-sse-stream';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { AuthorOperationUsage, type AuthorAttemptUsage } from './author-operation-usage';
 import { createUtf8StreamDecoder } from './utf8-stream-decoder';
 import { TraceStore, TraceQuery, TraceStats } from './trace-store';
 import {
@@ -176,6 +183,36 @@ const CHAPTER_SUMMARY_FIELD_LABELS: Record<keyof typeof CHAPTER_SUMMARY_FIELD_LI
 };
 
 export class GenerationService {
+  readonly authorOperationUsage = new AuthorOperationUsage();
+  private readonly authorOperationScope = new AsyncLocalStorage<{
+    projectId: string;
+    operationId: string;
+    phase: string;
+  }>();
+
+  runWithAuthorOperation<T>(
+    scope: { projectId: string; operationId: string; phase: string },
+    callback: () => T
+  ): T {
+    return this.authorOperationScope.run(scope, callback);
+  }
+
+  private recordAuthorAttempt(
+    attemptId: string,
+    model: string,
+    usage?: AuthorAttemptUsage,
+    status: 'succeeded' | 'failed' = 'failed'
+  ): void {
+    const scope = this.authorOperationScope.getStore();
+    if (scope)
+      this.authorOperationUsage.record(scope.projectId, scope.operationId, {
+        attemptId,
+        model,
+        phase: scope.phase,
+        status,
+        usage,
+      });
+  }
   private readonly traceStore = new TraceStore();
 
   buildSystemMessage(context: GenerationContext): string {
@@ -1254,6 +1291,9 @@ export class GenerationService {
         : promptOrMessages;
     const body = this.buildProviderRequestBody(messages, provider, options);
     const model = String(body.model ?? provider.model);
+    const attemptId = randomUUID();
+    let attemptUsage: AuthorAttemptUsage | undefined;
+    let succeeded = false;
 
     try {
       const response = await axios.post(provider.providerUrl, body, {
@@ -1265,6 +1305,14 @@ export class GenerationService {
       });
 
       const choice = response.data?.choices?.[0];
+      succeeded = true;
+      const rawUsage = response.data?.usage;
+      if (rawUsage)
+        attemptUsage = {
+          inputTokens: rawUsage.prompt_tokens,
+          outputTokens: rawUsage.completion_tokens,
+          cacheTokens: rawUsage.prompt_tokens_details?.cached_tokens,
+        };
       return {
         content: choice?.message?.content || '',
         finishReason: typeof choice?.finish_reason === 'string' ? choice.finish_reason : undefined,
@@ -1282,6 +1330,8 @@ export class GenerationService {
         model,
         provider: options?.provider,
       });
+    } finally {
+      this.recordAuthorAttempt(attemptId, model, attemptUsage, succeeded ? 'succeeded' : 'failed');
     }
   }
 
@@ -1293,7 +1343,14 @@ export class GenerationService {
     messages: LlmChatMessage[],
     trace: TraceRecord,
     signal?: AbortSignal,
-    extras?: { enableThinking?: boolean; stats?: ProviderStreamStats; onThinking?: () => void }
+    extras?: {
+      enableThinking?: boolean;
+      stats?: ProviderStreamStats;
+      onThinking?: () => void;
+      attemptId?: string;
+      phase?: string;
+      onUsage?: (observation: { attemptId?: string; phase?: string; usage: ProviderUsage }) => void;
+    }
   ): AsyncGenerator<string, void, unknown> {
     if (signal?.aborted) {
       return;
@@ -1319,6 +1376,8 @@ export class GenerationService {
     );
 
     let response;
+    const attemptId = randomUUID();
+    const model = String(streamBody.model ?? provider.model);
     try {
       response = await axios.post(provider.providerUrl, streamBody, {
         headers: {
@@ -1332,6 +1391,7 @@ export class GenerationService {
         ...(signal ? { signal } : {}),
       });
     } catch (error) {
+      this.recordAuthorAttempt(attemptId, model);
       if (signal?.aborted || isProviderAbortError(error)) {
         return;
       }
@@ -1339,6 +1399,7 @@ export class GenerationService {
     }
 
     if (response.status >= 400) {
+      this.recordAuthorAttempt(attemptId, model);
       const chunks: Buffer[] = [];
       for await (const chunk of response.data as NodeJS.ReadableStream) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
@@ -1374,6 +1435,7 @@ export class GenerationService {
     const onAbort = () => destroyStream();
     if (signal) {
       if (signal.aborted) {
+        this.recordAuthorAttempt(attemptId, model);
         destroyStream();
         return;
       }
@@ -1382,6 +1444,8 @@ export class GenerationService {
 
     const utf8 = createUtf8StreamDecoder();
     let lineBuffer = '';
+    let observedUsage: ProviderUsage | undefined;
+    let streamCompleted = false;
     const recordReasoning = (finishReason?: string | null) => {
       const stats = extras?.stats;
       if (!stats) return;
@@ -1402,7 +1466,9 @@ export class GenerationService {
         lineBuffer = consumed.nextBuffer;
 
         for (const event of consumed.events) {
+          if (event.usage) observedUsage = { ...observedUsage, ...event.usage };
           if (event.type === 'done') {
+            streamCompleted = true;
             if (extras?.stats) extras.stats.sawDone = true;
             return;
           }
@@ -1434,7 +1500,9 @@ export class GenerationService {
       lineBuffer += utf8.flush();
       const flushed = flushProviderSseStreamBuffer(lineBuffer);
       for (const event of flushed.events) {
+        if (event.usage) observedUsage = { ...observedUsage, ...event.usage };
         if (event.type === 'done') {
+          streamCompleted = true;
           if (extras?.stats) extras.stats.sawDone = true;
           return;
         }
@@ -1468,6 +1536,22 @@ export class GenerationService {
       throw error;
     } finally {
       signal?.removeEventListener('abort', onAbort);
+      this.recordAuthorAttempt(
+        attemptId,
+        model,
+        observedUsage && {
+          inputTokens: observedUsage.promptTokens,
+          outputTokens: observedUsage.completionTokens,
+          cacheTokens: observedUsage.cacheTokens,
+        },
+        streamCompleted && !signal?.aborted ? 'succeeded' : 'failed'
+      );
+      if (observedUsage)
+        extras?.onUsage?.({
+          attemptId: extras.attemptId,
+          phase: extras.phase,
+          usage: observedUsage,
+        });
     }
   }
 }

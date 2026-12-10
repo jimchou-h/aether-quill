@@ -21,8 +21,8 @@ post:
       - `data: {"event":"segment_start","data":"{\"segmentIndex\":N,\"totalSegments\":N}"}`
       - `data: {"event":"content","data":"...","traceId":"..."}` (multiple; includes two LF characters between non-empty generated segments)
       - `data: {"event":"content_replace","data":"..."}` (optional; full replacement after post-processing)
-      - `data: {"event":"end","traceId":"...","finalDraftText":"...","contentSafety":{...}}` (successful completion always includes the complete final draft)
-      - `data: {"event":"error","data":"...","traceId":"..."}`
+      - `data: {"event":"end","traceId":"...","finalDraftText":"...","contentSafety":{...},"operationUsage":{...}}` (successful completion always includes the complete final draft; operationUsage is optional and follows ChapterSummaryJob.operationUsage)
+      - `data: {"event":"error","data":"...","traceId":"...","operationUsage":{...}}` (operationUsage is optional)
 
     Clients append `content` without adding separators of their own. Before the first non-empty
     content of each segment after the first, the server streams two LF characters; `segment_start`

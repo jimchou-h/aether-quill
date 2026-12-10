@@ -17,6 +17,11 @@ test('章节摘要依据版本随章节持久化', () => {
     'body-v1'
   );
   assert.equal(buildChapterRow('p1', base).summaryContentVersion, null);
+  assert.equal(
+    buildChapterRow('p1', { ...base, summaryInputFingerprint: 'input-v1' }).summaryInputFingerprint,
+    'input-v1'
+  );
+  assert.equal(buildChapterRow('p1', base).summaryInputFingerprint, null);
 });
 
 test('createManyInBatches 按批次调用 createBatch', async () => {

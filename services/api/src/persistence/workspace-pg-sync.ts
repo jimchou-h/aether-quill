@@ -57,6 +57,10 @@ export function buildChapterRow(
 ): Omit<Prisma.ChapterCreateManyInput, 'id'> {
   return {
     projectId,
+    chapterHistoryId: chapter.chapterHistoryId ?? null,
+    ...(chapter.savedVersions
+      ? { savedVersions: chapter.savedVersions as unknown as Prisma.InputJsonValue }
+      : {}),
     chapterNo: chapter.chapterNo,
     title: chapter.title,
     content: chapter.content,
@@ -64,6 +68,9 @@ export function buildChapterRow(
     summarySource: chapter.summarySource ?? null,
     summaryUpdatedAt: chapter.summaryUpdatedAt ? new Date(chapter.summaryUpdatedAt) : null,
     summaryContentVersion: chapter.summaryContentVersion ?? null,
+    summaryInputFingerprint: chapter.summaryInputFingerprint ?? null,
+    summaryIndexPending: chapter.summaryIndexPending === true,
+    summaryIdentityPending: chapter.summaryIdentityPending === true,
     ...(chapter.structuredInfo !== undefined && chapter.structuredInfo !== null
       ? { structuredInfo: chapter.structuredInfo as unknown as Prisma.InputJsonValue }
       : {}),
@@ -106,12 +113,17 @@ export async function upsertChapterInPostgres(
       });
     }
     const update = {
+      chapterHistoryId: row.chapterHistoryId,
+      savedVersions: row.savedVersions,
       title: row.title,
       content: row.content,
       summary: row.summary,
       summarySource: row.summarySource,
       summaryUpdatedAt: row.summaryUpdatedAt,
       summaryContentVersion: row.summaryContentVersion,
+      summaryInputFingerprint: row.summaryInputFingerprint,
+      summaryIndexPending: row.summaryIndexPending,
+      summaryIdentityPending: row.summaryIdentityPending,
       structuredInfo: row.structuredInfo,
       updatedAt: row.updatedAt,
       isLocked: row.isLocked,
@@ -308,6 +320,14 @@ export async function loadWorkspaceFromPostgres(
     knowledge[p.id] = {
       outlineSummary: p.outlineSummary,
       chapters: p.chapters.map((ch) => ({
+        ...(ch.chapterHistoryId ? { chapterHistoryId: ch.chapterHistoryId } : {}),
+        ...(Array.isArray(ch.savedVersions)
+          ? {
+              savedVersions: ch.savedVersions as unknown as NonNullable<
+                PersistedChapter['savedVersions']
+              >,
+            }
+          : {}),
         chapterNo: ch.chapterNo,
         title: ch.title,
         content: ch.content,
@@ -315,6 +335,11 @@ export async function loadWorkspaceFromPostgres(
         summarySource: (ch.summarySource as 'llm' | 'fallback' | undefined) ?? undefined,
         summaryUpdatedAt: ch.summaryUpdatedAt ? ch.summaryUpdatedAt.toISOString() : undefined,
         ...(ch.summaryContentVersion ? { summaryContentVersion: ch.summaryContentVersion } : {}),
+        ...(ch.summaryInputFingerprint
+          ? { summaryInputFingerprint: ch.summaryInputFingerprint }
+          : {}),
+        ...(ch.summaryIndexPending ? { summaryIndexPending: true } : {}),
+        ...(ch.summaryIdentityPending ? { summaryIdentityPending: true } : {}),
         structuredInfo:
           ch.structuredInfo &&
           typeof ch.structuredInfo === 'object' &&
@@ -363,6 +388,13 @@ export async function loadWorkspaceFromPostgres(
           summary: s.summary,
           summarySource: s.summarySource === 'llm' ? 'llm' : 'fallback',
         })),
+        ...(j.operationUsage
+          ? {
+              operationUsage: j.operationUsage as unknown as NonNullable<
+                PersistedProjectState['summarizeJobs'][string][number]['operationUsage']
+              >,
+            }
+          : {}),
         createdAt: j.createdAt.toISOString(),
         completedAt: j.completedAt ? j.completedAt.toISOString() : null,
         errorMessage: j.errorMessage,
@@ -585,6 +617,9 @@ export async function syncWorkspaceToPostgres(
           processedChapters: j.processedChapters,
           chapterNosJson: j.chapterNos as Prisma.InputJsonValue,
           summariesJson: j.summaries as Prisma.InputJsonValue,
+          ...(j.operationUsage
+            ? { operationUsage: j.operationUsage as unknown as Prisma.InputJsonValue }
+            : {}),
           createdAt: new Date(j.createdAt),
           completedAt: j.completedAt ? new Date(j.completedAt) : null,
           errorMessage: j.errorMessage,

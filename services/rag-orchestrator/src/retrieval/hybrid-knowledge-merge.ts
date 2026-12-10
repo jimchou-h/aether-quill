@@ -113,8 +113,29 @@ function withSource(
 export function mergeTitleAndVectorEvidence(
   structured: StructuredKnowledgeRetrievalResult | null,
   vector: KnowledgeRetrievalResult | null,
-  quotas?: { personaTopN?: number; otherTopN?: number }
+  quotas?: { personaTopN?: number; otherTopN?: number },
+  selectedDocumentIds?: ReadonlySet<string>
 ): HybridMergeResult {
+  if (selectedDocumentIds) {
+    const allowed = (id: string) => selectedDocumentIds.has(id);
+    if (structured)
+      structured = {
+        ...structured,
+        fullDocuments: structured.fullDocuments?.filter((d) => allowed(d.documentId)),
+        chunks: structured.chunks.filter((c) => allowed(c.documentId)),
+        citations: structured.citations.filter((c) => allowed(c.sourceId)),
+        titleMatchedDocumentIds: structured.titleMatchedDocumentIds?.filter(allowed),
+        evidenceText: '',
+      };
+    if (vector)
+      vector = {
+        ...vector,
+        fullDocuments: vector.fullDocuments?.filter((d) => allowed(d.documentId)),
+        chunks: vector.chunks.filter((c) => allowed(c.documentId)),
+        citations: vector.citations.filter((c) => allowed(c.sourceId)),
+        evidenceText: '',
+      };
+  }
   const otherTopN = quotas?.otherTopN ?? TITLE_MATCHED_OTHER_DOC_TOP_N;
 
   const titleDocs = structured?.fullDocuments ?? [];

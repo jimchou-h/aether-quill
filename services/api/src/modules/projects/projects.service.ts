@@ -9,7 +9,16 @@ import {
   OnModuleInit,
   forwardRef,
 } from '@nestjs/common';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { captureChapterHistory } from './chapter-history.util';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
@@ -17,6 +26,7 @@ import {
   chapterSummaryFingerprint,
   computeChapterReviewRulesVersion,
   discussionContentVersion,
+  chapterSummaryPredatesContent,
   formatChapterSummaryTemplate,
   parseChapterSummaryTemplate,
   emptyWritingStyleGuide,
@@ -300,6 +310,23 @@ type IndexJobStatus = 'processing' | 'completed' | 'failed';
 type SummaryJobStatus = 'processing' | 'completed' | 'failed';
 type SummaryJobScope = 'single' | 'batch';
 
+// Bump whenever the orchestrator summary prompt or local validation/normalization rules change.
+const SUMMARY_INPUT_RULES_VERSION = 'chapter-summary-template-normalization-v1';
+function summaryInputFingerprint(
+  chapter: Pick<ChapterRecord, 'chapterNo' | 'title' | 'content'>
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        SUMMARY_INPUT_RULES_VERSION,
+        chapter.chapterNo,
+        chapter.title,
+        chapter.content,
+      ])
+    )
+    .digest('hex');
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -393,6 +420,14 @@ export interface ChapterPendingAction {
 }
 
 export interface ChapterRecord {
+  chapterHistoryId?: string;
+  savedVersions?: Array<{
+    id: string;
+    title: string;
+    content: string;
+    source: string;
+    createdAt: string;
+  }>;
   chapterNo: number;
   title: string;
   content: string;
@@ -402,11 +437,23 @@ export interface ChapterRecord {
   summaryUpdatedAt?: Date;
   /** 保存摘要时记录的正文版本（contentHash 优先），用于判断摘要是否基于当前正文。 */
   summaryContentVersion?: string;
+  summaryInputFingerprint?: string;
+  summaryIndexPending?: boolean;
+  summaryIdentityPending?: boolean;
   updatedAt: Date;
   /** 用于知识库标题匹配的结构化解析结果（AQ-124+） */
   structuredInfo?: ChapterStructuredInfoPersisted;
   /** AQ-396 作者锁定标记：纯标识，不限制编辑/保存/删除/AI 优化 */
   isLocked: boolean;
+}
+
+function publicChapter<T extends ChapterRecord>(
+  chapter: T
+): Omit<T, 'chapterHistoryId' | 'savedVersions'> {
+  const publicFields = { ...chapter };
+  delete publicFields.chapterHistoryId;
+  delete publicFields.savedVersions;
+  return publicFields;
 }
 
 export interface KnowledgeRecord {
@@ -439,6 +486,13 @@ export interface ChapterSummaryResult {
   reason?: string;
 }
 
+export interface AuthorOperationUsageSnapshot {
+  attempts: number;
+  input: { tokens?: number; covered: number };
+  output: { tokens?: number; covered: number };
+  cache: { tokens?: number; covered: number };
+}
+
 export interface SummaryJobRecord {
   id: string;
   projectId: string;
@@ -449,6 +503,7 @@ export interface SummaryJobRecord {
   processedChapters: number;
   chapterNos: number[];
   summaries: ChapterSummaryResult[];
+  operationUsage?: AuthorOperationUsageSnapshot;
   createdAt: Date;
   completedAt: Date | null;
   errorMessage: string | null;
@@ -564,7 +619,11 @@ export interface ChapterUpsertPayload {
   expectedEditBasis?: { title: string; contentHash: string };
 }
 
-type ChapterUpsertOptions = { postWriteMode?: 'auto' | 'defer'; createOnly?: boolean };
+type ChapterUpsertOptions = {
+  postWriteMode?: 'auto' | 'defer';
+  createOnly?: boolean;
+  historySource?: string;
+};
 
 function chapterEditConflict(chapterNo: number): ConflictException {
   return new ConflictException({
@@ -621,6 +680,7 @@ export class ProjectsService implements OnModuleInit {
   /** workspace PG 同步串行队列：全量/局部写共享，避免旧快照覆盖 */
   private readonly pgSyncQueue = createAsyncSerialQueue();
   private manualChapterQueue?: ReturnType<typeof createAsyncSerialQueue>;
+  private summaryIndexQueue?: ReturnType<typeof createAsyncSerialQueue>;
   /** 最近访问项目的用户，供无 userId 的内部 sync（如内容安全改写）注入全局生成偏好 */
   private readonly lastActingUserIdByProject = new Map<string, string>();
   /** 同一章同一时间只允许一轮 AI 验收，避免重复提交叠加模型调用 */
@@ -773,7 +833,13 @@ export class ProjectsService implements OnModuleInit {
       project,
       settings,
       personas,
-      knowledge,
+      knowledge: {
+        ...knowledge,
+        chapters: knowledge.chapters.map((chapter) => ({
+          ...chapter,
+          summaryStale: chapterSummaryPredatesContent(chapter),
+        })),
+      },
       identityRelations: this.identityRelationsStore.get(id) ?? [],
       latestIndexJob,
       latestSummaryJob,
@@ -1376,7 +1442,50 @@ export class ProjectsService implements OnModuleInit {
     if (this.migrateOrphanWorkbenchStructuredChapters(knowledge)) {
       this.persistState();
     }
-    return knowledge;
+    return { ...knowledge, chapters: knowledge.chapters.map(publicChapter) };
+  }
+
+  listChapterVersions(projectId: string, chapterNo: number, userId?: string) {
+    if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+    const chapter = this.knowledgeStore
+      .get(projectId)!
+      .chapters.find((item) => item.chapterNo === this.normalizeChapterNo(chapterNo));
+    if (!chapter) throw new NotFoundException('章节不存在');
+    return (chapter.savedVersions ?? []).map(({ id, title, source, createdAt }) => ({
+      id,
+      title,
+      source,
+      createdAt,
+    }));
+  }
+
+  getChapterVersion(projectId: string, chapterNo: number, versionId: string, userId?: string) {
+    this.listChapterVersions(projectId, chapterNo, userId);
+    const chapter = this.knowledgeStore
+      .get(projectId)!
+      .chapters.find((item) => item.chapterNo === Number(chapterNo))!;
+    const version = chapter.savedVersions?.find((item) => item.id === versionId);
+    if (!version) throw new NotFoundException('版本不存在');
+    return { ...version };
+  }
+
+  async restoreChapterVersion(
+    projectId: string,
+    chapterNo: number,
+    versionId: string,
+    expectedEditBasis: { title: string; contentHash: string },
+    userId?: string
+  ) {
+    if (!expectedEditBasis) throw new BadRequestException('缺少编辑基准');
+    const version = this.getChapterVersion(projectId, chapterNo, versionId, userId);
+    return this.upsertChapter(
+      projectId,
+      { chapterNo, title: version.title, content: version.content, expectedEditBasis },
+      userId,
+      { historySource: 'restore' }
+    );
   }
 
   async getProjectStats(projectId: string, userId?: string) {
@@ -1578,9 +1687,6 @@ export class ProjectsService implements OnModuleInit {
     userId?: string,
     options?: ChapterUpsertOptions
   ) {
-    if (payload.expectedEditBasis === undefined) {
-      return this.writeChapter(projectId, payload, userId, options);
-    }
     const queue = (this.manualChapterQueue ??= createAsyncSerialQueue());
     let saved!: Awaited<ReturnType<ProjectsService['writeChapter']>>;
     await queue.enqueue(async () => {
@@ -1633,8 +1739,9 @@ export class ProjectsService implements OnModuleInit {
         throw chapterEditConflict(chapterNo);
       }
     }
-    const expectedChapterText =
-      basis && stored ? { title: stored.title, content: stored.content } : undefined;
+    const expectedChapterText = stored
+      ? { title: stored.title, content: stored.content }
+      : undefined;
     // 手改带版本保护时先构造候选；在持久化成功以前，查询仍读到已保存版本。
     const existing = expectedChapterText && stored ? { ...stored } : stored;
     const workbenchDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
@@ -1675,6 +1782,17 @@ export class ProjectsService implements OnModuleInit {
     };
     const contentChanged = !existing || previousHash !== nextHash;
     const postWriteMode = options?.postWriteMode ?? 'defer';
+    if (existing) {
+      Object.assign(
+        existing,
+        captureChapterHistory(
+          existing,
+          { title: payload.title.trim(), content: payload.content },
+          options?.historySource ?? 'save',
+          now
+        )
+      );
+    }
 
     if (existing && !contentChanged) {
       existing.title = payload.title.trim();
@@ -1691,7 +1809,7 @@ export class ProjectsService implements OnModuleInit {
       existing.updatedAt = now;
       await persistChapter(existing);
       return {
-        ...existing,
+        ...publicChapter(existing),
         contentChanged: false,
         pendingActions: [] as ChapterPendingAction[],
       };
@@ -1722,6 +1840,16 @@ export class ProjectsService implements OnModuleInit {
       targetChapter = existing;
     } else {
       targetChapter = {
+        chapterHistoryId: randomUUID(),
+        savedVersions: [
+          {
+            id: randomUUID(),
+            title: payload.title.trim(),
+            content: payload.content,
+            source: options?.historySource ?? 'save',
+            createdAt: now.toISOString(),
+          },
+        ],
         chapterNo,
         title: payload.title.trim(),
         content: payload.content,
@@ -1744,7 +1872,22 @@ export class ProjectsService implements OnModuleInit {
       delete knowledge.workbenchStructuredByChapter[chapterNo];
     }
 
-    await persistChapter(targetChapter, includePersonas, Boolean(workbenchDraft));
+    try {
+      await persistChapter(targetChapter, includePersonas, Boolean(workbenchDraft));
+    } catch (error) {
+      if (!stored) {
+        const index = knowledge.chapters.indexOf(targetChapter);
+        if (index >= 0) knowledge.chapters.splice(index, 1);
+        if (
+          workbenchDraft &&
+          knowledge.workbenchStructuredByChapter &&
+          !knowledge.workbenchStructuredByChapter[chapterNo]
+        ) {
+          knowledge.workbenchStructuredByChapter[chapterNo] = workbenchDraft;
+        }
+      }
+      throw error;
+    }
 
     void this.indexChapterSummaryVector(projectId, targetChapter).catch((error) => {
       console.error(
@@ -1772,7 +1915,7 @@ export class ProjectsService implements OnModuleInit {
       this.relinkRelationEventsForProject(projectId);
       this.persistState();
       return {
-        ...targetChapter,
+        ...publicChapter(targetChapter),
         contentChanged: true,
         pendingActions: [] as ChapterPendingAction[],
       };
@@ -1780,7 +1923,7 @@ export class ProjectsService implements OnModuleInit {
 
     this.relinkRelationEventsForProject(projectId);
     return {
-      ...targetChapter,
+      ...publicChapter(targetChapter),
       contentChanged: true,
       pendingActions,
     };
@@ -1859,6 +2002,9 @@ export class ProjectsService implements OnModuleInit {
     const updatedAt = new Date();
     chapter.summary = summary;
     chapter.summarySource = 'manual';
+    chapter.summaryInputFingerprint = undefined;
+    chapter.summaryIndexPending = false;
+    chapter.summaryIdentityPending = false;
     chapter.summaryUpdatedAt = updatedAt;
     // 人工保存即确认摘要适用于当前正文（含原样重存），下次正文变更后才再次过期。
     chapter.summaryContentVersion = discussionContentVersion(chapter);
@@ -2031,7 +2177,7 @@ export class ProjectsService implements OnModuleInit {
       throw error;
     }
 
-    return { ...chapter };
+    return publicChapter(chapter);
   }
 
   private buildChapterPendingActions(settings: ProjectSettings): ChapterPendingAction[] {
@@ -2102,7 +2248,10 @@ export class ProjectsService implements OnModuleInit {
   async executeChapterAfterSave(
     projectId: string,
     chapterNo: number,
-    payload: { actions: Array<'persona' | 'relationEvents' | 'structuredInfo'> },
+    payload: {
+      actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
+      expectedContentHash?: string;
+    },
     userId?: string,
     onProgress?: (event: { event: string; action: string; status: string }) => void
   ) {
@@ -2118,6 +2267,17 @@ export class ProjectsService implements OnModuleInit {
       throw new NotFoundException(`未找到章节: ${chapterNo}`);
     }
 
+    const assertExpectedVersion = () => {
+      if (
+        payload.expectedContentHash !== undefined &&
+        (knowledge.chapters.find((item) => item.chapterNo === chapterNo) !== chapter ||
+          hashChapterContent(chapter.content) !== payload.expectedContentHash)
+      ) {
+        throw chapterEditConflict(chapterNo);
+      }
+    };
+    assertExpectedVersion();
+
     const selected = {
       structuredInfo: payload.actions.includes('structuredInfo'),
       persona: payload.actions.includes('persona'),
@@ -2127,6 +2287,7 @@ export class ProjectsService implements OnModuleInit {
     let allCompleted = true;
 
     if (selected.structuredInfo) {
+      assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'structuredInfo', status: 'started' });
       try {
         await this.parseChapterStructuredInfo(projectId, chapterNo, { mode: 'chapter' }, userId);
@@ -2138,6 +2299,7 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (selected.persona) {
+      assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'persona', status: 'started' });
       try {
         const sourceContent = chapter.content;
@@ -2165,6 +2327,7 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (selected.relationEvents) {
+      assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'relationEvents', status: 'started' });
       try {
         await this.generateChapterRelationEvents(projectId, chapterNo);
@@ -2251,7 +2414,7 @@ export class ProjectsService implements OnModuleInit {
     const settings = this.settingsStore.get(projectId)!;
     const pendingActions = this.buildChapterPendingActions(settings);
     return {
-      ...targetChapter,
+      ...publicChapter(targetChapter),
       contentChanged: true,
       pendingActions,
     };
@@ -2497,6 +2660,13 @@ export class ProjectsService implements OnModuleInit {
 
       const now = new Date();
       if (chapter) {
+        if (
+          body.mode === 'chapter' &&
+          (knowledge.chapters.find((item) => item.chapterNo === chapterNo) !== chapter ||
+            chapter.content !== sourceText)
+        ) {
+          throw chapterEditConflict(chapterNo);
+        }
         chapter.structuredInfo = structuredInfo;
         // 结构化解析不改正文：仅在可确认摘要基于当前正文时补齐依据版本。
         if (
@@ -2525,6 +2695,7 @@ export class ProjectsService implements OnModuleInit {
         structuredInfo,
       };
     } catch (error) {
+      if (error instanceof ConflictException) throw error;
       const message = await resolveUpstreamFailureMessage(error, '结构化信息解析失败');
       throw new BadGatewayException(message);
     }
@@ -2767,6 +2938,7 @@ export class ProjectsService implements OnModuleInit {
       throw new BadRequestException('章节正文为空，无法生成关系事件');
     }
 
+    const sourceContent = chapter.content;
     const protagonist = this.resolveActivePersona(projectId)?.name || '主角';
     const personas = this.personasStore.get(projectId)!;
     const personaNames = personas.map((item) => item.name).filter(Boolean);
@@ -2793,6 +2965,12 @@ export class ProjectsService implements OnModuleInit {
       throw new BadGatewayException(message);
     }
 
+    if (
+      knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo) !== chapter ||
+      chapter.content !== sourceContent
+    ) {
+      throw chapterEditConflict(normalizedChapterNo);
+    }
     const projectEvents = this.relationEventsStore.get(projectId)!;
     const projectPersonas = this.personasStore.get(projectId)!;
     const removedIds = softDeleteChapterRelationEvents(projectEvents, normalizedChapterNo);
@@ -3495,7 +3673,7 @@ export class ProjectsService implements OnModuleInit {
 
   async writeChapterOutlineStream(
     projectId: string,
-    payload: Partial<WriteTaskInput>,
+    payload: Partial<WriteTaskInput> & { selectedEvidenceIds?: string[] },
     userId: string | undefined,
     callbacks: {
       onStart: (event: {
@@ -3514,6 +3692,11 @@ export class ProjectsService implements OnModuleInit {
         traceId: string;
         outlineText: string;
         outlineId: string;
+        evidenceSelection?: {
+          includedIds: string[];
+          unavailableIds: string[];
+          unknownIds: string[];
+        };
         basis: {
           usedPersonaId: string | null;
           outlineUsed: boolean;
@@ -3591,6 +3774,14 @@ export class ProjectsService implements OnModuleInit {
           useSSE: true,
           systemPromptOverride: WRITE_CHAPTER_OUTLINE_SYSTEM_PROMPT,
           templateKey: WRITE_CHAPTER_OUTLINE_TEMPLATE_KEY,
+          ...(Array.isArray(payload.selectedEvidenceIds)
+            ? {
+                selectedEvidenceIds: payload.selectedEvidenceIds
+                  .filter((id): id is string => typeof id === 'string')
+                  .map((id) => id.trim())
+                  .filter(Boolean),
+              }
+            : {}),
           context: {
             task: 'write.chapter.outline',
             chapterNo: task.chapterNo,
@@ -3632,7 +3823,16 @@ export class ProjectsService implements OnModuleInit {
           if (!dataPart) {
             continue;
           }
-          let event: { event?: string; data?: string; traceId?: string };
+          let event: {
+            event?: string;
+            data?: string;
+            traceId?: string;
+            evidenceSelection?: {
+              includedIds: string[];
+              unavailableIds: string[];
+              unknownIds: string[];
+            };
+          };
           try {
             event = JSON.parse(dataPart);
           } catch {
@@ -3668,6 +3868,7 @@ export class ProjectsService implements OnModuleInit {
                   outlineText,
                   outlineId,
                   basis,
+                  evidenceSelection: event.evidenceSelection,
                 });
               } catch (error) {
                 const message =
@@ -4115,9 +4316,14 @@ export class ProjectsService implements OnModuleInit {
       onEnd: (event: {
         traceId: string;
         finalDraftText: string;
+        operationUsage?: AuthorOperationUsageSnapshot;
         contentSafety?: ReturnType<typeof toContentSafetyScanPayload>;
       }) => void;
-      onError: (message: string, recovery?: ChapterOptimizeSegmentRecovery) => void;
+      onError: (
+        message: string,
+        recovery?: ChapterOptimizeSegmentRecovery,
+        operationUsage?: AuthorOperationUsageSnapshot
+      ) => void;
       onSegmentStart?: (event: { segmentIndex: number; totalSegments: number }) => void;
       onContentReplace?: (text: string) => void;
     },
@@ -4199,6 +4405,7 @@ export class ProjectsService implements OnModuleInit {
       templateKey
     );
     const traceId = makeOptimizationId('draft');
+    let operationUsage: AuthorOperationUsageSnapshot | undefined;
     callbacks.onStart({
       traceId,
       chapterNo: normalizedChapterNo,
@@ -4226,11 +4433,14 @@ export class ProjectsService implements OnModuleInit {
           segments,
           traceId,
           chapterSummaryForRetrieval,
+          onUsage: (usage) => {
+            operationUsage = usage;
+          },
           signal,
         });
         if (!plotResult.ok) {
           if (!signal?.aborted) {
-            callbacks.onError('情节梳理失败');
+            callbacks.onError('情节梳理失败', undefined, operationUsage);
           }
           return;
         }
@@ -4313,6 +4523,10 @@ export class ProjectsService implements OnModuleInit {
         let hasStreamedContent = false;
         const draftResult = await this.generateOptimizeDraftSegment({
           projectId,
+          operationId: traceId,
+          onUsage: (usage) => {
+            operationUsage = usage;
+          },
           prompt,
           chapterNo: normalizedChapterNo,
           planId: payload.planId,
@@ -4347,7 +4561,9 @@ export class ProjectsService implements OnModuleInit {
         });
         if (!draftResult.ok) {
           callbacks.onError(
-            draftResult.errorMessage || `第 ${i + 1}/${segments.length} 段正文生成失败`
+            draftResult.errorMessage || `第 ${i + 1}/${segments.length} 段正文生成失败`,
+            undefined,
+            operationUsage
           );
           return;
         }
@@ -4389,6 +4605,10 @@ export class ProjectsService implements OnModuleInit {
       const promptBasisChars = sourceText ? sourceText.length : chapter.content.length;
       const draftResult = await this.generateOptimizeDraftSegment({
         projectId,
+        operationId: traceId,
+        onUsage: (usage) => {
+          operationUsage = usage;
+        },
         prompt: userPrompt,
         chapterNo: normalizedChapterNo,
         planId: payload.planId,
@@ -4408,7 +4628,11 @@ export class ProjectsService implements OnModuleInit {
         writingStyleGuide: frozenWritingStyleGuide,
       });
       if (!draftResult.ok) {
-        callbacks.onError(draftResult.errorMessage || '优化正文生成失败');
+        callbacks.onError(
+          draftResult.errorMessage || '优化正文生成失败',
+          undefined,
+          operationUsage
+        );
         return;
       }
       draftParts.push(draftResult.segmentText);
@@ -4419,7 +4643,7 @@ export class ProjectsService implements OnModuleInit {
     const qualityCheck = validateMergedChapterDraft({ mergedDraft });
 
     if (!qualityCheck.passed) {
-      callbacks.onError(qualityCheck.failures.join('；'));
+      callbacks.onError(qualityCheck.failures.join('；'), undefined, operationUsage);
       return;
     }
 
@@ -4442,11 +4666,18 @@ export class ProjectsService implements OnModuleInit {
           stage: progress.stage,
           message: progress.message,
         });
+      },
+      (usage) => {
+        operationUsage = usage;
       }
     );
 
     if (safety.blocked) {
-      callbacks.onError(formatContentSafetyBlockMessage(safety.blockReason, safety.hits));
+      callbacks.onError(
+        formatContentSafetyBlockMessage(safety.blockReason, safety.hits),
+        undefined,
+        operationUsage
+      );
       return;
     }
 
@@ -4458,6 +4689,7 @@ export class ProjectsService implements OnModuleInit {
     callbacks.onEnd({
       traceId,
       finalDraftText,
+      operationUsage,
       contentSafety: toContentSafetyScanPayload(safety),
     });
   }
@@ -5352,10 +5584,11 @@ export class ProjectsService implements OnModuleInit {
 
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
-    if (!chapter) {
+    const storedChapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!storedChapter) {
       throw new NotFoundException(`未找到第${normalizedChapterNo}章`);
     }
+    const chapter = { ...storedChapter };
 
     const draftText = typeof payload.draftText === 'string' ? payload.draftText.trim() : '';
     assertDraftText(draftText);
@@ -5408,6 +5641,15 @@ export class ProjectsService implements OnModuleInit {
     const includePersonas =
       previousHash !== nextHash &&
       this.bindLegacyPersonaSnapshots(projectId, normalizedChapterNo, previousHash);
+    Object.assign(
+      chapter,
+      captureChapterHistory(
+        chapter,
+        { title: chapter.title, content: safeDraftText },
+        'optimization',
+        now
+      )
+    );
     chapter.content = safeDraftText;
     chapter.contentHash = nextHash;
     chapter.summary = summaryFields.summary;
@@ -5420,15 +5662,22 @@ export class ProjectsService implements OnModuleInit {
       });
     }
     chapter.updatedAt = now;
+    const expectedChapterText = { title: storedChapter.title, content: storedChapter.content };
+    try {
+      await this.persistStateAndAwaitPgSync({
+        type: 'chapter',
+        projectId,
+        chapterNo: normalizedChapterNo,
+        stagedChapter: chapter,
+        expectedChapterText,
+        ...(includePersonas ? { includePersonas } : {}),
+      });
+    } catch (error) {
+      if (error instanceof ChapterEditConflictError) throw chapterEditConflict(normalizedChapterNo);
+      throw error;
+    }
+    Object.assign(storedChapter, chapter);
     knowledge.indexVersion += 1;
-
-    // 先落章节正文，再更新人物快照，避免人物状态锚定到未保存的版本。
-    await this.persistStateAndAwaitPgSync({
-      type: 'chapter',
-      projectId,
-      chapterNo: normalizedChapterNo,
-      ...(includePersonas ? { includePersonas } : {}),
-    });
 
     const settingsForApply = this.settingsStore.get(projectId)!;
     if (settingsForApply.updatePersonaOnSave !== false) {
@@ -5615,7 +5864,17 @@ export class ProjectsService implements OnModuleInit {
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
-    writeFileSync(this.storagePath, JSON.stringify(payload, null, 2), 'utf8');
+    const tempPath = `${this.storagePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tempPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', flag: 'wx' });
+      renameSync(tempPath, this.storagePath);
+    } finally {
+      try {
+        if (existsSync(tempPath)) unlinkSync(tempPath);
+      } catch {
+        // Preserve the original write or rename error.
+      }
+    }
   }
 
   private persistState() {
@@ -6372,6 +6631,12 @@ export class ProjectsService implements OnModuleInit {
       processedChapters: 0,
       chapterNos,
       summaries: [],
+      operationUsage: {
+        attempts: 0,
+        input: { tokens: 0, covered: 0 },
+        output: { tokens: 0, covered: 0 },
+        cache: { tokens: 0, covered: 0 },
+      },
       createdAt: new Date(),
       completedAt: null,
       errorMessage: null,
@@ -6394,10 +6659,24 @@ export class ProjectsService implements OnModuleInit {
     }
   ) {
     const knowledge = this.knowledgeStore.get(projectId)!;
+    let updatedAny = false;
 
     try {
       for (let i = 0; i < chapters.length; i++) {
-        let chapter = chapters[i]!;
+        const chapterNo = chapters[i]!.chapterNo;
+        let chapter = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+        if (!chapter) {
+          job.summaries.push({
+            chapterNo,
+            summary: '',
+            summarySource: 'fallback',
+            skipped: true,
+            reason: '章节已不存在',
+          });
+          job.processedChapters += 1;
+          continue;
+        }
+        const preparedChapter = chapter;
         const isManual = chapter.summarySource === 'manual';
         const versionBefore = chapterSummaryFingerprint(chapter.summary ?? '');
         const updatedAtBefore = chapter.updatedAt.getTime();
@@ -6424,13 +6703,76 @@ export class ProjectsService implements OnModuleInit {
             continue;
           }
         }
-        const result = await this.summarizeChapterContent(chapter);
+        const inputFingerprint = summaryInputFingerprint(chapter);
+        const summaryBasis = () =>
+          JSON.stringify([
+            summaryInputFingerprint(preparedChapter),
+            preparedChapter.summaryInputFingerprint,
+            preparedChapter.summary,
+            preparedChapter.summarySource,
+            preparedChapter.summaryUpdatedAt?.getTime(),
+          ]);
+        let expectedBasis = summaryBasis();
+        const isCurrentBasis = () =>
+          this.knowledgeStore.get(projectId)?.chapters.includes(preparedChapter) === true &&
+          summaryBasis() === expectedBasis;
+        if (
+          job.scope === 'batch' &&
+          chapter.summarySource === 'llm' &&
+          chapter.summary?.trim() &&
+          validateChapterSummaryTemplate(chapter.summary).valid &&
+          chapter.summaryInputFingerprint === inputFingerprint
+        ) {
+          if (chapter.summaryIdentityPending) {
+            try {
+              await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter, {
+                throwOnRequestFailure: true,
+                isCurrent: isCurrentBasis,
+                operationId: job.id,
+                onUsage: (usage) => {
+                  job.operationUsage = usage;
+                },
+              });
+              if (isCurrentBasis()) {
+                chapter.summaryIdentityPending = false;
+                await this.persistStateAndAwaitPgSync();
+              }
+            } catch {
+              // 保留待重试状态。
+            }
+          }
+          if (chapter.summaryIndexPending) {
+            await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, {
+              throttleBefore: i > 0,
+            });
+            if (isCurrentBasis()) {
+              chapter.summaryIndexPending = false;
+              await this.persistStateAndAwaitPgSync();
+            }
+          }
+          job.summaries.push({
+            chapterNo: chapter.chapterNo,
+            summary: chapter.summary,
+            summarySource: 'llm',
+            skipped: true,
+            reason: chapter.summaryIdentityPending
+              ? '摘要已复用，身份关系抽取待重试'
+              : '摘要输入未变化，已复用',
+          });
+          job.processedChapters += 1;
+          continue;
+        }
+        const result = await this.summarizeChapterContent(chapter, projectId, job.id, (usage) => {
+          job.operationUsage = usage;
+        });
         // 必须回到权威 store 重新取章：入参 chapter 可能是调用方传入的副本。
         const current = this.knowledgeStore
           .get(projectId)
-          ?.chapters.find((item) => item.chapterNo === chapter.chapterNo);
+          ?.chapters.find((item) => item.chapterNo === chapterNo);
         const changedWhileGenerating =
           !current ||
+          current !== preparedChapter ||
+          summaryInputFingerprint(current) !== inputFingerprint ||
           chapterSummaryFingerprint(current.summary ?? '') !== versionBefore ||
           current.updatedAt.getTime() !== updatedAtBefore ||
           current.summarySource !== sourceBefore ||
@@ -6474,32 +6816,57 @@ export class ProjectsService implements OnModuleInit {
         }
         chapter.summary = result.summary;
         chapter.summarySource = result.summarySource;
+        chapter.summaryInputFingerprint =
+          result.summarySource === 'llm' ? inputFingerprint : undefined;
+        chapter.summaryIndexPending = true;
+        chapter.summaryIdentityPending = result.summarySource === 'llm';
+        updatedAny = true;
         chapter.summaryUpdatedAt = new Date();
         chapter.updatedAt = new Date();
         chapter.summaryContentVersion = discussionContentVersion({
           contentHash: chapter.contentHash,
           updatedAt: chapter.updatedAt,
         });
-        if (result.summarySource === 'llm') {
+        expectedBasis = summaryBasis();
+        await this.persistStateAndAwaitPgSync();
+        if (chapter.summaryIdentityPending) {
           try {
-            await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter);
+            await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter, {
+              throwOnRequestFailure: true,
+              isCurrent: isCurrentBasis,
+              operationId: job.id,
+              onUsage: (usage) => {
+                job.operationUsage = usage;
+              },
+            });
+            if (isCurrentBasis()) {
+              chapter.summaryIdentityPending = false;
+              await this.persistStateAndAwaitPgSync();
+            }
           } catch {
-            // 身份关系抽取失败不阻断摘要任务
+            // 留待下次批量任务重试。
           }
         }
         await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, {
           throttleBefore: i > 0,
         });
+        if (isCurrentBasis()) {
+          chapter.summaryIndexPending = false;
+          await this.persistStateAndAwaitPgSync();
+        }
         job.summaries.push({
           chapterNo: chapter.chapterNo,
           summary: result.summary,
           summarySource: result.summarySource,
+          ...(chapter.summaryIdentityPending ? { reason: '身份关系抽取待重试' } : {}),
         });
         job.processedChapters += 1;
       }
 
-      knowledge.indexVersion += 1;
-      knowledge.lastIndexedAt = new Date();
+      if (updatedAny) {
+        knowledge.indexVersion += 1;
+        knowledge.lastIndexedAt = new Date();
+      }
       job.status = 'completed';
       job.completedAt = new Date();
     } catch (error) {
@@ -6547,11 +6914,35 @@ export class ProjectsService implements OnModuleInit {
     if (!summary) {
       return;
     }
-    await axios.post(
-      `${this.getRagOrchestratorUrl()}/api/projects/${projectId}/chapters/${chapter.chapterNo}/index-summary`,
-      { title: chapter.title, summary },
-      { timeout: 30000 }
-    );
+    const title = chapter.title;
+    const chapterNo = chapter.chapterNo;
+    const basis = JSON.stringify([
+      summaryInputFingerprint(chapter),
+      chapter.summary,
+      chapter.summarySource,
+      chapter.summaryUpdatedAt?.getTime(),
+    ]);
+    const queue = (this.summaryIndexQueue ??= createAsyncSerialQueue());
+    await queue.enqueue(async () => {
+      const current = this.knowledgeStore
+        .get(projectId)
+        ?.chapters.find((item) => item.chapterNo === chapterNo);
+      if (
+        current !== chapter ||
+        JSON.stringify([
+          summaryInputFingerprint(current),
+          current.summary,
+          current.summarySource,
+          current.summaryUpdatedAt?.getTime(),
+        ]) !== basis
+      )
+        return;
+      await axios.post(
+        `${this.getRagOrchestratorUrl()}/api/projects/${projectId}/chapters/${chapterNo}/index-summary`,
+        { title, summary },
+        { timeout: 30000 }
+      );
+    });
   }
 
   /** 批量写入向量库时限速 + 可重试（单章保存仍走 indexChapterSummaryVector） */
@@ -6586,7 +6977,13 @@ export class ProjectsService implements OnModuleInit {
 
   private async extractAndMergeIdentityRelationsFromChapter(
     projectId: string,
-    chapter: ChapterRecord
+    chapter: ChapterRecord,
+    options?: {
+      throwOnRequestFailure?: boolean;
+      isCurrent?: () => boolean;
+      operationId?: string;
+      onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
+    }
   ): Promise<void> {
     if (!chapter.content.trim()) {
       return;
@@ -6600,24 +6997,37 @@ export class ProjectsService implements OnModuleInit {
 
     let candidates;
     try {
-      const response = await axios.post<{ relations?: unknown }>(
+      const response = await axios.post<{
+        relations?: unknown;
+        operationUsage?: AuthorOperationUsageSnapshot;
+      }>(
         `${this.getRagOrchestratorUrl()}/api/extract/identity-relations`,
         {
           chapterNo: chapter.chapterNo,
           title: chapter.title,
           content: chapter.content,
           personaNames,
+          projectId,
+          operationId: options?.operationId,
+          phase: 'identity-relations',
         },
         { timeout: 120000 }
       );
+      if (response.data?.operationUsage) options?.onUsage?.(response.data.operationUsage);
       candidates = parseExtractedIdentityRelationCandidates(
         response.data?.relations ?? response.data
       );
-    } catch {
+    } catch (error) {
+      if (
+        axios.isAxiosError<{ operationUsage?: AuthorOperationUsageSnapshot }>(error) &&
+        error.response?.data?.operationUsage
+      )
+        options?.onUsage?.(error.response.data.operationUsage);
+      if (options?.throwOnRequestFailure) throw error;
       return;
     }
 
-    if (candidates.length === 0) {
+    if (candidates.length === 0 || (options?.isCurrent && !options.isCurrent())) {
       return;
     }
 
@@ -6638,7 +7048,12 @@ export class ProjectsService implements OnModuleInit {
     this.persistState();
   }
 
-  private async summarizeChapterContent(chapter: ChapterRecord): Promise<ChapterSummaryResult> {
+  private async summarizeChapterContent(
+    chapter: ChapterRecord,
+    projectId: string,
+    operationId: string,
+    onUsage: (usage: AuthorOperationUsageSnapshot) => void
+  ): Promise<ChapterSummaryResult> {
     const preserveExisting = (reason: string): ChapterSummaryResult => ({
       chapterNo: chapter.chapterNo,
       summary: chapter.summary ?? '',
@@ -6648,16 +7063,23 @@ export class ProjectsService implements OnModuleInit {
     });
 
     const callOrchestrator = async (payload: Record<string, unknown>): Promise<string> => {
-      const response = await axios.post<{ summary?: string }>(
+      const response = await axios.post<{
+        summary?: string;
+        operationUsage?: AuthorOperationUsageSnapshot;
+      }>(
         `${this.getRagOrchestratorUrl()}/api/summarize`,
         {
           chapterNo: chapter.chapterNo,
           title: chapter.title,
           content: chapter.content,
+          projectId,
+          operationId,
+          phase: 'summary',
           ...payload,
         },
         { timeout: 90000 }
       );
+      if (response.data?.operationUsage) onUsage(response.data.operationUsage);
       return String(response.data?.summary ?? '');
     };
 
@@ -6688,7 +7110,13 @@ export class ProjectsService implements OnModuleInit {
         };
       }
       return preserveExisting('AI 摘要精简后仍不合格，更新未应用');
-    } catch {
+    } catch (error) {
+      if (
+        axios.isAxiosError<{ operationUsage?: AuthorOperationUsageSnapshot }>(error) &&
+        error.response?.data?.operationUsage
+      ) {
+        onUsage(error.response.data.operationUsage);
+      }
       if (chapter.summary?.trim()) {
         return preserveExisting('AI 摘要生成失败，原摘要已保留');
       }
@@ -7112,6 +7540,7 @@ export class ProjectsService implements OnModuleInit {
     segments: Segment[];
     traceId: string;
     chapterSummaryForRetrieval: string;
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     signal?: AbortSignal;
   }): Promise<{ ok: true; value: PlotContextResult } | { ok: false }> {
     const prompt = buildPlotContextUserPrompt({
@@ -7136,6 +7565,9 @@ export class ProjectsService implements OnModuleInit {
       try {
         const text = await this.callOrchestratorGeneratePlainText({
           projectId: input.projectId,
+          operationId: input.traceId,
+          phase: 'plot-context',
+          onUsage: input.onUsage,
           prompt,
           templateKey: CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY,
           maxTokens: CHAPTER_OPTIMIZE_MAX_MAX_TOKENS,
@@ -7192,11 +7624,14 @@ export class ProjectsService implements OnModuleInit {
 
   private async callOrchestratorGeneratePlainText(input: {
     projectId: string;
+    operationId?: string;
+    phase?: string;
     prompt: string;
     templateKey: string;
     context: Record<string, unknown>;
     maxTokens?: number;
     systemPromptOverride?: string;
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     signal?: AbortSignal;
   }): Promise<string> {
     const result = await this.callOrchestratorGeneratePlainTextDetailed(input);
@@ -7209,11 +7644,14 @@ export class ProjectsService implements OnModuleInit {
    */
   private async callOrchestratorGeneratePlainTextDetailed(input: {
     projectId: string;
+    operationId?: string;
+    phase?: string;
     prompt: string;
     templateKey: string;
     context: Record<string, unknown>;
     maxTokens?: number;
     systemPromptOverride?: string;
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     signal?: AbortSignal;
   }): Promise<{
     text: string;
@@ -7227,6 +7665,8 @@ export class ProjectsService implements OnModuleInit {
       `${this.getRagOrchestratorUrl()}/api/generate`,
       {
         projectId: input.projectId,
+        operationId: input.operationId,
+        phase: input.phase,
         prompt: input.prompt,
         useSSE: true,
         templateKey: input.templateKey,
@@ -7240,6 +7680,7 @@ export class ProjectsService implements OnModuleInit {
     const sseResult = await this.readOrchestratorGenerateSseStream(
       response.data as NodeJS.ReadableStream
     );
+    if (sseResult.operationUsage) input.onUsage?.(sseResult.operationUsage);
     if (sseResult.errorMessage) {
       throw new Error(sseResult.errorMessage);
     }
@@ -7398,6 +7839,8 @@ export class ProjectsService implements OnModuleInit {
 
   private async generateOptimizeDraftSegment(input: {
     projectId: string;
+    operationId?: string;
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     prompt: string;
     chapterNo: number;
     planId?: string;
@@ -7430,6 +7873,8 @@ export class ProjectsService implements OnModuleInit {
         `${this.getRagOrchestratorUrl()}/api/generate`,
         {
           projectId: input.projectId,
+          operationId: input.operationId,
+          phase: 'draft',
           prompt: input.prompt,
           useSSE: true,
           templateKey: input.templateKey ?? CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
@@ -7486,6 +7931,7 @@ export class ProjectsService implements OnModuleInit {
         }
       );
       const filterEnd = continuityFilter?.finish();
+      if (sseResult.operationUsage) input.onUsage?.(sseResult.operationUsage);
       if (filterEnd?.prose) {
         continuityProse += filterEnd.prose;
         if (input.streamToClient) input.onContent?.(filterEnd.prose);
@@ -7531,6 +7977,7 @@ export class ProjectsService implements OnModuleInit {
     sawEnd: boolean;
     completed: boolean;
     finishReason: string | null;
+    operationUsage?: AuthorOperationUsageSnapshot;
     errorMessage?: string;
   }> {
     return new Promise((resolve, reject) => {
@@ -7539,6 +7986,7 @@ export class ProjectsService implements OnModuleInit {
       let sawEnd = false;
       let completed = false;
       let finishReason: string | null = null;
+      let operationUsage: AuthorOperationUsageSnapshot | undefined;
       let errorMessage: string | undefined;
       let buffer = '';
       const utf8 = createUtf8StreamDecoder();
@@ -7564,6 +8012,7 @@ export class ProjectsService implements OnModuleInit {
             stage?: string;
             completed?: boolean;
             finishReason?: string | null;
+            operationUsage?: AuthorOperationUsageSnapshot;
           };
           try {
             event = JSON.parse(dataPart);
@@ -7601,10 +8050,12 @@ export class ProjectsService implements OnModuleInit {
                 typeof event.traceId === 'string' ? event.traceId : orchestratorTraceId;
               completed = event.completed === true;
               finishReason = typeof event.finishReason === 'string' ? event.finishReason : null;
+              operationUsage = event.operationUsage;
               break;
             }
             case 'error': {
               errorMessage = typeof event.data === 'string' ? event.data : '生成失败';
+              operationUsage = event.operationUsage;
               break;
             }
           }
@@ -7618,6 +8069,7 @@ export class ProjectsService implements OnModuleInit {
           sawEnd,
           completed,
           finishReason,
+          operationUsage,
           errorMessage,
         });
       });
@@ -7638,7 +8090,8 @@ export class ProjectsService implements OnModuleInit {
   private async rewriteSentenceForContentSafety(
     projectId: string,
     sentence: string,
-    traceId: string
+    traceId: string,
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void
   ): Promise<string> {
     const settings = this.settingsStore.get(projectId)!;
     const personas = this.personasStore.get(projectId)!;
@@ -7656,6 +8109,7 @@ export class ProjectsService implements OnModuleInit {
       `${this.getRagOrchestratorUrl()}/api/generate`,
       {
         projectId,
+        ...(onUsage ? { operationId: traceId, phase: 'safety-rewrite' } : {}),
         prompt: userPrompt,
         useSSE: true,
         context: {
@@ -7669,6 +8123,7 @@ export class ProjectsService implements OnModuleInit {
     const sseResult = await this.readOrchestratorGenerateSseStream(
       response.data as NodeJS.ReadableStream
     );
+    if (sseResult.operationUsage) onUsage?.(sseResult.operationUsage);
     if (sseResult.errorMessage) {
       throw new Error(sseResult.errorMessage);
     }
@@ -7684,7 +8139,8 @@ export class ProjectsService implements OnModuleInit {
     text: string,
     traceId: string,
     taskKey: string,
-    onProgress?: (payload: { stage: ContentSafetyProgressStage; message: string }) => void
+    onProgress?: (payload: { stage: ContentSafetyProgressStage; message: string }) => void,
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void
   ) {
     return runContentSafetyPipeline({
       text,
@@ -7693,7 +8149,7 @@ export class ProjectsService implements OnModuleInit {
       enabled: this.isContentSafetyEnabled(projectId),
       rules: this.buildContentSafetyRules(projectId),
       rewriteSentence: (sentence) =>
-        this.rewriteSentenceForContentSafety(projectId, sentence, traceId),
+        this.rewriteSentenceForContentSafety(projectId, sentence, traceId, onUsage),
       onProgress,
     });
   }

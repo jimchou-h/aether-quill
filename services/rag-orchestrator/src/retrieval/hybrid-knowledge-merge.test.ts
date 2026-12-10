@@ -59,6 +59,26 @@ function vectorHit(ids: string[]): KnowledgeRetrievalResult {
 }
 
 describe('mergeTitleAndVectorEvidence', () => {
+  it('limits merged evidence to explicitly selected documents', () => {
+    const structured = structuredHit(['chosen', 'excluded']);
+    const vector = vectorHit(['chosen-vector', 'excluded-vector']);
+    const merged = mergeTitleAndVectorEvidence(
+      structured,
+      vector,
+      undefined,
+      new Set(['chosen-vector'])
+    );
+    assert.deepEqual(merged.evidenceDocumentIds, ['chosen-vector']);
+    assert.ok(merged.evidenceText.includes('vec-chosen-vector'));
+    assert.ok(!merged.evidenceText.includes('excluded'));
+    assert.deepEqual(
+      merged.chunks.map((c) => c.documentId),
+      ['chosen-vector']
+    );
+    const empty = mergeTitleAndVectorEvidence(structured, vector, undefined, new Set());
+    assert.deepEqual(empty.evidenceDocumentIds, []);
+    assert.equal(empty.evidenceText, '');
+  });
   it('keeps title hits and supplements vector-only docs', () => {
     const merged = mergeTitleAndVectorEvidence(
       structuredHit(['pc-lin']),

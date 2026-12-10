@@ -1,0 +1,25 @@
+post:
+  summary: 按当前编辑基准恢复章节版本
+  security:
+    - BearerAuth: []
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+    - { name: chapterNo, in: path, required: true, schema: { type: integer } }
+    - { name: versionId, in: path, required: true, schema: { type: string } }
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [expectedEditBasis]
+          properties:
+            expectedEditBasis:
+              type: object
+              required: [title, contentHash]
+              properties:
+                title: { type: string }
+                contentHash: { type: string, pattern: '^[0-9a-f]{64}$' }
+  responses:
+    '200': { description: 恢复后的章节 }
+    '409': { description: 当前章节与编辑基准冲突 }

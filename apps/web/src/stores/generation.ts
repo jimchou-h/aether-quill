@@ -3,6 +3,7 @@ import { ref, computed } from 'vue';
 import {
   apiClient,
   type ChapterUpsertResult,
+  type EvidenceSelectionReceipt,
   type CitationItem,
   type ConsistencyNote,
   type DiscussionEvidenceRef,
@@ -50,6 +51,8 @@ export const useGenerationStore = defineStore('generation', () => {
   let workbenchScope: string | undefined;
 
   const outlineStatus = ref<OutlineStatus>('idle');
+  const outlineEvidenceSelection = ref<EvidenceSelectionReceipt>();
+  const draftEvidenceSelection = ref<EvidenceSelectionReceipt>();
   const outlineText = ref('');
   const outlineId = ref('');
   const outlineTraceId = ref('');
@@ -72,6 +75,7 @@ export const useGenerationStore = defineStore('generation', () => {
   );
 
   function resetDraft() {
+    draftEvidenceSelection.value = undefined;
     draftStreamToken += 1;
     status.value = 'idle';
     traceId.value = '';
@@ -88,6 +92,7 @@ export const useGenerationStore = defineStore('generation', () => {
   }
 
   function resetOutline() {
+    outlineEvidenceSelection.value = undefined;
     outlineStreamToken += 1;
     outlineStatus.value = 'idle';
     outlineText.value = '';
@@ -171,6 +176,7 @@ export const useGenerationStore = defineStore('generation', () => {
     targetWords?: number;
     appearingCharacters?: string[];
     selectedEventIds?: string[];
+    selectedEvidenceIds?: string[];
   };
 
   function interruptStreaming() {
@@ -216,6 +222,7 @@ export const useGenerationStore = defineStore('generation', () => {
           },
           onEnd: (result: WriteChapterOutlineResult) => {
             if (!isCurrent()) return;
+            outlineEvidenceSelection.value = result.evidenceSelection;
             outlineText.value = result.outlineText;
             outlineId.value = result.outlineId;
             outlineTraceId.value = result.traceId;
@@ -317,6 +324,7 @@ export const useGenerationStore = defineStore('generation', () => {
           },
           onEnd: (id, cites, notes, usedEvents, meta) => {
             if (!isCurrent() || status.value !== 'streaming') return;
+            draftEvidenceSelection.value = meta?.evidenceSelection;
             traceId.value = id;
             if (meta?.finalText !== undefined) {
               draftText.value = meta.finalText;
@@ -391,6 +399,7 @@ export const useGenerationStore = defineStore('generation', () => {
     accepting.value = true;
     try {
       return await apiClient.upsertChapter(projectId, {
+        writeSource: 'accepted-draft',
         chapterNo: chapterNoVal,
         title: `第${chapterNoVal}章`,
         content: draftText.value,
@@ -405,6 +414,8 @@ export const useGenerationStore = defineStore('generation', () => {
   }
 
   return {
+    outlineEvidenceSelection,
+    draftEvidenceSelection,
     status,
     traceId,
     chapterNo,

@@ -1185,6 +1185,10 @@ async function runSingleDraftPass(input: {
           outcome = draftText.value.trim() ? 'ok' : 'error';
           statusText.value =
             input.passTotal > 1 ? `${passLabel}已完成` : '优化正文已生成，请对比确认';
+          if (event.operationUsage) {
+            const usage = event.operationUsage;
+            statusText.value += `；调用 ${usage.attempts} 次，输入 ${usage.input.tokens ?? '未知'}（${usage.input.covered}/${usage.attempts}），输出 ${usage.output.tokens ?? '未知'}（${usage.output.covered}/${usage.attempts}），缓存 ${usage.cache.tokens ?? '未知'}（${usage.cache.covered}/${usage.attempts}）`;
+          }
           if (outcome === 'error') {
             errorMessage.value = '未收到有效响应';
             failAiTaskProgress(aiTaskProgress, errorMessage.value);
@@ -1192,8 +1196,11 @@ async function runSingleDraftPass(input: {
             completeAiTaskProgress(aiTaskProgress, '优化正文已生成，请对比确认');
           }
         },
-        onError: (messageText) => {
+        onError: (messageText, usage) => {
           errorMessage.value = messageText;
+          if (usage) {
+            statusText.value = `调用 ${usage.attempts} 次，输入 ${usage.input.tokens ?? '未知'}（${usage.input.covered}/${usage.attempts}），输出 ${usage.output.tokens ?? '未知'}（${usage.output.covered}/${usage.attempts}），缓存 ${usage.cache.tokens ?? '未知'}（${usage.cache.covered}/${usage.attempts}）`;
+          }
           outcome = 'error';
           failAiTaskProgress(aiTaskProgress, messageText);
         },

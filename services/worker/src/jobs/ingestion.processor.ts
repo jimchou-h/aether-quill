@@ -46,13 +46,22 @@ export class IngestionProcessor {
 
   async processDocument(
     documentId: string,
-    onProgress?: (progress: number) => void
+    onProgress?: (progress: number) => void,
+    expectedVersion?: number,
+    expectedAttemptId?: string
   ): Promise<ChunkResult> {
     const docResponse = await axios.get(`${this.apiBaseUrl}/api/documents/${documentId}`);
     const doc = docResponse.data?.data ?? docResponse.data;
 
     const projectId: string = doc.projectId || '';
-    const documentVersion: number = Number(doc.version) || 1;
+    const documentVersion: number = expectedVersion ?? (Number(doc.version) || 1);
+    if (expectedAttemptId !== undefined) {
+      if (doc.indexAttemptId !== expectedAttemptId || doc.indexAttemptVersion !== expectedVersion) {
+        throw new Error('Document indexing attempt is obsolete');
+      }
+    } else if (doc.versionedIndexing) {
+      throw new Error('Legacy indexing job is obsolete');
+    }
     const documentTitle: string = doc.title || '';
 
     const content: string = doc.content || '';

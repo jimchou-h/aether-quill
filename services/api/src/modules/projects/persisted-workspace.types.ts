@@ -127,6 +127,14 @@ export interface PersistedProjectState {
     {
       outlineSummary: string;
       chapters: Array<{
+        chapterHistoryId?: string;
+        savedVersions?: Array<{
+          id: string;
+          title: string;
+          content: string;
+          source: string;
+          createdAt: string;
+        }>;
         chapterNo: number;
         title: string;
         content: string;
@@ -135,6 +143,9 @@ export interface PersistedProjectState {
         summarySource?: string;
         summaryUpdatedAt?: string;
         summaryContentVersion?: string;
+        summaryInputFingerprint?: string;
+        summaryIndexPending?: boolean;
+        summaryIdentityPending?: boolean;
         structuredInfo?: ChapterStructuredInfoPersisted;
         updatedAt: string;
         /** AQ-396 锁定标记；旧数据缺字段时按 false 恢复 */
@@ -176,6 +187,12 @@ export interface PersistedProjectState {
         summary: string;
         summarySource: string;
       }>;
+      operationUsage?: {
+        attempts: number;
+        input: { tokens?: number; covered: number };
+        output: { tokens?: number; covered: number };
+        cache: { tokens?: number; covered: number };
+      };
       createdAt: string;
       completedAt: string | null;
       errorMessage: string | null;

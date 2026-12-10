@@ -93,6 +93,7 @@ export type NarrativeContextBuildInput = {
   /** 默认 true。按场成稿关掉：角色卡已在检索证据，叙事只留快照。 */
   includeAppearingStaticCards?: boolean;
   evidenceDocumentIds?: string[];
+  selectedEvidenceIds?: ReadonlySet<string>;
   /** 事件卡跨章记忆（开关打开时才应传入） */
   eventCards?: ContextEventCard[];
   eventCardMemoryEnabled?: boolean;
@@ -200,7 +201,14 @@ export async function buildNarrativeContextText(
     currentChapterNo ?? 0,
     input.includePriorChapterTail === false ? 0 : tailChars
   );
-  if (currentChapterNo && currentChapterNo > 1 && !priorTail.skipped && priorTail.text) {
+  if (
+    currentChapterNo &&
+    currentChapterNo > 1 &&
+    !priorTail.skipped &&
+    priorTail.text &&
+    (!input.selectedEvidenceIds ||
+      input.selectedEvidenceIds.has(`prior_tail:${priorTail.chapterNo ?? currentChapterNo - 1}`))
+  ) {
     sections.push(`【前章衔接】\n${priorTail.text}`);
   } else if (currentChapterNo && currentChapterNo > 1 && tailChars > 0) {
     priorTail = { ...priorTail, skipped: true };
@@ -229,7 +237,10 @@ export async function buildNarrativeContextText(
     appearingNames.length > 0
       ? buildAppearingPersonaInjection({
           appearingNames,
-          personas: input.personas ?? [],
+          personas:
+            !input.selectedEvidenceIds || input.selectedEvidenceIds.has('persona_snapshots:all')
+              ? (input.personas ?? [])
+              : [],
           knowledgeDocuments: input.knowledgeDocuments ?? [],
           currentChapterNo,
           chapterContentHashes,
@@ -241,7 +252,10 @@ export async function buildNarrativeContextText(
 
   // §2 人物快照：无出场合并块时注入已发布人物快照；有合并块则快照已含在块内
   let snapshotSection = { text: '', injectedCount: 0, asOfChapterNo: null as number | null };
-  if (!appearingInjection.text) {
+  if (
+    !appearingInjection.text &&
+    (!input.selectedEvidenceIds || input.selectedEvidenceIds.has('persona_snapshots:all'))
+  ) {
     snapshotSection = buildPersonaSnapshotSection({
       personas: input.personas ?? [],
       currentChapterNo,
@@ -272,7 +286,12 @@ export async function buildNarrativeContextText(
         currentChapterNo,
         maxCount: clampChapterSummaryPromptCount(input.chapterSummaryPromptCount),
         excerptMaxChars: excerptMax,
-      }).filter((chapter) => !discussionNos.has(chapter.chapterNo))
+      }).filter(
+        (chapter) =>
+          !discussionNos.has(chapter.chapterNo) &&
+          (!input.selectedEvidenceIds ||
+            input.selectedEvidenceIds.has(`recent:${chapter.chapterNo}`))
+      )
     : [];
   for (const ch of prior) {
     if (ch.usedExcerptFallback) {
@@ -299,11 +318,16 @@ export async function buildNarrativeContextText(
       chapters: input.chapters,
     });
     if (memoryQuery) {
-      const memory = await retrieveMemoryChapterSummaries(input.projectId, memoryQuery, {
-        currentChapterNo,
-        maxCount: memoryMax,
-        excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos, ...staleNos],
-      });
+      const memory = (
+        await retrieveMemoryChapterSummaries(input.projectId, memoryQuery, {
+          currentChapterNo,
+          maxCount: memoryMax,
+          excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos, ...staleNos],
+        })
+      ).filter(
+        (chapter) =>
+          !input.selectedEvidenceIds || input.selectedEvidenceIds.has(`memory:${chapter.chapterNo}`)
+      );
       if (memory.length > 0) {
         sections.push(
           `【语义记忆章节】\n${memory
@@ -317,7 +341,12 @@ export async function buildNarrativeContextText(
   // §5 静态设定与关系备忘（预算治理）
   if (appearingInjection.text) {
     sections.push(appearingInjection.text);
-  } else if (input.personaProfile && input.personaProfile !== '未配置人物设定' && personaMax > 0) {
+  } else if (
+    (!input.selectedEvidenceIds || input.selectedEvidenceIds.has('persona_snapshots:all')) &&
+    input.personaProfile &&
+    input.personaProfile !== '未配置人物设定' &&
+    personaMax > 0
+  ) {
     sections.push(`【人物设定】\n${applyHeadCharBudget(input.personaProfile, personaMax)}`);
   }
 

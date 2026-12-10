@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import type { Server } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import axios from 'axios';
 import { VectorStore } from '../retrieval/vector-store';
@@ -13,7 +12,7 @@ test('generate endpoint applies segment anchors to final message and trace', asy
   let server: Server | undefined;
   let service: GenerationService | undefined;
   const originalCwd = process.cwd();
-  const tempCwd = mkdtempSync(join(tmpdir(), 'aq-segment-'));
+  const tempCwd = mkdtempSync(join(originalCwd, 'node_modules', '.aq-segment-'));
   const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -198,10 +197,15 @@ test('generate endpoint applies segment anchors to final message and trace', asy
     process.chdir(originalCwd);
     for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
     Object.assign(process.env, originalEnv);
-    rmSync(tempCwd, { recursive: true, force: true });
-    if (server)
-      await new Promise<void>((resolve, reject) =>
-        server!.close((error) => (error ? reject(error) : resolve()))
-      );
+    try {
+      if (server) {
+        server.closeIdleConnections();
+        await new Promise<void>((resolve, reject) =>
+          server!.close((error) => (error ? reject(error) : resolve()))
+        );
+      }
+    } finally {
+      rmSync(tempCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 });

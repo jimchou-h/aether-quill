@@ -10,6 +10,10 @@ interface QueueServiceOptions {
   apiBaseUrl: string;
 }
 
+export function isFinalIngestionAttempt(job: Pick<BullJob, 'attemptsMade' | 'opts'>): boolean {
+  return job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+}
+
 export class QueueService {
   private readonly connection: IORedis;
   private readonly ingestionQueue: Queue;
@@ -122,9 +126,14 @@ export class QueueService {
 
     if (data.targetType === 'document') {
       try {
-        const result = await this.processor.processDocument(data.targetId, (progress) => {
-          void updateProgress(progress);
-        });
+        const result = await this.processor.processDocument(
+          data.targetId,
+          (progress) => {
+            void updateProgress(progress);
+          },
+          data.version,
+          data.attemptId
+        );
 
         const language = (process.env.DEFAULT_LANGUAGE || 'zh').trim() || 'zh';
         const docType =
@@ -136,6 +145,7 @@ export class QueueService {
           documentId: result.documentId,
           documentType: docType,
           versionId: result.documentVersion,
+          attemptId: data.attemptId,
           docTitle: result.documentTitle,
           language,
           chunks: result.chunks,
@@ -143,6 +153,8 @@ export class QueueService {
 
         await axios.put(`${this.apiBaseUrl}/api/documents/${data.targetId}/index-result`, {
           status: 'completed',
+          version: data.version,
+          attemptId: data.attemptId,
           chunks: result.chunks,
         });
 
@@ -153,12 +165,15 @@ export class QueueService {
         } as Record<string, unknown>;
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : '索引失败';
-        await axios
-          .put(`${this.apiBaseUrl}/api/documents/${data.targetId}/index-result`, {
-            status: 'failed',
-            errorMessage,
-          })
-          .catch(() => undefined);
+        if (isFinalIngestionAttempt(bullJob))
+          await axios
+            .put(`${this.apiBaseUrl}/api/documents/${data.targetId}/index-result`, {
+              status: 'failed',
+              version: data.version,
+              attemptId: data.attemptId,
+              errorMessage,
+            })
+            .catch(() => undefined);
         throw error;
       }
     }

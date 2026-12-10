@@ -32,6 +32,9 @@ put:
           required:
             - actions
           properties:
+            expectedContentHash:
+              type: string
+              description: 保存时返回的正文哈希；版本不一致时发送 error 事件。
             actions:
               type: array
               minItems: 1

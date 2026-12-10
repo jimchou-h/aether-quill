@@ -3485,5 +3485,6 @@ export interface ChapterUpsertRequest {
   title: string;
   content: string;
   createOnly?: boolean;
+  writeSource?: 'accepted-draft';
   expectedEditBasis?: ChapterEditBasis;
 }

@@ -251,8 +251,15 @@ for (const pickerOpen of [false, true]) {
 test('参考章节随会话恢复，清空讨论保留选材和已保存状态', async ({ page }) => {
   test.setTimeout(60_000);
   const priorChapters = [
-    { chapterNo: 12, title: '旧仓库里藏着一封迟迟没有寄出的信', summary: '' },
-    { chapterNo: 118, title: '周鸣改口之后决定独自离开北门', summary: '周鸣临时改口。' },
+    { chapterNo: 12, title: '旧仓库里藏着一封迟迟没有寄出的信', summary: '未收线：蓝铜钥匙的来历' },
+    { chapterNo: 18, title: '钥匙', summary: '未收线：蓝铜钥匙的用途' },
+    { chapterNo: 41, title: '暗门', summary: '未收线：蓝铜钥匙的下落' },
+    {
+      chapterNo: 118,
+      title: '周鸣改口之后决定独自离开北门',
+      summary: '周鸣临时改口。',
+      summaryStale: true,
+    },
     { chapterNo: 119, title: '前章的最后一幕发生在封锁的城门下', summary: '准备走进城门。' },
   ];
   const streamSelections: number[][] = [];
@@ -326,22 +333,52 @@ test('参考章节随会话恢复，清空讨论保留选材和已保存状态',
 
   await page.goto(`/projects/${PROJECT_ID}/chapters`);
   const chapterTabs = page.getByRole('tablist', { name: '章节列表' }).getByRole('tab');
-  await expect(chapterTabs).toHaveCount(3);
+  await expect(chapterTabs).toHaveCount(5);
   await expect(chapterTabs.first()).toHaveAccessibleName(/第119章/);
   await expect(chapterTabs.first()).toHaveAttribute('aria-selected', 'true');
   await expect(chapterTabs.last()).toHaveAccessibleName(/第12章/);
+  await page.goto(`/projects/${PROJECT_ID}/chapters?chapterNo=18`);
+  await expect(chapterTabs.filter({ hasText: /第18章/ })).toHaveAttribute('aria-selected', 'true');
   await page.goto(`/projects/${PROJECT_ID}/workbench`);
   await page.getByTestId('discussion-open').click();
   const toggle = page.getByTestId('discussion-reference-toggle');
   await toggle.click();
+  await page.getByLabel('搜索范围').selectOption('foreshadow');
+  await page.getByTestId('discussion-reference-search').fill('蓝铜钥匙');
+  for (const chapterNo of [12, 18, 41]) {
+    await expect(page.getByTestId(`discussion-reference-option-${chapterNo}`)).toBeVisible();
+  }
+  await expect(page.getByRole('link', { name: '查看来源章节' })).toHaveCount(3);
+  expect(streamSelections).toEqual([]);
+  await page.getByTestId('discussion-reference-remove-119').click();
+  await page.getByTestId('discussion-reference-option-18').check();
+  await page.getByTestId('discussion-input').fill('看看这条伏笔');
+  await page.getByTestId('discussion-send').click();
+  await expect.poll(() => streamSelections.length).toBe(1);
+  expect(streamSelections[0]).toEqual([18]);
+  await expect(page.getByTestId('discussion-reference-report')).toContainText('第 18 章');
+  await page.getByTestId('discussion-clear').click();
+  await page
+    .getByRole('dialog')
+    .filter({ hasText: '清空本章讨论？' })
+    .getByRole('button', { name: '清空讨论', exact: true })
+    .click();
+  await expect(page.getByTestId('discussion-reference-report')).toHaveCount(0);
+  await page.getByTestId('discussion-reference-remove-18').click();
+  await toggle.click();
+  await page.getByLabel('搜索范围').selectOption('chapter');
+  await page.getByTestId('discussion-reference-search').fill('');
+  await page.getByTestId('discussion-reference-option-119').check();
+  streamSelections.length = 0;
   await expect(page.getByTestId('discussion-reference-option-119')).toBeChecked();
+  await expect(page.locator('#discussion-reference-picker').getByText('摘要待更新')).toBeVisible();
   await expect(
     page.locator('#discussion-reference-picker input[type="checkbox"]').first()
   ).toHaveAttribute('data-testid', 'discussion-reference-option-119');
   await page.getByRole('button', { name: '查看第 119 章摘要' }).click();
   await expect(page.getByText('准备走进城门。', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '查看第 12 章摘要' }).click();
-  await expect(page.getByText('暂无摘要，讨论会在有正文时使用摘录。')).toBeVisible();
+  await expect(page.getByText('未收线：蓝铜钥匙的来历', { exact: true })).toBeVisible();
   await toggle.click();
   await page.getByTestId('discussion-reference-remove-119').click();
   await expect(page.getByTestId('discussion-reference-empty')).toBeVisible();

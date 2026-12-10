@@ -1,6 +1,182 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 
+test('章节历史可对照并确认恢复，冲突时保留当前正文', async ({ page }) => {
+  const projectId = 'history-fixture';
+  const base = `**/api/projects/${projectId}`;
+  const hash = createHash('sha256').update('当前正文').digest('hex');
+  const chapter = {
+    chapterNo: 1,
+    title: '当前标题',
+    content: '当前正文',
+    contentHash: hash,
+    summary: '',
+    updatedAt: '2026-01-02T00:00:00Z',
+  };
+  const version = {
+    id: 'old',
+    title: '旧标题',
+    content: '昨日结尾原文',
+    source: 'save',
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+  let attempts = 0;
+  let sent: unknown;
+  await page.addInitScript(() => localStorage.setItem('token', 'history-fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`${base}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '测试' },
+          knowledge: { chapters: [chapter], outlineSummary: '' },
+          settings: {},
+          personas: [],
+        },
+      },
+    })
+  );
+  await page.route(`${base}/knowledge/chapters/1/versions`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: [
+          {
+            id: version.id,
+            title: version.title,
+            source: version.source,
+            createdAt: version.createdAt,
+          },
+        ],
+      },
+    })
+  );
+  await page.route(`${base}/knowledge/chapters/1/versions/old`, (route) =>
+    route.fulfill({ json: { code: 0, data: version } })
+  );
+  await page.route(`${base}/knowledge/chapters/1/versions/old/restore`, (route) => {
+    sent = route.request().postDataJSON();
+    attempts++;
+    if (attempts === 1)
+      return route.fulfill({ status: 409, json: { code: 1307, message: '版本冲突' } });
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          ...chapter,
+          title: version.title,
+          content: version.content,
+          contentHash: createHash('sha256').update(version.content).digest('hex'),
+          contentChanged: true,
+          pendingActions: [],
+        },
+      },
+    });
+  });
+  await page.goto(`/projects/${projectId}/chapters`);
+  await page.getByRole('tab').filter({ hasText: '当前标题' }).click();
+  await page.getByRole('button', { name: '查看章节历史' }).click();
+  const dialog = page.getByRole('dialog', { name: '第 1 章保存历史' });
+  await dialog.getByLabel('选择历史版本').selectOption('old');
+  await expect(dialog.getByLabel('历史正文（可选择并复制）')).toHaveValue('昨日结尾原文');
+  await expect(dialog.getByLabel('对照正文')).toHaveValue('当前正文');
+  await dialog.getByRole('button', { name: '恢复所选历史版本' }).click();
+  await page.getByRole('button', { name: /^恢\s*复$/ }).click();
+  await expect(dialog.getByRole('alert')).toContainText('恢复失败');
+  await expect(dialog.getByLabel('对照正文')).toHaveValue('当前正文');
+  expect(sent).toEqual({ expectedEditBasis: { title: '当前标题', contentHash: hash } });
+  await dialog.getByRole('button', { name: '恢复所选历史版本' }).click();
+  await page.getByRole('button', { name: /^恢\s*复$/ }).click();
+  await expect(dialog.getByRole('status')).toHaveText('恢复成功。');
+  await expect(dialog.getByLabel('对照正文')).toHaveValue('昨日结尾原文');
+});
+
+test('保存后处理等待期间可以继续保存另一章而不刷新工作区', async ({ page }) => {
+  const projectId = 'after-save-pending';
+  const base = `**/api/projects/${projectId}`;
+  const chapters = [1, 2].map((chapterNo) => ({
+    chapterNo,
+    title: `第${chapterNo}章`,
+    content: `正文${chapterNo}`,
+    summary: '',
+    isLocked: false,
+    updatedAt: '2026-01-01T00:00:00Z',
+  }));
+  let workspaceRequests = 0;
+  let afterSaveStarted = false;
+  let releaseAfterSave!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    releaseAfterSave = resolve;
+  });
+  await page.addInitScript(() => localStorage.setItem('token', 'after-save-fixture'));
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`${base}/workspace`, (route) => {
+    workspaceRequests++;
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '测试' },
+          knowledge: { chapters, outlineSummary: '' },
+          settings: {},
+          personas: [],
+        },
+      },
+    });
+  });
+  await page.route(`${base}/knowledge/chapters`, (route) => {
+    const request = route.request().postDataJSON();
+    const chapter = chapters.find((item) => item.chapterNo === request.chapterNo)!;
+    chapter.content = request.content;
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          ...chapter,
+          contentHash: createHash('sha256').update(chapter.content).digest('hex'),
+          contentChanged: true,
+          pendingActions:
+            request.chapterNo === 1
+              ? [{ type: 'persona', label: '更新人物', estimatedTokens: 1 }]
+              : [],
+        },
+      },
+    });
+  });
+  await page.route(`${base}/knowledge/chapters/1/after-save`, async (route) => {
+    afterSaveStarted = true;
+    await pending;
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: {"event":"done","completed":true}\n\n',
+    });
+  });
+  await page.goto(`/projects/${projectId}/chapters`);
+  await page.getByRole('tab').filter({ hasText: '第1章' }).click();
+  const baseline = workspaceRequests;
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.locator('textarea.field-textarea').last().fill('第一章新正文');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect.poll(() => afterSaveStarted).toBe(true);
+  await expect(page.locator('pre.content-text')).toHaveText('第一章新正文');
+  expect(workspaceRequests).toBe(baseline);
+  await page.getByRole('tab').filter({ hasText: '第2章' }).click();
+  await page.getByRole('button', { name: '编辑', exact: true }).click();
+  await page.locator('textarea.field-textarea').last().fill('第二章新正文');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await expect.poll(() => chapters[1].content).toBe('第二章新正文');
+  expect(workspaceRequests).toBe(baseline);
+  releaseAfterSave();
+});
+
 test('章节草稿刷新后可恢复，保存失败后保留，再带原始版本保存', async ({ page }) => {
   const projectId = 'chapter-draft-fixture';
   const base = `**/api/projects/${projectId}`;

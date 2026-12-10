@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, provide, ref } from 'vue';
+import { computed, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   apiClient,
@@ -11,6 +11,8 @@ import {
 import ChapterImportForm from '../components/chapters/ChapterImportForm.vue';
 import ChapterImportDialog from '../components/chapters/ChapterImportDialog.vue';
 import ChapterList from '../components/chapters/ChapterList.vue';
+import ChapterHistoryDialog from '../components/chapters/ChapterHistoryDialog.vue';
+const showChapterHistory = ref(false);
 import { useAuthStore } from '../stores/auth';
 import { deleteChapterDraft, type ChapterEditSubmission } from '../services/chapterDraftStorage';
 import ChapterOptimizeDialog from '../components/chapters/ChapterOptimizeDialog.vue';
@@ -94,7 +96,8 @@ provide(CHAPTER_AI_ACTIVITY_INTERRUPT_KEY, activityInterruptHandler);
 async function runChapterAfterSaveIfConfirmed(
   chapterNo: number,
   pendingActions: ChapterPendingAction[],
-  confirmAfterSave = true
+  confirmAfterSave = true,
+  expectedContentHash?: string
 ): Promise<'ran' | 'skipped' | 'declined' | 'failed'> {
   if (pendingActions.length === 0) {
     return 'skipped';
@@ -149,7 +152,7 @@ async function runChapterAfterSaveIfConfirmed(
           completed = result.completed;
         },
       },
-      { signal }
+      { signal, expectedContentHash }
     );
     if (lastError || !completed) {
       const failure = lastError || `第 ${chapterNo} 章后处理未全部完成`;
@@ -280,6 +283,20 @@ function sortByChapterNo(items: ChapterItem[]) {
   return [...items].sort((a, b) => b.chapterNo - a.chapterNo);
 }
 
+function selectRouteChapter() {
+  const raw = route.query.chapterNo;
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) return;
+  const chapterNo = Number(raw);
+  if (
+    Number.isSafeInteger(chapterNo) &&
+    chapters.value.some((chapter) => chapter.chapterNo === chapterNo)
+  ) {
+    selectedChapterNo.value = chapterNo;
+  }
+}
+
+watch(() => route.query.chapterNo, selectRouteChapter);
+
 async function loadWorkspace() {
   const scopeAtLoad = draftScope.value;
   const projectAtLoad = projectId.value;
@@ -291,6 +308,7 @@ async function loadWorkspace() {
     chapters.value = sortByChapterNo(workspace.knowledge.chapters);
     latestSummaryJob.value = workspace.latestSummaryJob;
     syncSelectedChapter();
+    selectRouteChapter();
   } catch (error) {
     if (scopeAtLoad === draftScope.value && projectAtLoad === projectId.value) {
       errorMessage.value = presentErrorFromCaught(error, '加载章节失败');
@@ -362,35 +380,41 @@ async function handleSaveChapter(payload: ChapterEditSubmission): Promise<boolea
       content,
       expectedEditBasis: { title: draft.basisTitle, contentHash },
     });
-    let cleanupFailed = false;
-    try {
-      await deleteChapterDraft(draft.id, draft.changedAt);
-      if (restoredFrom) await deleteChapterDraft(restoredFrom.id, restoredFrom.changedAt);
-    } catch {
-      cleanupFailed = true;
-    }
     if (!isCurrentScope()) return false;
-    if (result.contentChanged === false) {
-      message.value = presentSuccess(`第${payload.chapterNo}章无内容变更，已跳过自动处理`);
-    } else if (result.pendingActions && result.pendingActions.length > 0) {
-      const outcome = await runChapterAfterSaveIfConfirmed(
-        payload.chapterNo,
-        result.pendingActions
-      );
-      if (outcome === 'ran') {
-        message.value = presentSuccess(`第${payload.chapterNo}章后处理已完成`);
-      } else if (outcome === 'declined') {
-        message.value = presentSuccess(`第${payload.chapterNo}章已保存（未执行后处理）`);
-      } else {
-        message.value = presentSuccess(`第${payload.chapterNo}章已更新`);
-      }
-    } else {
-      message.value = presentSuccess(`第${payload.chapterNo}章已更新`);
-    }
-    if (!isCurrentScope()) return false;
+    chapters.value = chapters.value.map((chapter) =>
+      chapter.chapterNo === chapterNo ? result : chapter
+    );
     chapterListRef.value?.clearEditing(draft);
-    await loadWorkspace();
-    if (cleanupFailed && isCurrentScope()) errorMessage.value = '章节已保存，但本地草稿清理失败';
+    message.value = presentSuccess(
+      result.contentChanged === false
+        ? `第${chapterNo}章无内容变更，已跳过自动处理`
+        : `第${chapterNo}章已更新`
+    );
+    void (async () => {
+      try {
+        await deleteChapterDraft(draft.id, draft.changedAt);
+        if (restoredFrom) await deleteChapterDraft(restoredFrom.id, restoredFrom.changedAt);
+      } catch {
+        if (isCurrentScope()) errorMessage.value = '章节已保存，但本地草稿清理失败';
+      }
+      if (!isCurrentScope() || result.contentChanged === false || !result.pendingActions?.length)
+        return;
+      try {
+        const outcome = await runChapterAfterSaveIfConfirmed(
+          chapterNo,
+          result.pendingActions,
+          true,
+          result.contentHash
+        );
+        if (!isCurrentScope()) return;
+        if (outcome === 'ran') message.value = presentSuccess(`第${chapterNo}章后处理已完成`);
+        else if (outcome === 'declined')
+          message.value = presentSuccess(`第${chapterNo}章已保存（未执行后处理）`);
+      } catch (error) {
+        if (isCurrentScope())
+          errorMessage.value = presentErrorFromCaught(error, '章节已保存，但后处理失败');
+      }
+    })();
     return true;
   } catch (error) {
     if (isCurrentScope()) {
@@ -909,6 +933,18 @@ onUnmounted(() => {
         <div class="summary-status-inline">
           <span class="summary-status-dot" :class="summaryJobDotClass"></span>
           <span class="summary-status-text">{{ jobStatusText(latestSummaryJob) }}</span>
+          <span v-if="latestSummaryJob?.operationUsage" class="summary-status-text">
+            调用 {{ latestSummaryJob.operationUsage.attempts }} 次； 输入
+            {{ latestSummaryJob.operationUsage.input.tokens ?? '未知' }}（{{
+              latestSummaryJob.operationUsage.input.covered
+            }}/{{ latestSummaryJob.operationUsage.attempts }}）； 输出
+            {{ latestSummaryJob.operationUsage.output.tokens ?? '未知' }}（{{
+              latestSummaryJob.operationUsage.output.covered
+            }}/{{ latestSummaryJob.operationUsage.attempts }}）； 缓存
+            {{ latestSummaryJob.operationUsage.cache.tokens ?? '未知' }}（{{
+              latestSummaryJob.operationUsage.cache.covered
+            }}/{{ latestSummaryJob.operationUsage.attempts }}）
+          </span>
         </div>
         <button
           class="secondary-button"
@@ -980,6 +1016,33 @@ onUnmounted(() => {
       @interrupt="interruptPageAiActivity"
     />
 
+    <button v-if="selectedChapterNo !== null" type="button" @click="showChapterHistory = true">
+      查看章节历史
+    </button>
+    <ChapterHistoryDialog
+      v-if="
+        showChapterHistory &&
+        selectedChapterNo !== null &&
+        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)
+      "
+      :project-id="projectId"
+      :chapter-no="selectedChapterNo"
+      :current-title="
+        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.title ?? ''
+      "
+      :current-content="
+        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.content ?? ''
+      "
+      :current-hash="
+        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.contentHash
+      "
+      @close="showChapterHistory = false"
+      @restored="
+        chapters = chapters.map((chapter) =>
+          chapter.chapterNo === $event.chapterNo ? $event : chapter
+        )
+      "
+    />
     <ChapterList
       ref="chapterListRef"
       :draft-scope="draftScope"

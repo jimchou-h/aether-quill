@@ -7,7 +7,10 @@ export class DocumentsController {
 
   @Get('api/projects/:projectId/documents')
   findAll(@Param('projectId') projectId: string) {
-    return this.documentsService.findAll(projectId);
+    return this.documentsService.findAll(projectId).map((doc) => ({
+      ...doc,
+      publishedIndexAttemptId: doc.publishedIndexAttemptId ?? null,
+    }));
   }
 
   @Post('api/projects/:projectId/documents')
@@ -54,6 +57,8 @@ export class DocumentsController {
     @Body()
     payload: {
       status: 'completed' | 'failed';
+      version?: number;
+      attemptId?: string;
       chunks?: Array<{
         id: string;
         content: string;

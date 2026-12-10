@@ -88,6 +88,26 @@ test('extractProviderChatText flattens text parts', () => {
   assert.equal(extractProviderChatText({ text: '夜风' }), '夜风');
 });
 
+test('preserves usage on empty choices and finish frames without inventing missing counts', () => {
+  assert.deepEqual(
+    parseProviderSseLine('data: {"choices":[],"usage":{"prompt_tokens":0,"total_tokens":4}}'),
+    {
+      type: 'skip',
+      usage: { promptTokens: 0, totalTokens: 4 },
+    }
+  );
+  assert.deepEqual(
+    parseProviderSseLine(
+      'data: {"choices":[{"finish_reason":"stop"}],"usage":{"completion_tokens":4}}'
+    ),
+    {
+      type: 'skip',
+      finishReason: 'stop',
+      usage: { completionTokens: 4 },
+    }
+  );
+});
+
 test('parseProviderSseLine reports malformed only for invalid complete lines', () => {
   const result = parseProviderSseLine('data: {not-json');
   assert.equal(result.type, 'malformed');

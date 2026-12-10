@@ -12,6 +12,10 @@ export interface DocumentRecord {
   personaId?: string | null;
   indexStatus: IndexStatus;
   version: number;
+  indexAttemptId?: string | null;
+  indexAttemptVersion?: number | null;
+  publishedIndexAttemptId?: string | null;
+  versionedIndexing?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -45,6 +49,8 @@ export interface IndexedChunkInput {
 
 export interface CommitIndexResultInput {
   status: 'completed' | 'failed';
+  version?: number;
+  attemptId?: string;
   chunks?: IndexedChunkInput[];
   errorMessage?: string;
 }

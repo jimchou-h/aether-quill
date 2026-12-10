@@ -85,9 +85,18 @@ type WriteTaskPayload = {
   targetWords?: number;
   appearingCharacters: string[];
   selectedEventIds: string[];
+  selectedEvidenceIds?: string[];
 };
 
 const pendingGenerateTask = ref<WriteTaskPayload | null>(null);
+let pendingPreviewProjectId = '';
+let previewRequestVersion = 0;
+const confirmedEvidence = new Map<string, string[]>();
+function evidenceKey(project: string, intent: 'outline' | 'draft', task: WriteTaskPayload) {
+  const fields = { ...task };
+  delete fields.selectedEvidenceIds;
+  return JSON.stringify([project, intent, fields]);
+}
 const lastWriteTask = ref<WriteTaskPayload | null>(null);
 const taskScope = computed(() => JSON.stringify([auth.user?.userId ?? '', projectId.value]));
 let restoringTask = false;
@@ -122,6 +131,11 @@ watch(
 const previewIntent = ref<'outline' | 'draft'>('outline');
 const outputTab = ref<'outline' | 'draft' | 'evidence'>(
   generationStore.isDone ? 'draft' : 'outline'
+);
+const selectedEvidenceReceipt = computed(() =>
+  outputTab.value === 'outline'
+    ? generationStore.outlineEvidenceSelection
+    : generationStore.draftEvidenceSelection
 );
 
 async function confirmDraftReplacement() {
@@ -564,6 +578,9 @@ function buildPreviewProjectCtx(
 }
 
 async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 'draft') {
+  const requestedProjectId = projectId.value;
+  const version = ++previewRequestVersion;
+  pendingPreviewProjectId = requestedProjectId;
   errorMessage.value = '';
   pendingGenerateTask.value = task;
   previewIntent.value = intent;
@@ -573,8 +590,8 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
   previewError.value = '';
 
   try {
-    const workspace = await apiClient.getWorkspace(projectId.value);
-    const docRes = await apiClient.documents.list(projectId.value);
+    const workspace = await apiClient.getWorkspace(requestedProjectId);
+    const docRes = await apiClient.documents.list(requestedProjectId);
     const docList = apiClient.unwrapPayload(docRes) as Array<{
       id: string;
       title: string;
@@ -582,7 +599,7 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
       docType?: string;
     }>;
 
-    previewResult.value = await apiClient.previewRetrieval(projectId.value, {
+    const result = await apiClient.previewRetrieval(requestedProjectId, {
       prompt: task.goal,
       chapterNo: task.chapterNo,
       useStructuredKb: true,
@@ -597,10 +614,14 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
         },
       },
     });
+    if (projectId.value === requestedProjectId && version === previewRequestVersion)
+      previewResult.value = result;
   } catch (error) {
-    previewError.value = presentErrorFromCaught(error, '检索预览失败');
+    if (projectId.value === requestedProjectId && version === previewRequestVersion)
+      previewError.value = presentErrorFromCaught(error, '检索预览失败');
   } finally {
-    previewLoading.value = false;
+    if (projectId.value === requestedProjectId && version === previewRequestVersion)
+      previewLoading.value = false;
   }
 }
 
@@ -608,6 +629,15 @@ async function proceedAfterReadiness(task: WriteTaskPayload, intent: GenerationI
   readinessVisible.value = false;
   readinessSnapshot.value = null;
   readinessRequest.value = null;
+  const actualIntent =
+    intent === 'regenerate-outline' ? 'outline' : intent === 'regenerate' ? 'draft' : intent;
+  const cached = confirmedEvidence.get(evidenceKey(projectId.value, actualIntent, task));
+  if ((intent === 'regenerate-outline' || intent === 'regenerate') && cached === undefined) {
+    await openRetrievalPreview(task, actualIntent);
+    return;
+  }
+  if (cached !== undefined && (intent === 'regenerate-outline' || intent === 'regenerate'))
+    task = { ...task, selectedEvidenceIds: cached };
   if (intent === 'regenerate-outline') {
     outputTab.value = 'outline';
     await generationStore.generateOutline(projectId.value, task);
@@ -753,17 +783,19 @@ async function handleReadinessUpdatePersonas() {
   }
 }
 
-async function confirmPreviewAndContinue() {
+async function confirmPreviewAndContinue(selectedIds: string[]) {
   previewVisible.value = false;
   const task = pendingGenerateTask.value;
-  if (!task) {
+  if (!task || pendingPreviewProjectId !== projectId.value || previewLoading.value) {
     return;
   }
+  confirmedEvidence.set(evidenceKey(projectId.value, previewIntent.value, task), [...selectedIds]);
 
+  const selectedTask: WriteTaskPayload = { ...task, selectedEvidenceIds: selectedIds };
   if (previewIntent.value === 'outline') {
     lastWriteTask.value = task;
     outputTab.value = 'outline';
-    await generationStore.generateOutline(projectId.value, task);
+    await generationStore.generateOutline(projectId.value, selectedTask);
     if (generationStore.hasOutline) {
       presentSuccess(`第${task.chapterNo}章大纲已生成，请确认后继续`);
     }
@@ -777,7 +809,7 @@ async function confirmPreviewAndContinue() {
   }
 
   outputTab.value = 'draft';
-  await generationStore.generate(projectId.value, task);
+  await generationStore.generate(projectId.value, selectedTask);
   if (generationStore.isDone) {
     presentSuccess(`第${task.chapterNo}章草稿生成完成`);
   }
@@ -1056,6 +1088,15 @@ onMounted(() => {
         {{ errorMessage || generationStore.errorMessage || generationStore.outlineErrorMessage }}
       </div>
 
+      <p v-if="selectedEvidenceReceipt" role="status">
+        已确认带入 {{ selectedEvidenceReceipt.includedIds.length }} 项材料。
+        <span v-if="selectedEvidenceReceipt.unavailableIds.length">
+          {{ selectedEvidenceReceipt.unavailableIds.length }} 项未带入。
+        </span>
+        <span v-if="selectedEvidenceReceipt.unknownIds.length">
+          {{ selectedEvidenceReceipt.unknownIds.length }} 项暂无带入结果。
+        </span>
+      </p>
       <div class="wb-layout">
         <aside class="wb-sidebar" aria-label="写作要求配置">
           <PromptConsole

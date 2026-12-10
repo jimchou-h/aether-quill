@@ -11,11 +11,13 @@
  */
 
 import { getEmbeddingProvider } from '@aether-quill/model-providers';
+import axios from 'axios';
 import {
   DISCUSSION_SUMMARY_ENTRY_DOC_TYPE,
   getResolvedRagInfrastructureEnv,
 } from '@aether-quill/config';
 import { ChunkWithEmbedding } from './types';
+import { buildPublishedIndexFilter } from './published-index-filter';
 import {
   CHAPTER_SUMMARY_DOC_TYPE,
   createQdrantClientFromEnv,
@@ -77,6 +79,14 @@ export class VectorStore {
     }
 
     try {
+      const response = await axios.get(
+        `${process.env.API_BASE_URL || 'http://localhost:3000'}/api/projects/${encodeURIComponent(request.projectId)}/documents`,
+        { timeout: 5000 }
+      );
+      const docs: unknown = Array.isArray(response.data) ? response.data : response.data?.data;
+      if (!Array.isArray(docs)) return [];
+      const should = buildPublishedIndexFilter(docs);
+      if (!should.length) return [];
       const provider = getEmbeddingProvider();
       const { embeddings } = await provider.embed([embedText]);
       const vector = embeddings[0];
@@ -93,6 +103,7 @@ export class VectorStore {
         score_threshold: minScore,
         // 章节摘要和讨论分条共用此集合，由各自的召回查询读取。
         filter: {
+          should,
           must_not: [
             { key: 'doc_type', match: { value: CHAPTER_SUMMARY_DOC_TYPE } },
             { key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } },

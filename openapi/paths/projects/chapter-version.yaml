@@ -1,0 +1,11 @@
+get:
+  summary: 读取一个章节保存版本
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+    - { name: chapterNo, in: path, required: true, schema: { type: integer } }
+    - { name: versionId, in: path, required: true, schema: { type: string } }
+  responses:
+    '200':
+      description: 版本标题、正文与元数据
+    '404':
+      description: 章节或版本不存在

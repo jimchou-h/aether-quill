@@ -7,6 +7,7 @@ post:
     必须提供 `confirmedOutlineText`（或经服务端校验的 `outlineId` 与之一致）。
 
     SSE phase events: `retrieving` → `building_prompt` → `start` → `waiting_llm` → `generating` → `checking` → `content_safety_scan` → `end`
+    The end event may include `evidenceSelection` with includedIds, unavailableIds and unknownIds string arrays.
 
     Progress events (optional): `{"event":"progress","traceId":"...","taskKey":"write.chapter.draft","stage":"...","message":"..."}`
 

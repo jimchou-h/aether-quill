@@ -6,6 +6,8 @@ export interface IngestionJobData {
   targetId: string;
   projectId: string;
   mode: 'full' | 'incremental';
+  version?: number;
+  attemptId?: string;
 }
 
 export interface JobRecord {

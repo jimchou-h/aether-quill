@@ -146,6 +146,7 @@
           <div class="next-discussion-composer-inner">
             <div class="next-discussion-selectors">
               <DiscussionReferenceChapterPicker
+                :project-id="projectId"
                 :chapters="referenceOptions"
                 :selected="chat.referenceChapterNos.value ?? []"
                 :disabled="writesLocked"
@@ -377,7 +378,12 @@ import {
 const props = defineProps<{
   projectId: string;
   targetChapterNo: number;
-  chapters: ReadonlyArray<{ chapterNo: number; title: string; summary?: string }>;
+  chapters: ReadonlyArray<{
+    chapterNo: number;
+    title: string;
+    summary?: string;
+    summaryStale?: boolean;
+  }>;
   open: boolean;
   zIndex: number;
   /** 服务端尚未确认目标章：作者可输入，但发送/整理/采纳不可用。 */

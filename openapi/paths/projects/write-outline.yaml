@@ -5,6 +5,7 @@ post:
   description: |
     写作工作台两阶段生成之第一步：根据本章写作要求流式生成「章节大纲」。
     用户确认大纲后方可调用正文生成（`/api/generate/draft`）。
+    请求可选字段 `selectedEvidenceIds` 为所选证据 ID 的字符串数组。
 
     SSE event sequence:
       - `data: {"event":"start","traceId":"...","chapterNo":N,"outlineId":"...","basis":{...}}`

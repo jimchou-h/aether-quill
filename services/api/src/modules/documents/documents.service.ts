@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import axios from 'axios';
 import { ProjectsService } from '../projects/projects.service';
 import { listDocumentIdsForProject } from '../projects/project-delete.util';
@@ -39,6 +40,10 @@ interface PersistedDocumentState {
     docType?: string;
     indexStatus: IndexStatus;
     version: number;
+    indexAttemptId?: string | null;
+    indexAttemptVersion?: number | null;
+    publishedIndexAttemptId?: string | null;
+    versionedIndexing?: boolean;
     createdAt: string;
     updatedAt: string;
   }>;
@@ -221,6 +226,8 @@ export class DocumentsService implements OnModuleInit {
     doc.updatedAt = now;
 
     if (contentChanged) {
+      doc.indexAttemptId = null;
+      doc.indexAttemptVersion = null;
       doc.indexStatus = nextIndexStatusAfterContentChange(doc.indexStatus);
     }
 
@@ -294,6 +301,10 @@ export class DocumentsService implements OnModuleInit {
 
   async reindex(documentId: string): Promise<ReindexResult> {
     const doc = this.findById(documentId);
+    const attempt = { version: doc.version, attemptId: randomUUID() };
+    doc.indexAttemptId = attempt.attemptId;
+    doc.indexAttemptVersion = attempt.version;
+    doc.versionedIndexing = true;
 
     doc.indexStatus = 'indexing';
     doc.updatedAt = new Date();
@@ -308,8 +319,10 @@ export class DocumentsService implements OnModuleInit {
         targetId: documentId,
         projectId: doc.projectId,
         mode: 'full',
+        ...attempt,
       })
       .catch((error) => {
+        if (doc.indexAttemptId !== attempt.attemptId || !this.documents.includes(doc)) return;
         console.error(
           `Failed to dispatch ingestion job for document ${documentId}:`,
           error.message
@@ -372,9 +385,19 @@ export class DocumentsService implements OnModuleInit {
     payload: CommitIndexResultInput
   ): Promise<DocumentRecord> {
     const doc = this.findById(documentId);
+    if (
+      (doc.versionedIndexing || payload.attemptId !== undefined || payload.version !== undefined) &&
+      (!doc.indexAttemptId ||
+        payload.version !== doc.indexAttemptVersion ||
+        payload.attemptId !== doc.indexAttemptId)
+    ) {
+      return doc;
+    }
     const now = new Date();
 
     if (payload.status === 'failed') {
+      doc.indexAttemptId = null;
+      doc.indexAttemptVersion = null;
       doc.indexStatus = 'failed';
       doc.updatedAt = now;
       await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
@@ -393,6 +416,9 @@ export class DocumentsService implements OnModuleInit {
     }));
 
     this.chunks.set(documentId, chunks);
+    if (doc.indexAttemptId) doc.publishedIndexAttemptId = doc.indexAttemptId;
+    doc.indexAttemptId = null;
+    doc.indexAttemptVersion = null;
     doc.indexStatus = 'completed';
     doc.updatedAt = now;
     await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });

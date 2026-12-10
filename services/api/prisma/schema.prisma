@@ -97,6 +97,8 @@ model Persona {
 
 model Chapter {
   id               String    @id @default(cuid()) @map("id")
+  chapterHistoryId String?   @unique @map("chapter_history_id")
+  savedVersions    Json?     @map("saved_versions")
   projectId        String    @map("project_id")
   chapterNo        Int       @map("chapter_no")
   title            String    @map("title")
@@ -105,6 +107,9 @@ model Chapter {
   summarySource    String?   @map("summary_source")
   summaryUpdatedAt DateTime? @map("summary_updated_at")
   summaryContentVersion String? @map("summary_content_version")
+  summaryInputFingerprint String? @map("summary_input_fingerprint")
+  summaryIndexPending Boolean @default(false) @map("summary_index_pending")
+  summaryIdentityPending Boolean @default(false) @map("summary_identity_pending")
   structuredInfo   Json?     @map("structured_info")
   isLocked         Boolean   @default(false) @map("is_locked")
   updatedAt        DateTime  @map("updated_at")
@@ -140,6 +145,7 @@ model SummaryJob {
   processedChapters  Int     @map("processed_chapters")
   chapterNosJson     Json      @map("chapter_nos_json")
   summariesJson      Json      @map("summaries_json")
+  operationUsage     Json?     @map("operation_usage")
   createdAt          DateTime  @map("created_at")
   completedAt        DateTime? @map("completed_at")
   errorMessage       String?   @map("error_message") @db.Text
@@ -198,6 +204,10 @@ model Document {
   personaId   String?            @map("persona_id")
   indexStatus String             @map("index_status")
   version     Int                @map("version")
+  indexAttemptId String?         @map("index_attempt_id")
+  indexAttemptVersion Int?       @map("index_attempt_version")
+  publishedIndexAttemptId String? @map("published_index_attempt_id")
+  versionedIndexing Boolean @default(false) @map("versioned_indexing")
   createdAt   DateTime           @map("created_at")
   updatedAt   DateTime           @map("updated_at")
   versions    DocumentVersion[]

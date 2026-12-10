@@ -63,6 +63,11 @@ export interface CitationItem {
   sourceId: string;
   snippet: string;
 }
+export interface EvidenceSelectionReceipt {
+  includedIds: string[];
+  unavailableIds: string[];
+  unknownIds: string[];
+}
 
 /** 检索命中的完整文档（角色卡回表等），与 orchestrator trace `full_documents` 对齐 */
 export type RetrievalFullDocument = components['schemas']['RetrievalFullDocument'];
@@ -130,7 +135,12 @@ export interface SseCallbacks {
     citations: CitationItem[],
     consistencyNotes: ConsistencyNote[],
     usedRelationEvents: UsedRelationEventItem[],
-    meta?: { finalText?: string; completed?: boolean; contentSafety?: ContentSafetyScanResult }
+    meta?: {
+      finalText?: string;
+      completed?: boolean;
+      contentSafety?: ContentSafetyScanResult;
+      evidenceSelection?: EvidenceSelectionReceipt;
+    }
   ) => void;
   onError?: (error: string) => void;
   /** 采纳的讨论来源已有部分失效，提示作者来源变化 */
@@ -516,6 +526,41 @@ export const apiClient = {
     return this.unwrapPayload<KnowledgeItem>(response.data);
   },
 
+  async listChapterVersions(projectId: string, chapterNo: number) {
+    const response = await http.get(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/versions`
+    );
+    return this.unwrapPayload<
+      Array<{ id: string; title: string; source: string; createdAt: string }>
+    >(response.data);
+  },
+
+  async getChapterVersion(projectId: string, chapterNo: number, versionId: string) {
+    const response = await http.get(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/versions/${encodeURIComponent(versionId)}`
+    );
+    return this.unwrapPayload<{
+      id: string;
+      title: string;
+      content: string;
+      source: string;
+      createdAt: string;
+    }>(response.data);
+  },
+
+  async restoreChapterVersion(
+    projectId: string,
+    chapterNo: number,
+    versionId: string,
+    expectedEditBasis: { title: string; contentHash: string }
+  ) {
+    const response = await http.post(
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/versions/${encodeURIComponent(versionId)}/restore`,
+      { expectedEditBasis }
+    );
+    return this.unwrapPayload<ChapterUpsertResult>(response.data);
+  },
+
   async updateOutline(projectId: string, payload: { outlineSummary: string }) {
     const response = await http.put(`/api/projects/${projectId}/knowledge/outline`, payload);
     return this.unwrapPayload<KnowledgeItem>(response.data);
@@ -543,13 +588,13 @@ export const apiClient = {
       onDone?: (result: { completed: boolean }) => void;
       onError?: (message: string) => void;
     },
-    options?: SseStreamOptions
+    options?: SseStreamOptions & { expectedContentHash?: string }
   ): Promise<void> {
     await requestAuthorizedSse(
       `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/after-save`,
       {
         method: 'PUT',
-        body: JSON.stringify({ actions }),
+        body: JSON.stringify({ actions, expectedContentHash: options?.expectedContentHash }),
         signal: options?.signal,
       },
       'lines',
@@ -1195,6 +1240,7 @@ export const apiClient = {
       targetWords?: number;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
+      selectedEvidenceIds?: string[];
     },
     callbacks: {
       onStart?: (event: WriteChapterOutlineStartEvent) => void;
@@ -1224,6 +1270,7 @@ export const apiClient = {
             chapterNo?: number;
             outlineId?: string;
             outlineText?: string;
+            evidenceSelection?: EvidenceSelectionReceipt;
             basis?: WriteChapterOutlineBasis;
           };
           switch (event.event) {
@@ -1250,6 +1297,7 @@ export const apiClient = {
                 traceId: event.traceId || '',
                 outlineText: (event.outlineText || '').trim(),
                 outlineId: event.outlineId || '',
+                evidenceSelection: event.evidenceSelection,
                 basis:
                   event.basis ??
                   ({
@@ -1551,6 +1599,7 @@ export const apiClient = {
             consistencyNotes?: ConsistencyNote[];
             usedRelationEvents?: UsedRelationEventItem[];
             finalText?: string;
+            evidenceSelection?: EvidenceSelectionReceipt;
             completed?: boolean;
             contentSafety?: ContentSafetyScanResult;
             taskKey?: string;
@@ -1601,6 +1650,7 @@ export const apiClient = {
                 data.usedRelationEvents || [],
                 {
                   finalText: data.finalText,
+                  evidenceSelection: data.evidenceSelection,
                   completed: data.completed,
                   contentSafety: data.contentSafety,
                 }
@@ -1733,10 +1783,11 @@ export const apiClient = {
                 traceId: event.traceId ?? '',
                 finalDraftText: event.finalDraftText,
                 contentSafety: event.contentSafety,
+                operationUsage: event.operationUsage,
               });
               break;
             case 'error':
-              callbacks.onError?.(event.data ?? '生成文笔优化正文失败');
+              callbacks.onError?.(event.data ?? '生成文笔优化正文失败', event.operationUsage);
               break;
           }
         } catch {
@@ -2639,6 +2690,7 @@ export interface ChapterItem {
   contentHash?: string;
   summarySource?: ChapterSummarySource;
   summaryUpdatedAt?: string;
+  summaryStale?: boolean;
   updatedAt: string;
   structuredInfo?: ChapterStructuredInfo;
   isLocked?: boolean;
@@ -2896,6 +2948,7 @@ interface ChapterOptimizeDraftSseEvent {
   message?: string;
   finalDraftText?: string;
   contentSafety?: ContentSafetyScanResult;
+  operationUsage?: SummaryJob['operationUsage'];
 }
 
 export interface ChapterOptimizePlanCallbacks {
@@ -2925,8 +2978,9 @@ export interface ChapterOptimizeDraftCallbacks {
     traceId: string;
     finalDraftText?: string;
     contentSafety?: ContentSafetyScanResult;
+    operationUsage?: SummaryJob['operationUsage'];
   }) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, operationUsage?: SummaryJob['operationUsage']) => void;
 }
 
 export interface ChapterOptimizeWorkbenchPlanCallbacks {
@@ -3195,6 +3249,7 @@ export interface WriteChapterOutlineBasis {
 }
 
 export interface WriteChapterOutlineResult {
+  evidenceSelection?: EvidenceSelectionReceipt;
   outlineText: string;
   outlineId: string;
   traceId: string;
@@ -3244,6 +3299,12 @@ export interface SummaryJob {
     skipped?: boolean;
     reason?: string;
   }>;
+  operationUsage?: {
+    attempts: number;
+    input: { tokens?: number; covered: number };
+    output: { tokens?: number; covered: number };
+    cache: { tokens?: number; covered: number };
+  };
   createdAt: string;
   completedAt: string | null;
   errorMessage: string | null;

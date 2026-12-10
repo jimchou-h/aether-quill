@@ -8,8 +8,9 @@ function projectChunksCollectionName(projectId: string): string {
   return `aq_${safe}_chunks`;
 }
 
-function stablePointId(documentId: string, chunkId: string): string {
-  const hex = createHash('sha256').update(`${documentId}::${chunkId}`).digest('hex').slice(0, 32);
+function stablePointId(documentId: string, chunkId: string, attemptId?: string): string {
+  const key = attemptId ? `${documentId}::${attemptId}::${chunkId}` : `${documentId}::${chunkId}`;
+  const hex = createHash('sha256').update(key).digest('hex').slice(0, 32);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
@@ -33,6 +34,7 @@ export async function replaceDocumentVectorsInQdrant(input: {
   documentId: string;
   documentType: string;
   versionId: number;
+  attemptId?: string;
   docTitle: string;
   language: string;
   chunks: ChunkResult['chunks'];
@@ -57,15 +59,20 @@ export async function replaceDocumentVectorsInQdrant(input: {
 
   await ensureCollection(client, collection, dim);
 
-  await client.delete(collection, {
-    filter: {
-      must: [{ key: 'document_id', match: { value: input.documentId } }],
-    },
-  });
+  if (!input.attemptId) {
+    await client.delete(collection, {
+      filter: {
+        must: [
+          { key: 'document_id', match: { value: input.documentId } },
+          { is_empty: { key: 'index_attempt_id' } },
+        ],
+      },
+    });
+  }
 
   const now = new Date().toISOString();
   const points = input.chunks.map((c) => ({
-    id: stablePointId(input.documentId, c.id),
+    id: stablePointId(input.documentId, c.id, input.attemptId),
     vector: c.embedding,
     payload: {
       project_id: input.projectId,
@@ -73,6 +80,7 @@ export async function replaceDocumentVectorsInQdrant(input: {
       document_type: input.documentType,
       doc_type: typeof c.metadata?.doc_type === 'string' ? c.metadata.doc_type : input.documentType,
       version_id: input.versionId,
+      ...(input.attemptId ? { index_attempt_id: input.attemptId } : {}),
       chunk_id: c.id,
       section: typeof c.metadata?.section === 'string' ? c.metadata.section : 'general',
       section_title:

@@ -232,6 +232,50 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/knowledge/chapters/:chapterNo/versions')
+  listChapterVersions(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.listChapterVersions(id, Number(chapterNo), req.user?.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get(':id/knowledge/chapters/:chapterNo/versions/:versionId')
+  getChapterVersion(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Param('versionId') versionId: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.getChapterVersion(
+      id,
+      Number(chapterNo),
+      versionId,
+      req.user?.userId
+    );
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/knowledge/chapters/:chapterNo/versions/:versionId/restore')
+  restoreChapterVersion(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Param('versionId') versionId: string,
+    @Body() data: { expectedEditBasis: { title: string; contentHash: string } },
+    @Request() req: AuthenticatedRequest
+  ) {
+    return this.projectsService.restoreChapterVersion(
+      id,
+      Number(chapterNo),
+      versionId,
+      data?.expectedEditBasis,
+      req.user?.userId
+    );
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Put(':id/knowledge/outline')
   async updateOutline(
     @Param('id') id: string,
@@ -492,8 +536,8 @@ export class ProjectsController {
           onEnd: (event) => {
             writeEvent({ event: 'end', ...event });
           },
-          onError: (message) => {
-            writeEvent({ event: 'error', data: message });
+          onError: (message, _recovery, operationUsage) => {
+            writeEvent({ event: 'error', data: message, operationUsage });
           },
           onSegmentStart: ({ segmentIndex, totalSegments }) => {
             writeEvent({
@@ -1358,12 +1402,13 @@ export class ProjectsController {
   @Post(':id/knowledge/chapters')
   async upsertChapter(
     @Param('id') id: string,
-    @Body() data: ChapterUpsertPayload & { createOnly?: boolean },
+    @Body() data: ChapterUpsertPayload & { createOnly?: boolean; writeSource?: 'accepted-draft' },
     @Request() req: AuthenticatedRequest
   ) {
     const userId = req.user?.userId;
     return this.projectsService.upsertChapter(id, data, userId, {
       createOnly: data?.createOnly === true,
+      ...(data?.writeSource === 'accepted-draft' ? { historySource: 'accepted-draft' } : {}),
     });
   }
 
@@ -1384,7 +1429,11 @@ export class ProjectsController {
   async chapterAfterSave(
     @Param('id') id: string,
     @Param('chapterNo') chapterNo: string,
-    @Body() body: { actions: Array<'persona' | 'relationEvents' | 'structuredInfo'> },
+    @Body()
+    body: {
+      actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
+      expectedContentHash?: string;
+    },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
   ) {
@@ -1489,6 +1538,7 @@ export class ProjectsController {
       targetWords?: number;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
+      selectedEvidenceIds?: string[];
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -1511,8 +1561,8 @@ export class ProjectsController {
         onContent: (text) => {
           writeEvent({ event: 'content', data: text.replace(/\n/g, '\\n') });
         },
-        onEnd: ({ traceId, outlineText, outlineId, basis }) => {
-          writeEvent({ event: 'end', traceId, outlineText, outlineId, basis });
+        onEnd: ({ traceId, outlineText, outlineId, basis, evidenceSelection }) => {
+          writeEvent({ event: 'end', traceId, outlineText, outlineId, basis, evidenceSelection });
         },
         onError: (message) => {
           writeEvent({ event: 'error', data: message });

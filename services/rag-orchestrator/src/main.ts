@@ -158,6 +158,23 @@ const reranker = new Reranker();
 const generationService = new GenerationService();
 const consistencyChecker = new ConsistencyChecker();
 
+app.use(
+  ['/api/generate', '/api/summarize', '/api/extract/identity-relations'],
+  (req, _res, next) => {
+    const { projectId, operationId, phase } = req.body ?? {};
+    const valid = (value: unknown): value is string =>
+      typeof value === 'string' &&
+      value.length > 0 &&
+      value.length <= 128 &&
+      /^[\w:.-]+$/.test(value);
+    if (valid(projectId) && valid(operationId) && valid(phase)) {
+      generationService.runWithAuthorOperation({ projectId, operationId, phase }, next);
+    } else {
+      next();
+    }
+  }
+);
+
 interface ContextChapter {
   chapterNo: number;
   title: string;
@@ -414,6 +431,20 @@ function applyWritingStyleGuideToContext(
   return { version: guide.version, entryIds: selected.includedEntries.map((entry) => entry.id) };
 }
 
+function evidenceSelectionReceipt(
+  selected: ReadonlySet<string> | undefined,
+  included: readonly string[]
+) {
+  if (!selected) return undefined;
+  const includedSet = new Set(included);
+  const numbered = /^(prior_tail|persona_snapshots|recent|memory):/;
+  return {
+    includedIds: [...selected].filter((id) => includedSet.has(id)),
+    unavailableIds: [...selected].filter((id) => !numbered.test(id) && !includedSet.has(id)),
+    unknownIds: [...selected].filter((id) => numbered.test(id) && !includedSet.has(id)),
+  };
+}
+
 async function getGenerationContext(
   projectId: string,
   currentChapterNo?: number,
@@ -426,6 +457,7 @@ async function getGenerationContext(
     includeAppearingStaticCards?: boolean;
     includePersonas?: boolean;
     evidenceDocumentIds?: string[];
+    selectedDocumentFilter?: ReadonlySet<string>;
     appearingCharacters?: string[];
     eventCardQueryText?: string;
     discussionEvidenceText?: string;
@@ -456,7 +488,11 @@ async function getGenerationContext(
     identityRelationMemory: ctx.identityRelationMemory,
     currentChapterNo,
     personas: options?.includePersonas === false ? [] : ctx.personas,
-    knowledgeDocuments: ctx.knowledgeDocuments,
+    knowledgeDocuments: options?.selectedDocumentFilter
+      ? (ctx.knowledgeDocuments ?? []).filter((doc) =>
+          options.selectedDocumentFilter!.has(String(doc.id ?? '').trim())
+        )
+      : ctx.knowledgeDocuments,
     appearingCharacters: options?.appearingCharacters,
     outlineMatchingQuery: chapter?.structuredMatchingText,
     includeNextChapterHead: options?.includeNextChapterHead,
@@ -466,6 +502,7 @@ async function getGenerationContext(
     includeChapterSummaryMemory: options?.includeChapterSummaryMemory,
     includeAppearingStaticCards: options?.includeAppearingStaticCards,
     evidenceDocumentIds: options?.evidenceDocumentIds,
+    selectedEvidenceIds: options?.selectedDocumentFilter,
     // 下一章讨论只吃作者当前提供的话题与三行摘要派生依据；旧事件卡不参与。
     eventCardMemoryEnabled:
       options?.templateKey?.trim() !== 'next_chapter_discussion' &&
@@ -525,6 +562,12 @@ app.post('/api/summarize', async (req, res) => {
   const chapterNo = Number(req.body?.chapterNo || 0);
   const title = String(req.body?.title || '').trim();
   const content = String(req.body?.content || '');
+  const getOperationUsage = () => {
+    const { projectId, operationId } = req.body ?? {};
+    return typeof projectId === 'string' && typeof operationId === 'string'
+      ? generationService.authorOperationUsage.snapshot(projectId, operationId)
+      : undefined;
+  };
 
   if (!Number.isFinite(chapterNo) || chapterNo <= 0) {
     res.status(400).json({ message: 'chapterNo 必须为正整数' });
@@ -548,10 +591,14 @@ app.post('/api/summarize', async (req, res) => {
         ? { retryFields: req.body.retryFields.map(String) }
         : {}),
     });
-    res.json({ summary });
+    const operationUsage = getOperationUsage();
+    res.json({ summary, ...(operationUsage ? { operationUsage } : {}) });
   } catch (error) {
     console.error('Chapter summarize failed:', error);
-    res.status(502).json({ message: '章节摘要生成失败' });
+    const operationUsage = getOperationUsage();
+    res
+      .status(502)
+      .json({ message: '章节摘要生成失败', ...(operationUsage ? { operationUsage } : {}) });
   }
 });
 
@@ -628,6 +675,12 @@ app.post('/api/extract/identity-relations', async (req, res) => {
   const chapterNo = Number(req.body?.chapterNo || 0);
   const title = String(req.body?.title || '').trim();
   const content = String(req.body?.content || '');
+  const getOperationUsage = () => {
+    const { projectId, operationId } = req.body ?? {};
+    return typeof projectId === 'string' && typeof operationId === 'string'
+      ? generationService.authorOperationUsage.snapshot(projectId, operationId)
+      : undefined;
+  };
   const personaNames = Array.isArray(req.body?.personaNames)
     ? req.body.personaNames
         .map((item: unknown) => (typeof item === 'string' ? item.trim() : ''))
@@ -651,10 +704,10 @@ app.post('/api/extract/identity-relations', async (req, res) => {
       content,
       personaNames,
     });
-    res.json({ relations });
+    res.json({ relations, operationUsage: getOperationUsage() });
   } catch (error) {
     console.error('Identity relation extraction failed:', error);
-    res.status(502).json({ message: '身份关系抽取失败' });
+    res.status(502).json({ message: '身份关系抽取失败', operationUsage: getOperationUsage() });
   }
 });
 
@@ -1129,6 +1182,14 @@ app.post('/api/consistency/check', (req, res) => {
 // ─── 主生成：检索 → 叙事上下文 → LLM（SSE 或 JSON）────────────────────
 
 app.post('/api/generate', async (req, res) => {
+  const selectedDocumentFilter = Array.isArray(req.body.selectedEvidenceIds)
+    ? new Set<string>(
+        req.body.selectedEvidenceIds
+          .filter((id: unknown): id is string => typeof id === 'string')
+          .map((id: string) => id.trim())
+          .filter(Boolean)
+      )
+    : undefined;
   const {
     projectId,
     prompt,
@@ -1149,7 +1210,9 @@ app.post('/api/generate', async (req, res) => {
   const frozenWritingStyleGuideState = resolveFrozenWritingStyleGuide(frozenWritingStyleGuideRaw);
   const frozenWritingStyleGuide = frozenWritingStyleGuideState.guide;
   // F4：精修 run 冻结的参考材料（人物 / 知识 / 文风样本）。有值时不再从当前 projectCtx 检索 / 选样。
-  const frozenReferenceMaterials = readFrozenReferenceMaterials(extra);
+  const frozenReferenceMaterials = selectedDocumentFilter
+    ? undefined
+    : readFrozenReferenceMaterials(extra);
   const tk = typeof templateKey === 'string' ? templateKey.trim() : '';
   const isComplianceTask = extra?.omitProjectSystemPrompt === true;
   const chapterNoRaw = extra?.chapterNo;
@@ -1236,7 +1299,9 @@ app.post('/api/generate', async (req, res) => {
   };
 
   // Step 2: 检索证据 — 合规检验等任务跳过 RAG；实验室重跑可冻住证据；精修直接用冻结材料
-  const frozenRetrievedEvidence = readFrozenRetrievedEvidence(extra);
+  const frozenRetrievedEvidence = selectedDocumentFilter
+    ? undefined
+    : readFrozenRetrievedEvidence(extra);
   if (frozenReferenceMaterials) {
     // F4：精修 run 用冻结的知识文本作为【检索证据】，完全跳过向量 / 标题检索
     retrievedEvidence = frozenReferenceMaterials.knowledgeText;
@@ -1319,7 +1384,12 @@ app.post('/api/generate', async (req, res) => {
           console.error('Generate vector supplement failed:', vectorError);
         }
 
-        const merged = mergeTitleAndVectorEvidence(sr, vectorPart);
+        const merged = mergeTitleAndVectorEvidence(
+          sr,
+          vectorPart,
+          undefined,
+          selectedDocumentFilter
+        );
         structuredKbTrace = {
           titleMatchedDocumentIds: merged.titleMatchedDocumentIds,
           evidenceDocumentIds: merged.evidenceDocumentIds,
@@ -1361,9 +1431,14 @@ app.post('/api/generate', async (req, res) => {
                 }),
           }
         );
-        retrievedEvidence = retrieval.evidenceText;
-        retrievedChunkIds = retrieval.chunks.map((c) => c.id).filter((id) => Boolean(id?.trim()));
-        retrievedFullDocuments = (retrieval.fullDocuments ?? []).map((d) => ({ ...d }));
+        const selectedRetrieval = selectedDocumentFilter
+          ? mergeTitleAndVectorEvidence(null, retrieval, undefined, selectedDocumentFilter)
+          : retrieval;
+        retrievedEvidence = selectedRetrieval.evidenceText;
+        retrievedChunkIds = selectedRetrieval.chunks
+          .map((c) => c.id)
+          .filter((id) => Boolean(id?.trim()));
+        retrievedFullDocuments = (selectedRetrieval.fullDocuments ?? []).map((d) => ({ ...d }));
         structuredKbTrace = {
           titleMatchedDocumentIds: [],
           evidenceDocumentIds: retrievedFullDocuments
@@ -1392,6 +1467,7 @@ app.post('/api/generate', async (req, res) => {
     const segmentPosition = resolveSegmentRewritePosition(tk, extra);
     const nextAllowed = shouldIncludeNextChapterHead({ templateKey: tk, extra });
     generationContext = await getGenerationContext(projectId, narrativeCurrentChapter, {
+      selectedDocumentFilter,
       templateKey: tk,
       includePersonas: tk !== 'next_chapter_discussion',
       includePriorChapterTail: segmentPosition?.first,
@@ -1619,6 +1695,18 @@ app.post('/api/generate', async (req, res) => {
         writeGenerateSse({
           event: 'end',
           traceId: trace.id,
+          evidenceSelection: evidenceSelectionReceipt(
+            selectedDocumentFilter,
+            structuredKbTrace?.evidenceDocumentIds ?? []
+          ),
+          ...(typeof req.body?.projectId === 'string' && typeof req.body?.operationId === 'string'
+            ? {
+                operationUsage: generationService.authorOperationUsage.snapshot(
+                  req.body.projectId,
+                  req.body.operationId
+                ),
+              }
+            : {}),
           retrievedEvidence,
           // 可选完成元数据：旧调用忽略即可；严格调用据此判定非空内容是否真的收束
           completed: trace.finishReason !== 'length',
@@ -1637,7 +1725,19 @@ app.post('/api/generate', async (req, res) => {
     } catch (error) {
       if (!abortController.signal.aborted) {
         const errorMsg = error instanceof Error ? error.message : 'Generation failed';
-        writeGenerateSse({ event: 'error', data: errorMsg, traceId: trace.id });
+        writeGenerateSse({
+          event: 'error',
+          data: errorMsg,
+          traceId: trace.id,
+          ...(typeof req.body?.projectId === 'string' && typeof req.body?.operationId === 'string'
+            ? {
+                operationUsage: generationService.authorOperationUsage.snapshot(
+                  req.body.projectId,
+                  req.body.operationId
+                ),
+              }
+            : {}),
+        });
       }
       res.end();
     } finally {
@@ -1697,6 +1797,14 @@ app.post('/api/generate/draft', async (req, res) => {
     discussionSources = [],
     discussionStaleChapterNos = [],
   } = req.body;
+  const selectedDocumentFilter = Array.isArray(task.selectedEvidenceIds)
+    ? new Set<string>(
+        task.selectedEvidenceIds
+          .filter((id: unknown): id is string => typeof id === 'string')
+          .map((id: string) => id.trim())
+          .filter(Boolean)
+      )
+    : undefined;
 
   let confirmedOutlineText: string;
   try {
@@ -1777,16 +1885,27 @@ app.post('/api/generate/draft', async (req, res) => {
           minScore: ragEnv.retrievalMinScore,
           apiBaseUrl: API_BASE_URL,
           enrichFullDocuments: true,
-          embeddingQuery: buildEmbeddingRetrievalQuery(fallbackQuery, context, {
-            task: taskRecord,
-          }),
+          embeddingQuery:
+            resolveChapterScopedEmbeddingQuery(
+              { chapters: context.chapters },
+              chapterNo,
+              chapterNo
+            )?.trim() ||
+            buildEmbeddingRetrievalQuery(fallbackQuery, context, {
+              task: taskRecord,
+            }),
         }
       );
     } catch (vectorError) {
       console.error('Draft vector supplement failed:', vectorError);
     }
 
-    const merged = mergeTitleAndVectorEvidence(structuredRetrieval, vectorPart);
+    const merged = mergeTitleAndVectorEvidence(
+      structuredRetrieval,
+      vectorPart,
+      undefined,
+      selectedDocumentFilter
+    );
     draftRetrievalMode = merged.retrievalMode;
     draftVectorIds = merged.vectorDocumentIds;
     draftDualHits = merged.dualHitDocumentIds;
@@ -1852,6 +1971,7 @@ app.post('/api/generate/draft', async (req, res) => {
     projectId,
     chapterNo > 0 ? chapterNo : undefined,
     {
+      selectedDocumentFilter,
       appearingCharacters: Array.isArray(task.appearingCharacters)
         ? task.appearingCharacters.map(String).filter((n: string) => n.trim().length >= 2)
         : undefined,
@@ -2136,6 +2256,7 @@ app.post('/api/generate/draft', async (req, res) => {
     writeSse({
       event: 'end',
       traceId: trace.id,
+      evidenceSelection: evidenceSelectionReceipt(selectedDocumentFilter, draftEvidenceIds),
       citations: resolvedCitations,
       consistencyNotes,
       usedRelationEvents: context.usedRelationEvents || [],

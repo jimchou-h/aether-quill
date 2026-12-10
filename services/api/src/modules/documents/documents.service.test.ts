@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, mock } from 'node:test';
+import axios from 'axios';
 import { BadRequestException } from '@nestjs/common';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -51,6 +52,40 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
     await service.remove(doc.id);
     return doc;
   }
+
+  it('publishes only the current indexing attempt and ignores late callbacks', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const doc = await service.create(PROJECT_ID, { title: 'Test', content: 'First' });
+    try {
+      await service.reindex(doc.id);
+      const first = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      await service.update(doc.id, { content: 'Second' });
+      await service.reindex(doc.id);
+      const second = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      await service.update(doc.id, { content: 'Second' });
+      const result = await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...second,
+        chunks: [{ id: 'new', content: 'Second' }],
+      });
+      assert.equal(result.publishedIndexAttemptId, second.attemptId);
+      assert.equal(result.indexStatus, 'completed');
+      await service.commitIndexResult(doc.id, { status: 'failed', ...first });
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...first,
+        chunks: [{ id: 'old', content: 'First' }],
+      });
+      await service.commitIndexResult(doc.id, { status: 'failed' });
+      await service.commitIndexResult(doc.id, { status: 'failed', ...second });
+      assert.equal(doc.indexStatus, 'completed');
+      assert.equal(doc.publishedIndexAttemptId, second.attemptId);
+      assert.equal(service.getChunks(doc.id)[0].id, 'new');
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
 
   it('create stores personaId when it references a persona in the project', async () => {
     const doc = await service.create(PROJECT_ID, {

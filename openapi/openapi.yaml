@@ -85,6 +85,12 @@ paths:
     $ref: './paths/projects/next-chapter-discussion-adopt.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/summary:
     $ref: './paths/projects/chapter-summary-manual.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions:
+    $ref: './paths/projects/chapter-versions.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions/{versionId}:
+    $ref: './paths/projects/chapter-version.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions/{versionId}/restore:
+    $ref: './paths/projects/chapter-version-restore.yaml'
   /api/projects/{id}/discussion/generate-draft/stream:
     $ref: './paths/projects/discussion-draft-stream.yaml'
   /api/projects/{id}/knowledge/chapters:
@@ -745,6 +751,32 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ChapterSummary'
+        operationUsage:
+          type: object
+          required: [attempts, input, output, cache]
+          properties:
+            attempts:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+            input:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            output:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            cache:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            phases:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+            models:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
         createdAt:
           type: string
           format: date-time
@@ -755,6 +787,16 @@ components:
         errorMessage:
           type: string
           nullable: true
+    AuthorUsageCount:
+      type: object
+      required: [covered]
+      properties:
+        tokens:
+          type: integer
+          minimum: 0
+        covered:
+          type: integer
+          minimum: 0
     ChapterSummaryMemoryRebuildResult:
       type: object
       required:
@@ -1975,6 +2017,9 @@ components:
         summaryUpdatedAt:
           type: string
           format: date-time
+        summaryStale:
+          type: boolean
+          description: 摘要是否早于当前正文
         structuredInfo:
           $ref: '#/components/schemas/WorkspaceChapterStructuredInfo'
         updatedAt:
@@ -2135,6 +2180,12 @@ components:
     WriteChapterOutlineRequest:
       allOf:
         - $ref: '#/components/schemas/WriteChapterTaskFields'
+        - type: object
+          properties:
+            selectedEvidenceIds:
+              type: array
+              items:
+                type: string
     WriteChapterOutlineBasis:
       type: object
       properties:
@@ -2149,6 +2200,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UsedRelationEvent'
+    EvidenceSelectionReceipt:
+      type: object
+      properties:
+        includedIds:
+          type: array
+          items: { type: string }
+        unavailableIds:
+          type: array
+          items: { type: string }
+        unknownIds:
+          type: array
+          items: { type: string }
     WriteChapterOutlineResult:
       type: object
       required:
@@ -2157,6 +2220,8 @@ components:
         - outlineText
         - basis
       properties:
+        evidenceSelection:
+          $ref: '#/components/schemas/EvidenceSelectionReceipt'
         traceId:
           type: string
         outlineId:

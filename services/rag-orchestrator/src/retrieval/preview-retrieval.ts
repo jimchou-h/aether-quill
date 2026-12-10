@@ -27,6 +27,7 @@ import {
   retrieveKnowledgeForDraft,
   buildEmbeddingRetrievalQuery,
   buildGenerationRetrievalQuery,
+  buildRetrievalQuery,
   resolveChapterScopedEmbeddingQuery,
   resolveMemoryChapterSummaryEmbeddingQuery,
   type KnowledgeDocumentForMatch,
@@ -107,7 +108,11 @@ export async function runPreviewRetrieval(
   const { projectId, projectCtx } = input;
   const chapterNo = Number(input.chapterNo) || 0;
   const prompt = String(input.prompt ?? '').trim();
-  const query = buildGenerationRetrievalQuery(prompt, projectCtx, input.extraContext);
+  const task = input.extraContext?.task;
+  const query =
+    task && typeof task === 'object'
+      ? buildRetrievalQuery(task as Record<string, unknown>)
+      : buildGenerationRetrievalQuery(prompt, projectCtx, input.extraContext);
 
   const personaQuota = clampKnowledgeDocQuota(process.env.PERSONA_CARD_DOC_QUOTA);
   const otherQuota = clampKnowledgeDocQuota(process.env.OTHER_DOC_QUOTA);

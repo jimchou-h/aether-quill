@@ -215,6 +215,18 @@ test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普�
       res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
       return;
     }
+    if (req.url === '/api/projects/discussion-stale-card/documents') {
+      res.end(
+        JSON.stringify({
+          code: 0,
+          data: ['current-title-document', 'current-vector-document'].map((id) => ({
+            id,
+            publishedIndexAttemptId: null,
+          })),
+        })
+      );
+      return;
+    }
     const collection = '/collections/aq_discussion-stale-card_chunks';
     if (req.url === collection) {
       res.end(JSON.stringify({ result: { status: 'green' }, status: 'ok' }));

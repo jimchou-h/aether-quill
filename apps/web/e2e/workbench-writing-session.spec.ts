@@ -4,6 +4,7 @@ test('retains the form and the submitted outline task across project pages', asy
   const id = 'writing-session-fixture';
   const base = `**/api/projects/${id}`;
   const drafts: Array<{ task: Record<string, unknown>; confirmedOutlineText?: string }> = [];
+  const outlines: Array<Record<string, unknown>> = [];
   const saved: Array<Record<string, unknown>> = [];
   await page.addInitScript(() => localStorage.setItem('token', 'writing-session-fixture'));
   await page.route('https://fonts.googleapis.com/**', (route) => route.abort());
@@ -56,14 +57,27 @@ test('retains the form and the submitted outline task across project pages', asy
     })
   );
   await page.route('**/api/preview-retrieval', (route) =>
-    route.fulfill({ json: { code: 0, data: { items: [], tokenUsed: 0, tokenBudget: 1000 } } })
-  );
-  await page.route(`${base}/write/outline`, (route) =>
     route.fulfill({
-      contentType: 'text/event-stream',
-      body: 'data: {"event":"end","outlineText":"作者确认的大纲","outlineId":"outline-7"}\n\n',
+      json: {
+        code: 0,
+        data: {
+          items: [
+            { id: 'doc-a', pool: 'other_docs', title: '证据甲', preview: '甲', selected: true },
+            { id: 'doc-b', pool: 'other_docs', title: '证据乙', preview: '乙', selected: true },
+          ],
+          tokenUsed: 0,
+          tokenBudget: 1000,
+        },
+      },
     })
   );
+  await page.route(`${base}/write/outline`, (route) => {
+    outlines.push(route.request().postDataJSON());
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: {"event":"end","outlineText":"作者确认的大纲","outlineId":"outline-7","evidenceSelection":{"includedIds":["doc-a"],"unavailableIds":[],"unknownIds":[]}}\n\n',
+    });
+  });
   await page.route('**/api/generate/draft', (route) => {
     drafts.push(route.request().postDataJSON());
     return route.fulfill({
@@ -89,7 +103,10 @@ test('retains the form and the submitted outline task across project pages', asy
   await expect(page.getByRole('textbox', { name: /叙事视角/ })).toHaveValue('林策第一人称');
 
   await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
   await page.getByRole('button', { name: '确认并生成' }).click();
+  await expect.poll(() => outlines.at(-1)?.selectedEvidenceIds).toEqual(['doc-a']);
+  await expect(page.getByText('已确认带入 1 项材料。', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '确认大纲', exact: true }).click();
   await page.getByRole('textbox', { name: '本章目标' }).fill('未提交的新目标');
   await page

@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed, shallowRef } from 'vue';
+import { findOpenThreads } from '../../utils/foreshadowSearch';
 
 const props = defineProps<{
-  chapters: ReadonlyArray<{ chapterNo: number; title: string; summary?: string }>;
+  projectId: string;
+  chapters: ReadonlyArray<{
+    chapterNo: number;
+    title: string;
+    summary?: string;
+    summaryStale?: boolean;
+  }>;
   selected: readonly number[];
   disabled: boolean;
   open: boolean;
@@ -12,6 +19,7 @@ const emit = defineEmits<{
   (event: 'update:selected', selected: number[]): void;
 }>();
 const keyword = shallowRef('');
+const searchMode = shallowRef<'chapter' | 'foreshadow'>('chapter');
 const previewChapterNo = shallowRef<number>();
 const selectedChapters = computed(() =>
   props.selected.map((chapterNo) => ({
@@ -21,6 +29,9 @@ const selectedChapters = computed(() =>
 );
 const filteredChapters = computed(() => {
   const query = keyword.value.trim().toLowerCase();
+  if (searchMode.value === 'foreshadow') {
+    return props.chapters.filter((chapter) => findOpenThreads(chapter.summary, query));
+  }
   const chapterQuery = query.replace(/\s/gu, '');
   return props.chapters.filter(
     ({ chapterNo, title }) =>
@@ -86,6 +97,13 @@ function toggle(chapterNo: number) {
       未选参考章节
     </p>
     <div v-if="open" id="discussion-reference-picker" class="discussion-picker-popover">
+      <label
+        >搜索范围
+        <select v-model="searchMode" :disabled="disabled">
+          <option value="chapter">章节</option>
+          <option value="foreshadow">未收线</option>
+        </select></label
+      >
       <input
         v-model="keyword"
         class="aq-field-input"
@@ -107,6 +125,7 @@ function toggle(chapterNo: number) {
                 @change="toggle(chapter.chapterNo)"
               />
               <span>第 {{ chapter.chapterNo }} 章 {{ chapter.title }}</span>
+              <span v-if="chapter.summaryStale">摘要待更新</span>
             </label>
             <button
               type="button"
@@ -121,6 +140,17 @@ function toggle(chapterNo: number) {
               摘要
             </button>
           </div>
+          <p v-if="searchMode === 'foreshadow'">
+            未收线：{{ findOpenThreads(chapter.summary, keyword) }}
+            <RouterLink
+              :to="{
+                name: 'chapters',
+                params: { id: projectId },
+                query: { chapterNo: String(chapter.chapterNo) },
+              }"
+              >查看来源章节</RouterLink
+            >
+          </p>
           <div v-if="previewChapterNo === chapter.chapterNo" class="reference-preview">
             <template v-if="chapter.summary?.trim()">
               <p class="reference-preview-label">已保存摘要</p>

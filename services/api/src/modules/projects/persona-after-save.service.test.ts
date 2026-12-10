@@ -217,6 +217,28 @@ test('写下一章前发现已出场角色缺少章末状态，补提取后就�
   );
 });
 
+test('保存后动作之间正文变化时不启动下一动作', async () => {
+  const { service, internals } = createHarness();
+  const chapter = internals.knowledgeStore.get(PROJECT_ID)!.chapters[0]!;
+  const expectedContentHash = hashChapterContent(chapter.content);
+  let relationStarted = false;
+  service.parseChapterStructuredInfo = async () => {
+    chapter.content = '更新后的正文';
+    return {} as Awaited<ReturnType<ProjectsService['parseChapterStructuredInfo']>>;
+  };
+  service.generateChapterRelationEvents = async () => {
+    relationStarted = true;
+    return {} as Awaited<ReturnType<ProjectsService['generateChapterRelationEvents']>>;
+  };
+  await assert.rejects(
+    service.executeChapterAfterSave(PROJECT_ID, 2, {
+      actions: ['structuredInfo', 'relationEvents'],
+      expectedContentHash,
+    })
+  );
+  assert.equal(relationStarted, false);
+});
+
 test('人物更新成功时先等人物快照落库，再报告 completed', async () => {
   const { service } = createHarness();
   const timeline: string[] = [];

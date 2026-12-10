@@ -39,6 +39,10 @@ post:
             createOnly:
               type: boolean
               description: Reject instead of overwriting when the chapter already exists.
+            writeSource:
+              type: string
+              enum: [accepted-draft]
+              description: Marks a chapter saved by accepting a generated draft.
             expectedEditBasis:
               type: object
               required: [title, contentHash]

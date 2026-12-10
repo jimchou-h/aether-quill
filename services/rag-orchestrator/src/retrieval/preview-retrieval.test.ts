@@ -2,11 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { SiliconFlowEmbeddingProvider } from '@aether-quill/model-providers';
 import { QdrantClient } from '@qdrant/js-client-rest';
+import axios from 'axios';
 import { runPreviewRetrieval } from './preview-retrieval';
 import { Reranker } from './reranker';
 import { VectorStore } from './vector-store';
 
 test('章摘要只进入语义记忆，设定文档仍进入其他文档', async (t) => {
+  t.mock.method(axios, 'get', async (url) => {
+    if (!String(url).endsWith('/api/projects/preview-evidence-test/documents')) {
+      throw new Error(`Unexpected axios GET: ${url}`);
+    }
+    return { data: { code: 0, data: [{ id: 'key-setting', publishedIndexAttemptId: null }] } };
+  });
   const embeddingEnv = {
     EMBEDDING_PROVIDER: 'siliconflow',
     EMBEDDING_MODEL: 'test-embedding',
