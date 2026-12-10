@@ -30,7 +30,8 @@ export class AuthorOperationUsage {
     }
     this.operations.delete(key);
     this.operations.set(key, attempts);
-    if (attempts.has(attempt.attemptId)) return;
+    const existing = attempts.get(attempt.attemptId);
+    if (existing && (existing.status || !attempt.status)) return;
     attempts.set(attempt.attemptId, { ...attempt, usage: attempt.usage && { ...attempt.usage } });
   }
 
@@ -69,5 +70,11 @@ export class AuthorOperationUsage {
         ])
       ),
     };
+  }
+
+  lookup(projectId: string, operationId: string) {
+    return this.operations.has(JSON.stringify([projectId, operationId]))
+      ? this.snapshot(projectId, operationId)
+      : null;
   }
 }

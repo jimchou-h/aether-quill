@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -15,6 +16,7 @@ import {
   OrchestratorNextChapterDiscussionGateway,
   type NextChapterDiscussionProjectsPort,
 } from './next-chapter-discussion.service';
+import type { AuthorOperationUsageDetails } from './projects.service';
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1');
@@ -80,6 +82,122 @@ async function startOrchestrator(testContext: TestContext, provider: Server): Pr
   }
   throw new Error(`编排器启动失败：${output.slice(-2_000)}`);
 }
+
+test('重连后按操作查询已送出的请求和用量，项目间隔离', async (testContext) => {
+  const projectId = 'author-operation-fixture';
+  const operationId = randomUUID();
+  let requests = 0;
+  let interruptedRequestStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    interruptedRequestStarted = resolve;
+  });
+  const provider = createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    req.resume();
+    req.once('end', () => {
+      requests += 1;
+      if (requests === 2) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end('{"error":{"message":"fixture rate limit"}}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"测试文本"}}]}\n\n');
+      if (requests === 4) {
+        interruptedRequestStarted();
+        return;
+      }
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+      if (requests === 1) {
+        res.write(
+          'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2,"prompt_cache_hit_tokens":0}}\n\n'
+        );
+        res.write(
+          'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2,"prompt_cache_hit_tokens":0}}\n\n'
+        );
+      }
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  const base = await startOrchestrator(testContext, provider);
+  const generate = (phase: string, signal: AbortSignal) =>
+    fetch(`${base}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectId,
+        operationId,
+        phase,
+        templateKey: 'chapter.optimize.direct-draft',
+        useSSE: true,
+        prompt: '试写一段',
+        context: { chapterNo: 1, frozenRetrievedEvidence: '' },
+      }),
+      signal,
+    });
+  const scriptedCalls = [
+    { phase: 'plot-context', event: /"event":"end"/ },
+    { phase: 'draft', event: /"event":"error"/ },
+    { phase: 'draft', event: /"event":"end"/ },
+  ];
+  for (const { phase, event } of scriptedCalls) {
+    const response = await generate(phase, AbortSignal.timeout(5000));
+    assert.equal(response.status, 200);
+    const stream = await response.text();
+    assert.match(stream, event);
+  }
+
+  const interrupted = new AbortController();
+  const timer = setTimeout(5000, undefined, { signal: interrupted.signal }).then(
+    () => interrupted.abort(),
+    () => undefined
+  );
+  try {
+    const pending = await generate('draft', interrupted.signal);
+    assert.equal(interrupted.signal.aborted, false);
+    await Promise.race([
+      started,
+      once(interrupted.signal, 'abort').then(() => {
+        throw new Error('待断开的模拟模型请求未发出');
+      }),
+    ]);
+    interrupted.abort();
+    await pending.body?.cancel().catch(() => undefined);
+  } finally {
+    interrupted.abort();
+    provider.closeAllConnections();
+    await timer;
+  }
+
+  const usageUrl = (project: string) => `${base}/api/projects/${project}/author-operation-usage`;
+  const headers = { Authorization: `Bearer ${operationId}` };
+  const lookup = async () => {
+    const response = await fetch(usageUrl(projectId), {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as AuthorOperationUsageDetails;
+  };
+  const usage = await lookup();
+  assert.equal(usage.attempts, 4);
+  assert.ok(usage.failed >= 1);
+  assert.deepEqual(usage.input, { tokens: 12, covered: 1 });
+  assert.deepEqual(usage.output, { tokens: 2, covered: 1 });
+  assert.deepEqual(usage.cache, { tokens: 0, covered: 1 });
+  assert.deepEqual(usage.phases, { 'plot-context': 1, draft: 3 });
+  assert.equal((await lookup()).attempts, 4);
+  assert.equal(requests, 4);
+
+  const foreign = await fetch(usageUrl('another-project'), { headers });
+  assert.equal(foreign.status, 200);
+  assert.equal(await foreign.json(), null);
+  const anonymous = await fetch(usageUrl(projectId));
+  assert.equal(anonymous.status, 401);
+});
 
 test('整理大纲保留可用内容，并从暂时故障恢复', async (testContext) => {
   const partialOutline = '场景一：周鸣当众改口。\n场景二：众人决定';

@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Inject,
   Param,
   Patch,
@@ -67,6 +68,18 @@ export class ProjectsController {
   findAll(@Request() req: AuthenticatedRequest) {
     const userId = req.user?.userId;
     return this.projectsService.findAll(userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'no-store')
+  @Get(':id/author-operations/:operationId/usage')
+  getAuthorOperationUsage(
+    @Param('id') id: string,
+    @Param('operationId') operationId: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    if (!req.user?.userId) throw new Error('User not authenticated');
+    return this.projectsService.getAuthorOperationUsage(id, operationId, req.user.userId);
   }
 
   @UseGuards(JwtAuthGuard)

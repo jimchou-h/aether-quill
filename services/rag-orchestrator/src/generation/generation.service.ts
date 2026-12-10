@@ -213,6 +213,16 @@ export class GenerationService {
         usage,
       });
   }
+
+  private startAuthorAttempt(attemptId: string, model: string): void {
+    const scope = this.authorOperationScope.getStore();
+    if (scope)
+      this.authorOperationUsage.record(scope.projectId, scope.operationId, {
+        attemptId,
+        model,
+        phase: scope.phase,
+      });
+  }
   private readonly traceStore = new TraceStore();
 
   buildSystemMessage(context: GenerationContext): string {
@@ -1296,6 +1306,7 @@ export class GenerationService {
     let succeeded = false;
 
     try {
+      this.startAuthorAttempt(attemptId, model);
       const response = await axios.post(provider.providerUrl, body, {
         headers: {
           Authorization: `Bearer ${provider.apiKey}`,
@@ -1379,6 +1390,7 @@ export class GenerationService {
     const attemptId = randomUUID();
     const model = String(streamBody.model ?? provider.model);
     try {
+      this.startAuthorAttempt(attemptId, model);
       response = await axios.post(provider.providerUrl, streamBody, {
         headers: {
           Authorization: `Bearer ${provider.apiKey}`,

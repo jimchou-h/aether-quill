@@ -158,6 +158,16 @@ const reranker = new Reranker();
 const generationService = new GenerationService();
 const consistencyChecker = new ConsistencyChecker();
 
+app.get('/api/projects/:projectId/author-operation-usage', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const token =
+    /^Bearer ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i.exec(
+      req.header('authorization') ?? ''
+    )?.[1];
+  if (!token) return res.status(401).json(null);
+  return res.json(generationService.authorOperationUsage.lookup(req.params.projectId, token));
+});
+
 app.use(
   ['/api/generate', '/api/summarize', '/api/extract/identity-relations'],
   (req, _res, next) => {

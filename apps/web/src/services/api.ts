@@ -407,6 +407,12 @@ http.interceptors.response.use(
 
 // Legacy API methods for backward compatibility
 export const apiClient = {
+  async getAuthorOperationUsage(projectId: string, operationId: string) {
+    const response = await http.get(
+      `/api/projects/${encodeURIComponent(projectId)}/author-operations/${encodeURIComponent(operationId)}/usage`
+    );
+    return this.unwrapPayload<NonNullable<SummaryJob['operationUsage']> | null>(response.data);
+  },
   unwrapPayload<T>(result: unknown): T {
     if (
       result &&

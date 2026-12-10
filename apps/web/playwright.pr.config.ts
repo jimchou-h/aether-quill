@@ -16,6 +16,7 @@ export default defineConfig({
     'writing-dialog-viewport.spec.ts',
     'workbench-writing-session.spec.ts',
     'chapter-draft-recovery.spec.ts',
+    'author-operation-usage.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,

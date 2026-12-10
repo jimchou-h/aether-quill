@@ -41,6 +41,8 @@ paths:
     $ref: './paths/projects/index.yaml'
   /api/projects/{id}:
     $ref: './paths/projects/by-id.yaml'
+  /api/projects/{id}/author-operations/{operationId}/usage:
+    $ref: './paths/projects/author-operation-usage.yaml'
   /api/projects/{id}/settings:
     $ref: './paths/projects/project-settings.yaml'
   /api/projects/{id}/workspace:

@@ -7,6 +7,7 @@ import {
   Injectable,
   NotFoundException,
   OnModuleInit,
+  ServiceUnavailableException,
   forwardRef,
 } from '@nestjs/common';
 import {
@@ -493,6 +494,12 @@ export interface AuthorOperationUsageSnapshot {
   cache: { tokens?: number; covered: number };
 }
 
+export interface AuthorOperationUsageDetails extends AuthorOperationUsageSnapshot {
+  failed: number;
+  phases: Record<string, number>;
+  models: Record<string, number>;
+}
+
 export interface SummaryJobRecord {
   id: string;
   projectId: string;
@@ -654,6 +661,35 @@ function guideEvidenceKey(evidence: WritingStyleGuideEvidence): string {
 
 @Injectable()
 export class ProjectsService implements OnModuleInit {
+  private readonly authorOperations = new Map<string, string>();
+
+  private registerAuthorOperation(projectId: string, operationId: string) {
+    if (this.authorOperations.size >= 1000) {
+      this.authorOperations.delete(this.authorOperations.keys().next().value!);
+    }
+    const token = randomUUID();
+    this.authorOperations.set(JSON.stringify([projectId, operationId]), token);
+    return token;
+  }
+
+  private authorOperationToken(projectId: string, operationId: string) {
+    return this.authorOperations.get(JSON.stringify([projectId, operationId]));
+  }
+
+  async getAuthorOperationUsage(projectId: string, operationId: string, userId: string) {
+    this.findOne(projectId, userId);
+    const token = this.authorOperationToken(projectId, operationId);
+    if (!token) throw new NotFoundException('未找到操作');
+    try {
+      const response = await axios.get<AuthorOperationUsageDetails | null>(
+        `${this.getRagOrchestratorUrl()}/api/projects/${encodeURIComponent(projectId)}/author-operation-usage`,
+        { headers: { Authorization: `Bearer ${token}` }, timeout: 5000 }
+      );
+      return response.data;
+    } catch {
+      throw new ServiceUnavailableException('暂时无法查询改写用量');
+    }
+  }
   private readonly storagePath = join(resolve(process.cwd()), 'data', 'project-workspaces.json');
   private readonly reservedProjectRouteNames = new Set([
     'workbench',
@@ -4406,6 +4442,7 @@ export class ProjectsService implements OnModuleInit {
     );
     const traceId = makeOptimizationId('draft');
     let operationUsage: AuthorOperationUsageSnapshot | undefined;
+    const operationId = this.registerAuthorOperation(projectId, traceId);
     callbacks.onStart({
       traceId,
       chapterNo: normalizedChapterNo,
@@ -4432,6 +4469,7 @@ export class ProjectsService implements OnModuleInit {
           chapter: chapterRef,
           segments,
           traceId,
+          operationId,
           chapterSummaryForRetrieval,
           onUsage: (usage) => {
             operationUsage = usage;
@@ -4523,7 +4561,7 @@ export class ProjectsService implements OnModuleInit {
         let hasStreamedContent = false;
         const draftResult = await this.generateOptimizeDraftSegment({
           projectId,
-          operationId: traceId,
+          operationId,
           onUsage: (usage) => {
             operationUsage = usage;
           },
@@ -4605,7 +4643,7 @@ export class ProjectsService implements OnModuleInit {
       const promptBasisChars = sourceText ? sourceText.length : chapter.content.length;
       const draftResult = await this.generateOptimizeDraftSegment({
         projectId,
-        operationId: traceId,
+        operationId,
         onUsage: (usage) => {
           operationUsage = usage;
         },
@@ -4669,7 +4707,8 @@ export class ProjectsService implements OnModuleInit {
       },
       (usage) => {
         operationUsage = usage;
-      }
+      },
+      operationId
     );
 
     if (safety.blocked) {
@@ -7539,6 +7578,7 @@ export class ProjectsService implements OnModuleInit {
     chapter: ChapterOptimizeChapterRef;
     segments: Segment[];
     traceId: string;
+    operationId: string;
     chapterSummaryForRetrieval: string;
     onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     signal?: AbortSignal;
@@ -7565,7 +7605,7 @@ export class ProjectsService implements OnModuleInit {
       try {
         const text = await this.callOrchestratorGeneratePlainText({
           projectId: input.projectId,
-          operationId: input.traceId,
+          operationId: input.operationId,
           phase: 'plot-context',
           onUsage: input.onUsage,
           prompt,
@@ -8091,7 +8131,8 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     sentence: string,
     traceId: string,
-    onUsage?: (usage: AuthorOperationUsageSnapshot) => void
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void,
+    operationId?: string
   ): Promise<string> {
     const settings = this.settingsStore.get(projectId)!;
     const personas = this.personasStore.get(projectId)!;
@@ -8109,7 +8150,7 @@ export class ProjectsService implements OnModuleInit {
       `${this.getRagOrchestratorUrl()}/api/generate`,
       {
         projectId,
-        ...(onUsage ? { operationId: traceId, phase: 'safety-rewrite' } : {}),
+        ...(operationId ? { operationId, phase: 'safety-rewrite' } : {}),
         prompt: userPrompt,
         useSSE: true,
         context: {
@@ -8140,7 +8181,8 @@ export class ProjectsService implements OnModuleInit {
     traceId: string,
     taskKey: string,
     onProgress?: (payload: { stage: ContentSafetyProgressStage; message: string }) => void,
-    onUsage?: (usage: AuthorOperationUsageSnapshot) => void
+    onUsage?: (usage: AuthorOperationUsageSnapshot) => void,
+    operationId?: string
   ) {
     return runContentSafetyPipeline({
       text,
@@ -8149,7 +8191,7 @@ export class ProjectsService implements OnModuleInit {
       enabled: this.isContentSafetyEnabled(projectId),
       rules: this.buildContentSafetyRules(projectId),
       rewriteSentence: (sentence) =>
-        this.rewriteSentenceForContentSafety(projectId, sentence, traceId, onUsage),
+        this.rewriteSentenceForContentSafety(projectId, sentence, traceId, onUsage, operationId),
       onProgress,
     });
   }

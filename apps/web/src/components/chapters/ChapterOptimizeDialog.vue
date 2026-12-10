@@ -71,6 +71,7 @@ import ChapterRefinementPanel from './ChapterRefinementPanel.vue';
 import SseInterruptButton from '../common/SseInterruptButton.vue';
 import type { AutoLoopPromptLabCall } from '../../services/api';
 import { isChapterRefinementEntryEnabled } from '../../utils/chapterRefinement';
+import { useAuthStore } from '../../stores/auth';
 
 type OptimizeStep = WritingOptimizeStep;
 
@@ -97,6 +98,55 @@ const draftText = shallowRef('');
 const originalText = shallowRef('');
 const expectedChapterUpdatedAt = shallowRef('');
 const statusText = shallowRef('');
+const auth = useAuthStore();
+const usageKey = computed(() =>
+  auth.user?.userId && props.projectId && props.chapter
+    ? `author-operation:${JSON.stringify([auth.user.userId, props.projectId, props.chapter.chapterNo])}`
+    : ''
+);
+const lastOperationId = shallowRef('');
+const usageLoading = shallowRef(false);
+const lastUsageMessage = shallowRef('');
+watch(lastOperationId, () => {
+  lastUsageMessage.value = '';
+});
+watch(
+  usageKey,
+  (key) => {
+    lastUsageMessage.value = '';
+    try {
+      lastOperationId.value = key ? localStorage.getItem(key) || '' : '';
+    } catch {
+      lastOperationId.value = '';
+    }
+  },
+  { immediate: true }
+);
+
+function formatOperationUsage(
+  usage: NonNullable<Awaited<ReturnType<typeof apiClient.getAuthorOperationUsage>>>
+): string {
+  const dimension = ({ tokens, covered }: typeof usage.input) =>
+    `${tokens ?? '未知'}（${covered}/${usage.attempts}）`;
+  return `调用 ${usage.attempts} 次，输入 ${dimension(usage.input)}，输出 ${dimension(usage.output)}，缓存 ${dimension(usage.cache)}`;
+}
+
+async function queryLastUsage() {
+  const key = usageKey.value;
+  const id = lastOperationId.value;
+  if (!key || !id || usageLoading.value) return;
+  usageLoading.value = true;
+  try {
+    const usage = await apiClient.getAuthorOperationUsage(props.projectId, id);
+    if (key !== usageKey.value || id !== lastOperationId.value) return;
+    lastUsageMessage.value = usage ? formatOperationUsage(usage) : '上次改写暂无用量报告';
+  } catch {
+    if (key === usageKey.value && id === lastOperationId.value)
+      lastUsageMessage.value = '上次改写用量暂不可用';
+  } finally {
+    usageLoading.value = false;
+  }
+}
 const errorMessage = shallowRef('');
 const generatingPlan = shallowRef(false);
 const generatingDraft = shallowRef(false);
@@ -1100,6 +1150,7 @@ async function runSingleDraftPass(input: {
   completeOnEnd: boolean;
 }): Promise<PassOutcome> {
   const currentPlan = plan.value;
+  const generationScope = usageKey.value;
   const taskKey = input.isDirect ? 'chapter.optimize.direct-draft' : 'chapter.optimize.draft';
   const passLabel = input.isDirect
     ? '正在按要求改写正文…'
@@ -1141,6 +1192,14 @@ async function runSingleDraftPass(input: {
           },
       {
         onStart: (event) => {
+          if (event.traceId && generationScope && usageKey.value === generationScope) {
+            lastOperationId.value = event.traceId;
+            try {
+              localStorage.setItem(generationScope, event.traceId);
+            } catch {
+              /* storage unavailable */
+            }
+          }
           statusText.value = event.strategyLabel
             ? `${passLabel} · ${event.strategyLabel}`
             : passLabel;
@@ -1186,8 +1245,7 @@ async function runSingleDraftPass(input: {
           statusText.value =
             input.passTotal > 1 ? `${passLabel}已完成` : '优化正文已生成，请对比确认';
           if (event.operationUsage) {
-            const usage = event.operationUsage;
-            statusText.value += `；调用 ${usage.attempts} 次，输入 ${usage.input.tokens ?? '未知'}（${usage.input.covered}/${usage.attempts}），输出 ${usage.output.tokens ?? '未知'}（${usage.output.covered}/${usage.attempts}），缓存 ${usage.cache.tokens ?? '未知'}（${usage.cache.covered}/${usage.attempts}）`;
+            statusText.value += `；${formatOperationUsage(event.operationUsage)}`;
           }
           if (outcome === 'error') {
             errorMessage.value = '未收到有效响应';
@@ -1199,7 +1257,7 @@ async function runSingleDraftPass(input: {
         onError: (messageText, usage) => {
           errorMessage.value = messageText;
           if (usage) {
-            statusText.value = `调用 ${usage.attempts} 次，输入 ${usage.input.tokens ?? '未知'}（${usage.input.covered}/${usage.attempts}），输出 ${usage.output.tokens ?? '未知'}（${usage.output.covered}/${usage.attempts}），缓存 ${usage.cache.tokens ?? '未知'}（${usage.cache.covered}/${usage.attempts}）`;
+            statusText.value = formatOperationUsage(usage);
           }
           outcome = 'error';
           failAiTaskProgress(aiTaskProgress, messageText);
@@ -1676,6 +1734,18 @@ async function applyDraft() {
           show-trace-on-error
           @interrupt="interruptGeneration"
         />
+        <button
+          v-if="lastOperationId"
+          class="secondary-button"
+          type="button"
+          :disabled="usageLoading"
+          @click="queryLastUsage"
+        >
+          查上次改写用量
+        </button>
+        <p v-if="lastUsageMessage" role="status" class="message message-info">
+          {{ lastUsageMessage }}
+        </p>
 
         <div v-if="generatingPlan || generatingDraft || autoLoopRunning" class="stream-actions">
           <SseInterruptButton @interrupt="interruptGeneration" />
@@ -2081,6 +2151,8 @@ async function applyDraft() {
   flex-wrap: wrap;
   gap: 8px;
   padding: 12px 0 8px;
+  /* 留出右下角常驻编辑对话按钮的位置。 */
+  padding-inline-end: 6rem;
   border-top: 1px solid #e5e7eb;
   background: #fff;
 }

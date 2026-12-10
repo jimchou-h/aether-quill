@@ -34,3 +34,30 @@ test('retains all attempts while bounding operations', () => {
   usage.record('p', 'second', { attemptId: 'a', model: 'm', phase: 'draft' });
   assert.equal(usage.snapshot('p', 'first').attempts, 0);
 });
+
+test('counts dispatch before settlement and accepts only the first terminal update', () => {
+  const usage = new AuthorOperationUsage();
+  const attempt = { attemptId: 'a', model: 'm', phase: 'draft' };
+  usage.record('p', 'o', attempt);
+  assert.equal(usage.lookup('p', 'o')?.attempts, 1);
+  assert.equal(usage.lookup('p', 'o')?.input.covered, 0);
+  usage.record('p', 'o', { ...attempt, status: 'succeeded', usage: { inputTokens: 7 } });
+  usage.record('p', 'o', { ...attempt, status: 'failed', usage: { inputTokens: 99 } });
+  assert.equal(usage.lookup('p', 'o')?.attempts, 1);
+  assert.equal(usage.lookup('p', 'o')?.failed, 0);
+  assert.deepEqual(usage.lookup('p', 'o')?.input, { tokens: 7, covered: 1 });
+});
+
+test('lookup distinguishes absent observations from reported zero and isolates projects', () => {
+  const usage = new AuthorOperationUsage();
+  assert.equal(usage.lookup('p', 'o'), null);
+  usage.record('p', 'o', {
+    attemptId: 'a',
+    model: 'm',
+    phase: 'draft',
+    status: 'succeeded',
+    usage: { inputTokens: 0 },
+  });
+  assert.deepEqual(usage.lookup('p', 'o')?.input, { tokens: 0, covered: 1 });
+  assert.equal(usage.lookup('other', 'o'), null);
+});
