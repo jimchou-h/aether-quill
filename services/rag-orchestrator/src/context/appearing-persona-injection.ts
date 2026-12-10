@@ -19,6 +19,7 @@ export type AppearingPersonaInjectionInput = {
   staticCardMaxChars?: number;
   /** 默认 true。按场成稿关掉：完整卡已在【检索证据】，这里只留快照。 */
   includeStaticCard?: boolean;
+  evidenceDocumentIds?: string[];
 };
 
 function normalizeName(value: string): string {
@@ -83,7 +84,9 @@ export function buildAppearingPersonaInjection(input: AppearingPersonaInjectionI
 
     const parts: string[] = [`---------- 出场角色·${name} ----------`];
     const includeStaticCard = input.includeStaticCard !== false;
-    if (includeStaticCard) {
+    if (includeStaticCard && card && input.evidenceDocumentIds?.includes(card.id)) {
+      parts.push('【静态设定卡】见检索证据');
+    } else if (includeStaticCard) {
       if (card?.content?.trim()) {
         parts.push('【静态设定卡】');
         parts.push(applyHeadCharBudget(card.content, PERSONA_CARD_INJECT_MAX_CHARS));

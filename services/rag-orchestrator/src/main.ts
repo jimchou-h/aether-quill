@@ -83,6 +83,7 @@ import {
 } from './generation/write-chapter-prompt';
 import { indexChapterSummaryInQdrant } from './context/chapter-summary-memory';
 import { buildNarrativeContextText, type NarrativeContextMeta } from './context/narrative-context';
+import { resolveSegmentRewritePosition } from './context/segment-rewrite-position';
 import { type PersonaContextPayload } from './context/persona-snapshot';
 import { runPreviewRetrieval, type PreviewRetrievalRequest } from './retrieval/preview-retrieval';
 import {
@@ -371,9 +372,12 @@ async function getGenerationContext(
   currentChapterNo?: number,
   options?: {
     includeNextChapterHead?: boolean;
+    includePriorChapterTail?: boolean;
+    suppressNextChapterHead?: boolean;
     includePriorChapterSummaries?: boolean;
     includeChapterSummaryMemory?: boolean;
     includeAppearingStaticCards?: boolean;
+    evidenceDocumentIds?: string[];
     appearingCharacters?: string[];
     eventCardQueryText?: string;
   }
@@ -403,9 +407,12 @@ async function getGenerationContext(
     appearingCharacters: options?.appearingCharacters,
     outlineMatchingQuery: chapter?.structuredMatchingText,
     includeNextChapterHead: options?.includeNextChapterHead,
+    includePriorChapterTail: options?.includePriorChapterTail,
+    suppressNextChapterHead: options?.suppressNextChapterHead,
     includePriorChapterSummaries: options?.includePriorChapterSummaries,
     includeChapterSummaryMemory: options?.includeChapterSummaryMemory,
     includeAppearingStaticCards: options?.includeAppearingStaticCards,
+    evidenceDocumentIds: options?.evidenceDocumentIds,
     eventCardMemoryEnabled: ctx.eventCardMemoryEnabled === true,
     eventCards: ctx.eventCards,
     eventCardQueryText: options?.eventCardQueryText ?? chapter?.structuredMatchingText ?? '',
@@ -1068,6 +1075,7 @@ app.post('/api/generate', async (req, res) => {
 
   let retrievedChunkIds: string[] = [];
   let retrievedEvidence = '';
+  let selectedEvidenceDocumentIds: string[] = [];
   let retrievedFullDocuments: Array<Record<string, unknown>> = [];
 
   let sseHeadersOpened = false;
@@ -1169,6 +1177,7 @@ app.post('/api/generate', async (req, res) => {
           retrievalMode: merged.retrievalMode,
           retrievalSkippedNoStructured: merged.retrievalSkippedNoStructured,
         };
+        selectedEvidenceDocumentIds = merged.evidenceDocumentIds;
         retrievalQuery = merged.query.trim() ? merged.query : retrievalQuery;
         retrievedEvidence = merged.evidenceText;
         retrievedChunkIds = merged.chunks
@@ -1226,11 +1235,28 @@ app.post('/api/generate', async (req, res) => {
       omitProjectSystemPrompt: true,
     };
   } else {
+    const segmentPosition = resolveSegmentRewritePosition(tk, extra);
+    const nextAllowed = shouldIncludeNextChapterHead({ templateKey: tk, extra });
     generationContext = await getGenerationContext(projectId, narrativeCurrentChapter, {
-      includeNextChapterHead: shouldIncludeNextChapterHead({ templateKey: tk, extra }),
+      includePriorChapterTail: segmentPosition?.first,
+      suppressNextChapterHead: segmentPosition ? !segmentPosition.last || !nextAllowed : false,
+      includeNextChapterHead: nextAllowed && (segmentPosition?.last ?? true),
       includePriorChapterSummaries: shouldIncludePriorChapterNarrative(tk),
       includeChapterSummaryMemory: shouldIncludePriorChapterNarrative(tk),
       includeAppearingStaticCards: shouldIncludePriorChapterNarrative(tk),
+      evidenceDocumentIds:
+        segmentPosition && retrievedEvidence.trim()
+          ? retrievedFullDocuments
+              .filter(
+                (doc) =>
+                  doc.docType === 'persona_card' &&
+                  typeof doc.documentId === 'string' &&
+                  selectedEvidenceDocumentIds.includes(doc.documentId) &&
+                  typeof doc.content === 'string' &&
+                  Boolean(doc.content.trim())
+              )
+              .map((doc) => String(doc.documentId))
+          : undefined,
       appearingCharacters: parseAppearingCharactersFromExtra(extra),
       eventCardQueryText:
         typeof extra?.retrievalInstruction === 'string'

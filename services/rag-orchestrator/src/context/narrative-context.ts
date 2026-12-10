@@ -78,12 +78,15 @@ export type NarrativeContextBuildInput = {
   outlineMatchingQuery?: string;
   /** 章节优化：注入第 N+1 章开头只读锚点（复用 priorChapterTailChars 预算） */
   includeNextChapterHead?: boolean;
+  includePriorChapterTail?: boolean;
+  suppressNextChapterHead?: boolean;
   /** 默认 true。按场成稿关掉：范围内原文 + 前后只读衔接已够。 */
   includePriorChapterSummaries?: boolean;
   /** 默认 true。按场成稿关掉语义记忆摘要。 */
   includeChapterSummaryMemory?: boolean;
   /** 默认 true。按场成稿关掉：角色卡已在检索证据，叙事只留快照。 */
   includeAppearingStaticCards?: boolean;
+  evidenceDocumentIds?: string[];
   /** 事件卡跨章记忆（开关打开时才应传入） */
   eventCards?: ContextEventCard[];
   eventCardMemoryEnabled?: boolean;
@@ -174,7 +177,11 @@ export async function buildNarrativeContextText(
   const appearingNames = resolveAppearingNames(input);
 
   // §1 前章正文尾部衔接
-  let priorTail = resolvePriorChapterTail(input.chapters, currentChapterNo ?? 0, tailChars);
+  let priorTail = resolvePriorChapterTail(
+    input.chapters,
+    currentChapterNo ?? 0,
+    input.includePriorChapterTail === false ? 0 : tailChars
+  );
   if (currentChapterNo && currentChapterNo > 1 && !priorTail.skipped && priorTail.text) {
     sections.push(`【前章衔接】\n${priorTail.text}`);
   } else if (currentChapterNo && currentChapterNo > 1 && tailChars > 0) {
@@ -209,6 +216,7 @@ export async function buildNarrativeContextText(
           currentChapterNo,
           staticCardMaxChars: personaMax,
           includeStaticCard: input.includeAppearingStaticCards,
+          evidenceDocumentIds: input.evidenceDocumentIds,
         })
       : { text: '', injectedNames: [] };
 
@@ -303,7 +311,11 @@ export async function buildNarrativeContextText(
   );
 
   // §6 下章开头锚点（章节优化专用，防止改写时与下章冲突）
-  let nextHead = resolveNextChapterHead(input.chapters, currentChapterNo ?? 0, tailChars);
+  let nextHead = resolveNextChapterHead(
+    input.chapters,
+    currentChapterNo ?? 0,
+    input.suppressNextChapterHead ? 0 : tailChars
+  );
   if (input.includeNextChapterHead && currentChapterNo && !nextHead.skipped && nextHead.text) {
     sections.push(
       `【下章衔接】（第${nextHead.chapterNo}章开头只读锚点，改写本章末勿与之矛盾，勿提前写入下章情节）\n${nextHead.text}`
