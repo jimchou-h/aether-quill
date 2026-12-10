@@ -102,6 +102,7 @@ import {
 } from './context/chapter-summary-memory';
 import { buildNarrativeContextText, type NarrativeContextMeta } from './context/narrative-context';
 import { resolveDiscussionSourceEvidence } from './context/discussion-source-evidence';
+import { resolveSegmentRewritePosition } from './context/segment-rewrite-position';
 import { type PersonaContextPayload } from './context/persona-snapshot';
 import { runPreviewRetrieval, type PreviewRetrievalRequest } from './retrieval/preview-retrieval';
 import {
@@ -418,10 +419,13 @@ async function getGenerationContext(
   currentChapterNo?: number,
   options?: {
     includeNextChapterHead?: boolean;
+    includePriorChapterTail?: boolean;
+    suppressNextChapterHead?: boolean;
     includePriorChapterSummaries?: boolean;
     includeChapterSummaryMemory?: boolean;
     includeAppearingStaticCards?: boolean;
     includePersonas?: boolean;
+    evidenceDocumentIds?: string[];
     appearingCharacters?: string[];
     eventCardQueryText?: string;
     discussionEvidenceText?: string;
@@ -456,9 +460,12 @@ async function getGenerationContext(
     appearingCharacters: options?.appearingCharacters,
     outlineMatchingQuery: chapter?.structuredMatchingText,
     includeNextChapterHead: options?.includeNextChapterHead,
+    includePriorChapterTail: options?.includePriorChapterTail,
+    suppressNextChapterHead: options?.suppressNextChapterHead,
     includePriorChapterSummaries: options?.includePriorChapterSummaries,
     includeChapterSummaryMemory: options?.includeChapterSummaryMemory,
     includeAppearingStaticCards: options?.includeAppearingStaticCards,
+    evidenceDocumentIds: options?.evidenceDocumentIds,
     // 下一章讨论只吃作者当前提供的话题与三行摘要派生依据；旧事件卡不参与。
     eventCardMemoryEnabled:
       options?.templateKey?.trim() !== 'next_chapter_discussion' &&
@@ -1200,6 +1207,7 @@ app.post('/api/generate', async (req, res) => {
 
   let retrievedChunkIds: string[] = [];
   let retrievedEvidence = '';
+  let selectedEvidenceDocumentIds: string[] = [];
   let retrievedFullDocuments: Array<Record<string, unknown>> = [];
 
   let sseHeadersOpened = false;
@@ -1320,6 +1328,7 @@ app.post('/api/generate', async (req, res) => {
           retrievalMode: merged.retrievalMode,
           retrievalSkippedNoStructured: merged.retrievalSkippedNoStructured,
         };
+        selectedEvidenceDocumentIds = merged.evidenceDocumentIds;
         retrievalQuery = merged.query.trim() ? merged.query : retrievalQuery;
         retrievedEvidence = merged.evidenceText;
         retrievedChunkIds = merged.chunks
@@ -1380,13 +1389,30 @@ app.post('/api/generate', async (req, res) => {
       omitProjectSystemPrompt: true,
     };
   } else {
+    const segmentPosition = resolveSegmentRewritePosition(tk, extra);
+    const nextAllowed = shouldIncludeNextChapterHead({ templateKey: tk, extra });
     generationContext = await getGenerationContext(projectId, narrativeCurrentChapter, {
       templateKey: tk,
-      includeNextChapterHead: shouldIncludeNextChapterHead({ templateKey: tk, extra }),
+      includePersonas: tk !== 'next_chapter_discussion',
+      includePriorChapterTail: segmentPosition?.first,
+      suppressNextChapterHead: segmentPosition ? !segmentPosition.last || !nextAllowed : false,
+      includeNextChapterHead: nextAllowed && (segmentPosition?.last ?? true),
       includePriorChapterSummaries: shouldIncludePriorChapterNarrative(tk),
       includeChapterSummaryMemory: shouldIncludePriorChapterNarrative(tk),
       includeAppearingStaticCards: shouldIncludePriorChapterNarrative(tk),
-      includePersonas: tk !== 'next_chapter_discussion',
+      evidenceDocumentIds:
+        segmentPosition && retrievedEvidence.trim()
+          ? retrievedFullDocuments
+              .filter(
+                (doc) =>
+                  doc.docType === 'persona_card' &&
+                  typeof doc.documentId === 'string' &&
+                  selectedEvidenceDocumentIds.includes(doc.documentId) &&
+                  typeof doc.content === 'string' &&
+                  Boolean(doc.content.trim())
+              )
+              .map((doc) => String(doc.documentId))
+          : undefined,
       appearingCharacters: parseAppearingCharactersFromExtra(extra),
       eventCardQueryText:
         typeof extra?.retrievalInstruction === 'string'
