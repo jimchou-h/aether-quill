@@ -17,6 +17,7 @@ import {
 } from '@aether-quill/config';
 import { ChunkWithEmbedding } from './types';
 import {
+  CHAPTER_SUMMARY_DOC_TYPE,
   createQdrantClientFromEnv,
   ensureProjectChunkCollection,
   projectChunksCollectionName,
@@ -90,9 +91,12 @@ export class VectorStore {
         limit: topK,
         with_payload: true,
         score_threshold: minScore,
-        // 下一章讨论的分条索引与知识库 chunk 共用集合，不参与普通写作检索。
+        // 章节摘要和讨论分条共用此集合，由各自的召回查询读取。
         filter: {
-          must_not: [{ key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } }],
+          must_not: [
+            { key: 'doc_type', match: { value: CHAPTER_SUMMARY_DOC_TYPE } },
+            { key: 'doc_type', match: { value: DISCUSSION_SUMMARY_ENTRY_DOC_TYPE } },
+          ],
         },
       });
 

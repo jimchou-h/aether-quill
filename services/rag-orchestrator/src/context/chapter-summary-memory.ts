@@ -10,6 +10,7 @@
 import { getEmbeddingProvider } from '@aether-quill/model-providers';
 import { createHash } from 'node:crypto';
 import {
+  CHAPTER_SUMMARY_DOC_TYPE,
   createQdrantClientFromEnv,
   ensureProjectChunkCollection,
   projectChunksCollectionName,
@@ -23,8 +24,6 @@ import {
 } from '@aether-quill/config';
 import { MEMORY_CHAPTER_SUMMARY_EMBED_MAX_CHARS } from '../retrieval/knowledge-retrieval';
 import type { ChapterSummaryInput } from './prior-chapter-summaries';
-
-export const CHAPTER_SUMMARY_DOC_TYPE = 'chapter_summary';
 
 function stablePointId(projectId: string, chapterNo: number): string {
   const hex = createHash('sha256')

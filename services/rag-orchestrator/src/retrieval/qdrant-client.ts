@@ -1,6 +1,8 @@
 import { QdrantClient } from '@qdrant/js-client-rest';
 import type { ResolvedRagInfrastructureEnv } from '@aether-quill/config';
 
+export const CHAPTER_SUMMARY_DOC_TYPE = 'chapter_summary';
+
 export function projectChunksCollectionName(projectId: string): string {
   const safe = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `aq_${safe}_chunks`;

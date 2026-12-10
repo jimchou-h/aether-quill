@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { SiliconFlowEmbeddingProvider } from '@aether-quill/model-providers';
+import { QdrantClient } from '@qdrant/js-client-rest';
+import { runPreviewRetrieval } from './preview-retrieval';
+import { Reranker } from './reranker';
+import { VectorStore } from './vector-store';
+
+test('章摘要只进入语义记忆，设定文档仍进入其他文档', async (t) => {
+  const embeddingEnv = {
+    EMBEDDING_PROVIDER: 'siliconflow',
+    EMBEDDING_MODEL: 'test-embedding',
+    SILICONFLOW_API_KEY: 'test-key',
+  };
+  for (const [key, value] of Object.entries(embeddingEnv)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  t.mock.method(SiliconFlowEmbeddingProvider.prototype, 'embed', async () => ({
+    embeddings: [[1, 0]],
+  }));
+  t.mock.method(QdrantClient.prototype, 'getCollection', async () => ({}));
+
+  const points = [
+    {
+      id: 1,
+      score: 0.99,
+      payload: {
+        document_id: 'chapter-summary:12',
+        doc_type: 'chapter_summary',
+        chapter_no: 12,
+        docTitle: '钥匙交接',
+        content: '林策把钥匙交给顾宁。',
+      },
+    },
+    {
+      id: 2,
+      score: 0.98,
+      payload: {
+        document_id: 'discussion-summary:12',
+        doc_type: 'discussion_summary_entry',
+        content: '讨论专用的章节摘要条目。',
+      },
+    },
+    {
+      id: 3,
+      score: 0.95,
+      payload: {
+        document_id: 'key-setting',
+        doc_type: 'world_setting',
+        docTitle: '钥匙设定',
+        content: '钥匙只能开启北门。',
+      },
+    },
+  ];
+  type MatchCondition = { key: string; match: { value: string } };
+  t.mock.method(
+    QdrantClient.prototype,
+    'search',
+    async (
+      _collection: string,
+      {
+        filter,
+        limit,
+      }: { filter?: { must?: MatchCondition[]; must_not?: MatchCondition[] }; limit: number }
+    ) => {
+      return points
+        .filter(({ payload }) => {
+          const matches = ({ key, match }: MatchCondition) =>
+            (payload as Record<string, unknown>)[key] === match.value;
+          return (filter?.must ?? []).every(matches) && !(filter?.must_not ?? []).some(matches);
+        })
+        .slice(0, limit);
+    }
+  );
+
+  const preview = await runPreviewRetrieval(new VectorStore(), new Reranker(), 'http://unused', {
+    projectId: 'preview-evidence-test',
+    chapterNo: 80,
+    prompt: '顾宁用钥匙试着开启北门',
+    retrievalMode: 'vector_only',
+    projectCtx: {
+      outlineSummary: '',
+      personaProfile: '',
+      chapters: [],
+      chapterSummaryPromptCount: 0,
+      chapterSummaryMemoryCount: 3,
+    },
+  });
+
+  assert.deepEqual(
+    preview.items.map(({ pool, id, preview }) => [pool, id, preview]),
+    [
+      ['other_docs', 'key-setting', '钥匙只能开启北门。'],
+      ['memory_chapters', 'memory:12', '林策把钥匙交给顾宁。'],
+    ]
+  );
+});
