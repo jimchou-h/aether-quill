@@ -14,6 +14,7 @@ export interface DiscussionPersonaCardSource {
   id: string;
   title: string;
   content: string;
+  personaId?: string | null;
 }
 
 export type DiscussionPersonaCardStatus = 'included' | 'partial' | 'excluded';
@@ -115,7 +116,7 @@ export function assembleDiscussionPersonaCards(input: {
         continue;
       }
       partial = true;
-      injected = content.slice(0, partialContentMax);
+      injected = content.slice(0, partialContentMax).trimEnd();
     }
 
     const block = `${titleLine}${partial ? PARTIAL_SUFFIX : ''}\n${injected}`;

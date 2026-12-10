@@ -16,6 +16,7 @@ const CHAPTER_STATES: NonNullable<PersistedPersona['chapterStates']> = [
     appeared: true,
     snapshot: { clothing: '斗篷', status: '负伤' },
     summaryLine: '着装：斗篷；状态：负伤',
+    sourceContentHash: 'a'.repeat(64),
     updatedAt: '2026-12-01T00:00:00.000Z',
   },
 ];
@@ -103,7 +104,6 @@ test('PG 加载人物时恢复 chapterStates，重启后状态仍可读', async 
     indexJobs: [],
     summaryJobs: [],
     relationEvents: [],
-    eventCards: [],
   };
   const prisma = {
     project: {
@@ -115,7 +115,6 @@ test('PG 加载人物时恢复 chapterStates，重启后状态仍可读', async 
   const loaded = await loadWorkspaceFromPostgres(prisma);
   assert.ok(loaded);
   const persona = loaded!.personas.p1[0];
-  assert.equal(persona?.chapterStates?.length, 1);
-  assert.equal(persona?.chapterStates?.[0]?.summaryLine, '着装：斗篷；状态：负伤');
+  assert.deepEqual(persona?.chapterStates, CHAPTER_STATES);
   assert.equal(persona?.lastAppearedChapterNo, 2);
 });

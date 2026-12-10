@@ -21,7 +21,11 @@ import {
   collectPersonaStatusChapterOptions,
   resolvePersonaStatusForView,
 } from '../utils/personaChapterStatus';
-import { formatPersonaStateDisplay } from '../utils/personaStateDisplay';
+import {
+  PERSONA_STATE_INCOMPLETE_HINT,
+  formatPersonaStateDisplay,
+  personaStateEditPayload,
+} from '../utils/personaStateDisplay';
 
 type PersonaViewMode = 'table' | 'cards' | 'graph';
 
@@ -49,6 +53,8 @@ const documents = ref<DocumentItem[]>([]);
 const personaName = shallowRef('');
 const personaProfile = shallowRef('');
 const personaState = shallowRef('');
+const originalState = shallowRef('');
+const initialStateDisplay = shallowRef('');
 
 const linkedPersonaCardByPersonaId = computed(() => buildLinkedPersonaCardMap(documents.value));
 
@@ -137,7 +143,10 @@ function startEdit(persona: PersonaItem) {
   personaName.value = persona.name;
   personaProfile.value = persona.profile;
   const displayState = formatPersonaStateDisplay(persona.state);
-  personaState.value = displayState === '待更新' ? '' : displayState;
+  originalState.value = persona.state;
+  personaState.value =
+    displayState === '待更新' || displayState === PERSONA_STATE_INCOMPLETE_HINT ? '' : displayState;
+  initialStateDisplay.value = personaState.value;
   showPersonaModal.value = true;
 }
 
@@ -243,7 +252,11 @@ async function handleSubmitPersona() {
     const payload = {
       name: personaName.value.trim(),
       profile: personaProfile.value.trim(),
-      state: personaState.value.trim() || undefined,
+      ...personaStateEditPayload(
+        personaState.value,
+        initialStateDisplay.value,
+        !!editingPersonaId.value
+      ),
     };
 
     if (editingPersonaId.value) {
@@ -526,6 +539,14 @@ onMounted(() => {
           placeholder="例如：清醒，尚未饮酒"
         />
       </label>
+      <p
+        v-if="
+          editingPersonaId &&
+          formatPersonaStateDisplay(originalState) === PERSONA_STATE_INCOMPLETE_HINT
+        "
+      >
+        {{ PERSONA_STATE_INCOMPLETE_HINT }}；留空保存其他修改时保留原状态。
+      </p>
 
       <template #footer>
         <button

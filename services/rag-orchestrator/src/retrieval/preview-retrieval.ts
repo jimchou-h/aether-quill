@@ -18,7 +18,10 @@ import {
   type ChapterSummaryInput,
 } from '../context/prior-chapter-summaries';
 import { resolvePriorChapterTail } from '../context/prior-chapter-tail';
-import { buildPersonaSnapshotSection } from '../context/persona-snapshot';
+import {
+  buildPersonaSnapshotContentHashes,
+  buildPersonaSnapshotSection,
+} from '../context/persona-snapshot';
 import {
   buildStructuredKnowledgeEvidence,
   retrieveKnowledgeForDraft,
@@ -134,6 +137,7 @@ export async function runPreviewRetrieval(
   const snapshotSection = buildPersonaSnapshotSection({
     personas: projectCtx.personas ?? [],
     currentChapterNo: chapterNo > 0 ? chapterNo : undefined,
+    chapterContentHashes: buildPersonaSnapshotContentHashes(projectCtx.chapters),
   });
   if (snapshotSection.text) {
     items.push({

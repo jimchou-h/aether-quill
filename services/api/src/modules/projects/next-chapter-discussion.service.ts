@@ -5,10 +5,11 @@
 
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import {
-  DISCUSSION_OUTLINE_MAX_CHARS,
+  DISCUSSION_CHAT_MAX_OUTPUT_TOKENS,
   DISCUSSION_OUTLINE_MAX_OUTPUT_TOKENS,
+  DISCUSSION_PERSONA_CARD_MAX_COUNT,
   buildDiscussionEvidenceRefs,
-  buildDiscussionEvidenceBlock,
+  deriveChapterSummaryIndexEntries,
   chapterOutlineFingerprint,
   chapterSummaryFingerprint,
   discussionContentVersion,
@@ -43,6 +44,14 @@ import {
   type DiscussionPersonaCardReportItem,
   type DiscussionPersonaCardSource,
 } from './next-chapter-discussion.persona-cards';
+import {
+  buildSummaryLineFromSnapshot,
+  formatPersonaSnapshotPromptLine,
+  isPersonaSnapshotCurrent,
+  resolvePersonaSnapshotAsOfChapter,
+  type PersonaChapterStateRecord,
+} from './persona-snapshot.util';
+import { hashChapterContent } from './chapter-content-hash.util';
 
 export class NextChapterDiscussionAccessDeniedError extends ForbiddenException {
   constructor() {
@@ -75,8 +84,15 @@ export interface NextChapterDiscussionProjectsPort {
   getWritingStyleGuide?(projectId: string): ProjectWritingStyleGuide | undefined;
   /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
   getPersonaCardsByIds?(projectId: string, cardIds: string[]): DiscussionPersonaCardSource[];
+  getPersonas?(projectId: string): Array<{
+    id: string;
+    name: string;
+    chapterStates?: PersonaChapterStateRecord[];
+  }>;
   /** 当前项目的角色卡标识与名称；仅供已鉴权的选择器与编排器排除使用。 */
   listPersonaCardOptions?(projectId: string): Array<{ id: string; title: string }>;
+  /** 当前项目仍存在、且可参与通用检索的非角色卡文档标识。 */
+  listCurrentDiscussionDocumentIds?(projectId: string): string[];
   resolveProjectSystemPromptText(projectId: string): string;
   /** 项目已发布的下一章讨论任务提示词；未发布时回退仓库默认。 */
   resolveTaskSystemPrompt?(projectId: string, templateKey: string): string | undefined;
@@ -109,6 +125,15 @@ export interface NextChapterDiscussionProjectsPort {
   ): boolean | 'draft_conflict' | 'chapter_conflict';
 }
 
+export interface DiscussionChapterReportItem {
+  chapterNo: number;
+  title?: string;
+  status: 'included' | 'partial' | 'excluded';
+  reason?: 'budget' | 'unavailable' | 'excerpt';
+  summaryStatus?: 'included' | 'partial' | 'missing' | 'stale' | 'budget';
+  chars: number;
+}
+
 export interface NextChapterDiscussionGenerationResult {
   ok: boolean;
   text: string;
@@ -118,6 +143,7 @@ export interface NextChapterDiscussionGenerationResult {
   finishReason?: string | null;
   /** 生成链路确认后的角色卡带入报告；缺省表示本轮无法确认是否入模。 */
   personaCards?: DiscussionPersonaCardReportItem[];
+  referenceChapters?: DiscussionChapterReportItem[];
 }
 
 export interface NextChapterDiscussionGateway {
@@ -137,6 +163,7 @@ export interface NextChapterDiscussionGateway {
     templateKey: string;
     systemPromptOverride?: string;
     context: Record<string, unknown>;
+    maxTokens?: number;
     callbacks: PipelineOrchestratorStreamCallbacks;
     signal?: AbortSignal;
   }): Promise<NextChapterDiscussionGenerationResult>;
@@ -166,6 +193,7 @@ export class OrchestratorNextChapterDiscussionGateway implements NextChapterDisc
       completed: result.completed,
       finishReason: result.finishReason,
       ...(result.personaCards ? { personaCards: result.personaCards } : {}),
+      ...(result.referenceChapters ? { referenceChapters: result.referenceChapters } : {}),
     };
   }
 
@@ -219,11 +247,8 @@ function summaryText(chapter: NextChapterDiscussionChapter): string {
   );
 }
 
-const RECENT_SUMMARY_COUNT = 3;
 const PRIOR_TAIL_CHARS = 600;
 const DISCUSSION_MAX_CHARS = 5_000;
-/** 话题链回溯的提问轮数：足以跨过多轮追问回到引入该话题的那一轮。 */
-const TOPIC_CHAIN_MAX_TURNS = 6;
 
 /** 省略式追问的指代标记（「那上一次…」「它后来…」）；「其他」「那么」等词不算。 */
 const ANAPHORA_RE = /(?<!其)(?:它|他|她)|(?:这事|此事|上述|上面|刚才|上一次|上次|后来)/u;
@@ -265,6 +290,9 @@ const ANAPHORA_SCAFFOLD_TERMS = [
   '他们',
   '她们',
   '其他',
+  '所有人',
+  '大家',
+  '众人',
   '它',
   '他',
   '她',
@@ -369,33 +397,6 @@ const FUNCTION_CHARS = new Set(
 );
 
 /** 连接词/口头语不算话题对象：「先看看」不能把上一轮的对象带回来。 */
-const DISCOURSE_BIGRAMS = new Set([
-  '看看',
-  '先看',
-  '再说',
-  '说说',
-  '聊聊',
-  '讨论',
-  '想问',
-  '请问',
-  '继续',
-  '接着',
-  '然后',
-  '关于',
-  '这个',
-  '那个',
-]);
-
-function isSubstantiveTopicToken(token: string): boolean {
-  if (token.length < 2) {
-    return false;
-  }
-  if (ANAPHORA_SCAFFOLD_TERMS.includes(token) || PREDICATE_BIGRAMS.has(token)) {
-    return false;
-  }
-  return !DISCOURSE_BIGRAMS.has(token) && ![...token].some((char) => FUNCTION_CHARS.has(char));
-}
-
 function mentionsUnseenTopic(question: string, previousUserTurns: string[]): boolean {
   const history = previousUserTurns.join('\n').toLowerCase();
   let rest = question;
@@ -439,12 +440,6 @@ export function shouldReusePreviousTopic(input: {
     return false;
   }
   return !mentionsUnseenTopic(question, input.previousUserTurns);
-}
-
-function substantiveTopicTokens(turns: string[]): Set<string> {
-  return new Set(
-    turns.flatMap((turn) => tokenizeDiscussionQuery(turn)).filter(isSubstantiveTopicToken)
-  );
 }
 
 /**
@@ -517,6 +512,7 @@ export class NextChapterDiscussionService {
     selectedDirection?: string;
     targetChapterNo: number;
     personaCardIds?: string[];
+    referenceChapterNos?: number[];
   }) {
     const chapters = this.projects.getChapters(input.projectId);
     // 采纳依据后正文又被改动的章：摘要滞后，不能再借讨论材料把旧线索当成已写事实。
@@ -531,191 +527,94 @@ export class NextChapterDiscussionService {
       ...refStaleNos,
       ...findSummaryPredatingContentChapterNos(chapters),
     ]);
-    // 只有共享实质话题词才并入近期问题；普通措辞重合（「先看看」）不得把旧对象带回来。
-    const questionTokens = new Set(tokenizeDiscussionQuery(input.question));
-    const relatedHistory = (input.history ?? [])
-      .filter((message) => message.role === 'user')
-      .slice(-3)
-      .map((message) => message.content)
-      .filter((content) =>
-        tokenizeDiscussionQuery(content).some(
-          (token) => questionTokens.has(token) && isSubstantiveTopicToken(token)
-        )
-      );
-    const direction = String(input.selectedDirection ?? '').trim();
-    const previousUserTurns = (input.history ?? [])
-      .filter((message) => message.role === 'user')
-      .map((message) => message.content)
-      // 话题链要能一路回溯到引入该话题的那一轮：窗口太短会把锚点轮挤出链外。
-      .slice(-TOPIC_CHAIN_MAX_TURNS);
-    // 当前话题链之外的提问属于已被换掉的话题：旧方向与旧线索不再参与本轮。
-    const topicChainTurns = resolveDiscussionTopicChain({
-      question: input.question,
-      previousUserTurns,
-    });
-    const olderUserTurns = previousUserTurns.slice(
-      0,
-      previousUserTurns.length - topicChainTurns.length
-    );
-    const questionTopicTokens = substantiveTopicTokens([input.question]);
-    const currentTopicTokens = substantiveTopicTokens([input.question, ...topicChainTurns]);
-    const olderTopicTokens = substantiveTopicTokens(olderUserTurns);
-    // 已选方向只按实质话题词参与检索：普通措辞重合不能把上轮方向带回本轮。
-    const directionTopicTokens = substantiveTopicTokens(direction ? [direction] : []);
-    const directionRelevant = [...currentTopicTokens].some((token) =>
-      directionTopicTokens.has(token)
-    );
-    // 换话题发生在链的起点：链首（或本轮问题）与更早的提问没有共同话题词即为换话题。
-    const chainAnchorTokens =
-      topicChainTurns.length > 0 ? substantiveTopicTokens(topicChainTurns) : questionTopicTokens;
-    const explicitTopicSwitch =
-      olderUserTurns.length > 0 &&
-      ![...chainAnchorTokens].some((token) => olderTopicTokens.has(token));
-    const queryText = [
-      input.question,
-      ...relatedHistory,
-      ...(directionRelevant ? [direction] : []),
-      ...topicChainTurns,
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const explicitNo = extractExplicitChapterNo(input.question);
-    const explicitChapter =
-      explicitNo && explicitNo < input.targetChapterNo
-        ? chapters.find((chapter) => chapter.chapterNo === explicitNo)
-        : undefined;
-
-    const memoryCount = this.projects.getChapterSummaryMemoryCount(input.projectId);
-    // 把当前摘要指纹带给检索层：过期索引先被剔除，再按章计数。
-    const chapterFingerprints: Record<string, string> = {};
-    for (const chapter of chapters) {
-      if (
-        chapter.chapterNo < input.targetChapterNo &&
-        chapter.summary?.trim() &&
-        !recallStaleNos.has(chapter.chapterNo)
-      ) {
-        chapterFingerprints[String(chapter.chapterNo)] = chapterSummaryFingerprint(chapter.summary);
+    // 不按话题、章号提及或语义记忆配置扩展作者的选择。
+    const requestedNos = [
+      ...new Set(
+        (Array.isArray(input.referenceChapterNos)
+          ? input.referenceChapterNos
+          : chapters.some((chapter) => chapter.chapterNo === input.targetChapterNo - 1)
+            ? [input.targetChapterNo - 1]
+            : []
+        ).filter((n): n is number => Number.isSafeInteger(n) && n > 0)
+      ),
+    ];
+    // 仅在作者实际勾选时优先上一章；其余章保持原有勾选顺序。
+    const previousNo = input.targetChapterNo - 1;
+    if (requestedNos.includes(previousNo)) {
+      requestedNos.splice(requestedNos.indexOf(previousNo), 1);
+      requestedNos.unshift(previousNo);
+    }
+    const byNo = new Map(chapters.map((chapter) => [chapter.chapterNo, chapter]));
+    const chapterReport: DiscussionChapterReportItem[] = [];
+    const historicalEvidence: DiscussionEvidenceBlock[] = [];
+    const includedSummaries: Array<{ chapter: NextChapterDiscussionChapter; text: string }> = [];
+    // 包含 Prompt 标题和块间分隔符，报告与实际送入模型的区块保持同一预算。
+    let remaining = DISCUSSION_MAX_CHARS - '【历史线索·已写事实】'.length - 2;
+    for (const chapterNo of requestedNos) {
+      const chapter = byNo.get(chapterNo);
+      if (!chapter || chapterNo >= input.targetChapterNo) {
+        chapterReport.push({ chapterNo, status: 'excluded', reason: 'unavailable', chars: 0 });
+        continue;
+      }
+      const savedSummary = chapter.summary?.trim() ?? '';
+      const noSummary = !savedSummary ? 'missing' : recallStaleNos.has(chapterNo) ? 'stale' : null;
+      const tail =
+        chapterNo === input.targetChapterNo - 1 ? tailOf(chapter.content, PRIOR_TAIL_CHARS) : '';
+      const excerpt = noSummary && !tail ? tailOf(chapter.content, 400) : '';
+      const tailBlock = tail ? `章节结尾：${tail}\n` : '';
+      const summaryHeading = '已保存章节摘要：\n';
+      const content = noSummary
+        ? tailBlock.trimEnd() || (excerpt ? `正文摘录：${excerpt}` : '')
+        : `${tailBlock}${summaryHeading}${savedSummary}`;
+      const prefix = `第${chapterNo}章 ${chapter.title}：`;
+      const separatorLength = historicalEvidence.length > 0 ? 2 : 0;
+      if (!content || remaining <= prefix.length + separatorLength) {
+        chapterReport.push({
+          chapterNo,
+          title: chapter.title,
+          status: 'excluded',
+          reason: content ? 'budget' : 'unavailable',
+          summaryStatus: noSummary ?? 'budget',
+          chars: 0,
+        });
+        continue;
+      }
+      const text = content.slice(0, remaining - prefix.length - separatorLength);
+      const blockText = prefix + text;
+      const includedSummaryChars = text.length - tailBlock.length - summaryHeading.length;
+      const summaryStatus =
+        noSummary ??
+        (includedSummaryChars <= 0
+          ? 'budget'
+          : includedSummaryChars < savedSummary.length
+            ? 'partial'
+            : 'included');
+      remaining -= blockText.length + separatorLength;
+      historicalEvidence.push({ chapterNo, blockText });
+      chapterReport.push({
+        chapterNo,
+        title: chapter.title,
+        status: text.length < content.length ? 'partial' : 'included',
+        ...(noSummary
+          ? { reason: 'excerpt' as const }
+          : text.length < content.length
+            ? { reason: 'budget' as const }
+            : {}),
+        summaryStatus,
+        chars: blockText.length,
+      });
+      if (!noSummary && includedSummaryChars > 0) {
+        includedSummaries.push({ chapter, text: savedSummary.slice(0, includedSummaryChars) });
       }
     }
-    const recallWith = async (query: string) => {
-      // 语义记忆章节数为 0 时完全不发向量查询（显式章号仍走字面召回）。
-      const semanticHits =
-        memoryCount > 0 && this.projects.retrieveDiscussionEntryHits
-          ? (
-              await this.projects.retrieveDiscussionEntryHits(input.projectId, query, {
-                targetChapterNo: input.targetChapterNo,
-                maxCount: Math.max(3, memoryCount * 2),
-                chapterFingerprints,
-              })
-            ).filter((hit) => !recallStaleNos.has(hit.chapterNo))
-          : [];
-      return recallDiscussionChapterEvidence({
-        projectId: input.projectId,
-        // 过期摘要先剔除再按章计数，避免失效旧章挤掉有效候选。
-        chapters: chapters
-          .filter((chapter) => !recallStaleNos.has(chapter.chapterNo))
-          .map((chapter) => ({
-            chapterNo: chapter.chapterNo,
-            title: chapter.title,
-            summary: summaryText(chapter),
-            ...(chapter.summaryUpdatedAt ? { summaryUpdatedAt: chapter.summaryUpdatedAt } : {}),
-            ...(chapter.summaryContentVersion
-              ? { summaryContentVersion: chapter.summaryContentVersion }
-              : {}),
-            ...(chapter.summarySource ? { summarySource: chapter.summarySource } : {}),
-            ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
-            ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
-          })),
-        targetChapterNo: input.targetChapterNo,
-        queryText: query,
-        selectedDirection: directionRelevant ? direction : '',
-        autoMemoryCount: memoryCount,
-        maxChars: DISCUSSION_MAX_CHARS,
-        semanticHits,
-      });
-    };
-
-    const recall = await recallWith(queryText);
-
-    const priorChapter = chapters.find(
-      (chapter) => chapter.chapterNo === input.targetChapterNo - 1
-    );
-    const priorTail = priorChapter ? tailOf(priorChapter.content, PRIOR_TAIL_CHARS) : '';
-    const explicitChapterNo = explicitChapter?.chapterNo;
-    // 点名章的历史命中并入点名材料，避免同章情节进入两份材料。
-    const historyChapters = recall.chapters.filter(
-      (chapter) => chapter.chapterNo !== explicitChapterNo
-    );
-    const recalledNos = new Set(recall.chapters.map((chapter) => chapter.chapterNo));
-    const recentSummaries = chapters
-      .filter((chapter) => chapter.chapterNo < input.targetChapterNo)
-      .filter(
-        (chapter) => !recalledNos.has(chapter.chapterNo) && chapter.chapterNo !== explicitChapterNo
-      )
-      // 明确换话题时，只在近期摘要里保留与新话题相关或中性的章；
-      // 仍属于旧话题的摘要不得借「近期」身份把旧线索带回 Prompt。
-      .filter((chapter) => {
-        if (!explicitTopicSwitch) {
-          return true;
-        }
-        const tokens = tokenizeDiscussionQuery(chapter.summary);
-        const relatedToNewTopic = tokens.some((token) => currentTopicTokens.has(token));
-        const relatedToOldTopic = tokens.some((token) => olderTopicTokens.has(token));
-        return relatedToNewTopic || !relatedToOldTopic;
-      })
-      .flatMap((chapter) => {
-        if (!recallStaleNos.has(chapter.chapterNo)) {
-          return [
-            { chapterNo: chapter.chapterNo, title: chapter.title, text: summaryText(chapter) },
-          ];
-        }
-        // 摘要滞后于正文：只给当前正文摘录，旧伏笔不随摘要回流。
-        const excerpt = tailOf(chapter.content, 400);
-        return excerpt
-          ? [{ chapterNo: chapter.chapterNo, title: chapter.title, text: `正文摘录：${excerpt}` }]
-          : [];
-      })
-      .slice(-RECENT_SUMMARY_COUNT);
-
-    const historyBlock =
-      historyChapters.length > 0
-        ? buildDiscussionEvidenceBlock(historyChapters, DISCUSSION_MAX_CHARS)
-        : { text: '', truncated: false };
-    const historicalEvidence: DiscussionEvidenceBlock[] = historyBlock.text
-      ? [{ chapterNo: historyChapters[0]?.chapterNo ?? 0, blockText: historyBlock.text }]
-      : [];
-    const explicitChapterMaterials =
-      explicitChapter && recallStaleNos.has(explicitChapter.chapterNo)
-        ? (() => {
-            // 点名章摘要已滞后：只给当前正文摘录，不给旧摘要。
-            const excerpt = tailOf(explicitChapter.content, 400);
-            return excerpt
-              ? [
-                  {
-                    chapterNo: explicitChapter.chapterNo,
-                    title: explicitChapter.title,
-                    text: `正文摘录：${excerpt}`,
-                  },
-                ]
-              : [];
-          })()
-        : explicitChapter
-          ? [
-              {
-                chapterNo: explicitChapter.chapterNo,
-                title: explicitChapter.title,
-                text: `${summaryText(explicitChapter)}\n正文摘录：${tailOf(explicitChapter.content, 400)}`,
-              },
-            ]
-          : [];
 
     const requestedCardIds = normalizeDiscussionPersonaCardIds(input.personaCardIds);
+    const cards = requestedCardIds.length
+      ? (this.projects.getPersonaCardsByIds?.(input.projectId, requestedCardIds) ?? [])
+      : [];
     const personaCards = assembleDiscussionPersonaCards({
       requestedIds: requestedCardIds,
-      cards:
-        requestedCardIds.length > 0
-          ? (this.projects.getPersonaCardsByIds?.(input.projectId, requestedCardIds) ?? [])
-          : [],
+      cards,
     });
     // 编排器据此把当前项目的角色卡从通用检索证据中排除；旧索引与旧上下文都不得再带入卡正文。
     const personaCardDocumentIds = (this.projects.listPersonaCardOptions?.(input.projectId) ?? [])
@@ -723,18 +622,69 @@ export class NextChapterDiscussionService {
       .filter(Boolean);
 
     return {
-      chapters,
-      recall,
-      historicalTruncated: historyBlock.truncated,
-      priorTail,
-      recentSummaries,
+      chaptersByNo: byNo,
+      chapterReport,
+      includedSummaries,
+      historicalTruncated: chapterReport.some((item) => item.reason === 'budget'),
+      priorTail: '',
+      recentSummaries: [],
       historicalEvidence,
-      explicitChapterMaterials,
-      // Prompt 组装沿用检索的同一判断：被判为无关的旧方向不得再作为本轮当前指示。
-      relevantDirection: directionRelevant ? direction : '',
+      explicitChapterMaterials: [],
+      relevantDirection: '',
       personaCards,
+      cards,
       personaCardDocumentIds,
+      currentDocumentIds: this.projects.listCurrentDiscussionDocumentIds?.(input.projectId),
     };
+  }
+
+  private outlinePersonaStates(
+    projectId: string,
+    targetChapterNo: number,
+    materials: Awaited<ReturnType<NextChapterDiscussionService['buildMaterials']>>
+  ): string {
+    const includedCardIds = new Set(
+      materials.personaCards.report
+        .filter((item) => item.status !== 'excluded')
+        .map((item) => item.cardId)
+    );
+    const selectedPersonaIds = new Set(
+      materials.cards.filter((card) => includedCardIds.has(card.id)).map((card) => card.personaId)
+    );
+    const previousNo = targetChapterNo - 1;
+    const usePreviousCast =
+      materials.personaCards.report.length === 0 &&
+      materials.chapterReport.some(
+        (item) => item.chapterNo === previousNo && item.status !== 'excluded'
+      );
+    const lines: string[] = [];
+    for (const persona of this.projects.getPersonas?.(projectId) ?? []) {
+      const latest = resolvePersonaSnapshotAsOfChapter(persona.chapterStates, targetChapterNo);
+      const included =
+        selectedPersonaIds.has(persona.id) ||
+        (usePreviousCast && latest?.chapterNo === previousNo && latest.appeared);
+      if (!included || !latest) {
+        continue;
+      }
+      if (latest.sourceContentHash) {
+        const chapter = materials.chaptersByNo.get(latest.chapterNo);
+        const hash = chapter
+          ? (chapter.contentHash ?? hashChapterContent(chapter.content))
+          : undefined;
+        if (!isPersonaSnapshotCurrent(latest, hash)) {
+          continue;
+        }
+      }
+      const state =
+        buildSummaryLineFromSnapshot(latest.snapshot ?? {}) || latest.summaryLine?.trim();
+      if (state && state !== '待更新') {
+        lines.push(formatPersonaSnapshotPromptLine(persona.name, latest));
+        if (lines.length >= DISCUSSION_PERSONA_CARD_MAX_COUNT) {
+          break;
+        }
+      }
+    }
+    return lines.join('\n');
   }
 
   /** 已鉴权的角色卡选择器数据源：只返回标识与名称，不返回卡片内容。 */
@@ -754,6 +704,7 @@ export class NextChapterDiscussionService {
     history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
     personaCardIds?: string[];
+    referenceChapterNos?: number[];
     sse: Pick<SseStreamContext, 'writeEvent' | 'isAborted' | 'abortSignal'>;
   }): Promise<void> {
     input = clampDiscussionInput(input);
@@ -769,7 +720,7 @@ export class NextChapterDiscussionService {
       question: input.question.trim(),
       targetChapterNo: input.targetChapterNo,
       history: input.history,
-      selectedDirection: materials.relevantDirection,
+      selectedDirection: input.selectedDirection,
       priorTail: materials.priorTail,
       recentSummaries: materials.recentSummaries,
       historicalEvidence: materials.historicalEvidence,
@@ -794,6 +745,7 @@ export class NextChapterDiscussionService {
       projectId: input.projectId,
       prompt,
       templateKey: NEXT_CHAPTER_DISCUSSION_TEMPLATE_KEY,
+      maxTokens: DISCUSSION_CHAT_MAX_OUTPUT_TOKENS,
       systemPromptOverride: taskInstruction,
       context: {
         chapterNo: input.targetChapterNo,
@@ -802,14 +754,10 @@ export class NextChapterDiscussionService {
         omitNextChapterHead: true,
         // 讨论材料已由服务端组装，关闭编排器侧重复的前章尾部/近期摘要注入。
         priorChapterTailChars: 0,
-        discussionEvidence: {
-          recalledChapterNos: materials.recall.chapters.map((chapter) => chapter.chapterNo),
-          autoLimit: materials.recall.meta.autoLimit,
-          selectedCount: materials.recall.meta.selectedCount,
-          budgetTruncated: materials.historicalTruncated,
-        },
         // 报告由生成链路确认后才回报：编排器在模型调用成功结束的事件里原样回传。
         discussionPersonaCardReport: materials.personaCards.report,
+        discussionChapterReport: materials.chapterReport,
+        discussionCurrentDocumentIds: materials.currentDocumentIds,
         ...(materials.personaCardDocumentIds.length > 0
           ? { discussionPersonaCardDocumentIds: materials.personaCardDocumentIds }
           : {}),
@@ -819,6 +767,9 @@ export class NextChapterDiscussionService {
           streamTraceId = traceId;
         },
         onContent: (piece) => input.sse.writeEvent({ event: 'content', data: piece }),
+        onStage: (stage) => {
+          if (stage === 'thinking') input.sse.writeEvent({ event: 'stage', stage });
+        },
         onError: (message) => input.sse.writeEvent({ event: 'error', data: message }),
       },
       signal: input.sse.abortSignal,
@@ -845,6 +796,7 @@ export class NextChapterDiscussionService {
       completed: result.completed === true,
       finishReason: result.finishReason ?? null,
       ...(result.personaCards ? { personaCards: result.personaCards } : {}),
+      ...(result.referenceChapters ? { referenceChapters: result.referenceChapters } : {}),
     });
   }
 
@@ -857,12 +809,14 @@ export class NextChapterDiscussionService {
     history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
     personaCardIds?: string[];
+    referenceChapterNos?: number[];
   }): Promise<{
     outlineText: string;
     goal: string;
     evidenceRefs: DiscussionEvidenceRef[];
     /** 生成链路确认后的带入报告；缺省表示无法确认是否入模。 */
     personaCards?: DiscussionPersonaCardReportItem[];
+    referenceChapters?: DiscussionChapterReportItem[];
     traceId: string;
     completed: boolean;
   }> {
@@ -887,6 +841,11 @@ export class NextChapterDiscussionService {
       explicitChapterMaterials: materials.explicitChapterMaterials,
       styleGuideBlock: this.resolveStyleGuideBlock(input.projectId),
       personaCardsBlock: materials.personaCards.blockText,
+      personaEndingStates: this.outlinePersonaStates(
+        input.projectId,
+        input.targetChapterNo,
+        materials
+      ),
       ...(materials.historicalTruncated
         ? { contextNote: '历史依据已超出本轮预算并做了裁剪，未展示的旧线索不要当成已核实事实。' }
         : {}),
@@ -902,6 +861,8 @@ export class NextChapterDiscussionService {
         organizeOutline: true,
         omitNextChapterHead: true,
         discussionPersonaCardReport: materials.personaCards.report,
+        discussionChapterReport: materials.chapterReport,
+        discussionCurrentDocumentIds: materials.currentDocumentIds,
         ...(materials.personaCardDocumentIds.length > 0
           ? { discussionPersonaCardDocumentIds: materials.personaCardDocumentIds }
           : {}),
@@ -911,16 +872,52 @@ export class NextChapterDiscussionService {
     if (!result.ok || !result.text.trim()) {
       throw new BadRequestException({
         code: 1300,
-        message: result.errorMessage || '整理章节大纲失败',
+        message:
+          result.finishReason === 'length'
+            ? '大纲未完整生成，请重试重新整理。'
+            : result.errorMessage || '整理章节大纲失败',
       });
     }
-    const outlineText = result.text.trim().slice(0, DISCUSSION_OUTLINE_MAX_CHARS);
-    const evidenceRefs = buildDiscussionEvidenceRefs(materials.recall.chapters);
+    const outlineText = result.text.trim();
+    const outlineTokens = new Set(tokenizeDiscussionQuery(outlineText));
+    const confirmedNos = new Set(
+      (result.referenceChapters ?? [])
+        .filter((item) => item.status !== 'excluded')
+        .map((item) => item.chapterNo)
+    );
+    const evidenceRefs: DiscussionEvidenceRef[] = materials.includedSummaries
+      .filter(({ chapter }) => confirmedNos.has(chapter.chapterNo))
+      .flatMap(({ chapter, text }) =>
+        deriveChapterSummaryIndexEntries({
+          projectId: input.projectId,
+          chapterNo: chapter.chapterNo,
+          summary: chapter.summary,
+        })
+          .filter(
+            (entry) =>
+              text.includes(entry.text) &&
+              tokenizeDiscussionQuery(entry.text).some(
+                (token) => token.length >= 2 && outlineTokens.has(token)
+              )
+          )
+          .map((entry) => ({
+            chapterNo: chapter.chapterNo,
+            field: entry.field,
+            kind: entry.kind,
+            fingerprint: entry.summaryFingerprint,
+            hits: [entry.text],
+            ...(discussionContentVersion(chapter)
+              ? { contentVersion: discussionContentVersion(chapter) }
+              : {}),
+          }))
+      )
+      .slice(0, 12);
     return {
       outlineText,
       goal: (materials.relevantDirection || input.question).trim().slice(0, 500),
       evidenceRefs,
       ...(result.personaCards ? { personaCards: result.personaCards } : {}),
+      ...(result.referenceChapters ? { referenceChapters: result.referenceChapters } : {}),
       traceId: result.traceId,
       // 达到输出上限时保留已生成草案，由前端提示「大纲未完整生成」并允许重试。
       completed: result.completed !== false && result.finishReason !== 'length',

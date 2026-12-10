@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { formatPersonaSnapshotPreview } from '../../utils/personaStateDisplay';
 import type { PreviewRetrievalItem, PreviewRetrievalResult } from '../../services/api';
 
 const props = withDefaults(
@@ -107,7 +108,13 @@ function handleConfirm() {
             <span v-if="item.meta?.excludedByTokenBudget" class="budget-hint">
               已匹配，超出 Token 预算未注入
             </span>
-            <p class="preview-text">{{ item.preview }}</p>
+            <p class="preview-text">
+              {{
+                item.pool === 'persona_snapshots'
+                  ? formatPersonaSnapshotPreview(item.preview)
+                  : item.preview
+              }}
+            </p>
           </span>
         </a-checkbox>
       </div>

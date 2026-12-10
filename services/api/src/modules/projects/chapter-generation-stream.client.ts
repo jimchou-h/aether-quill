@@ -56,13 +56,21 @@ export async function streamPipelineGeneration(input: {
   retrievedEvidence?: string;
   aborted?: boolean;
   /**
-   * 上游是否发出过 `end` 事件。缺 end 视为提前断流。
+   * 上游是否发出完整结束事件。缺 end 或明确标记未完成均为 false。
    * 旧调用可忽略；精修等严格调用据此判定完整性。
    */
   completed?: boolean;
   /** 供应商结束原因（stop / length / content_filter …）；断流时为 null。 */
   finishReason?: string | null;
   /** 上游在模型调用成功结束后回传的角色卡带入报告；缺省表示无法确认。 */
+  referenceChapters?: Array<{
+    chapterNo: number;
+    title?: string;
+    status: 'included' | 'partial' | 'excluded';
+    reason?: 'budget' | 'unavailable' | 'excerpt';
+    summaryStatus?: 'included' | 'partial' | 'missing' | 'stale' | 'budget';
+    chars: number;
+  }>;
   personaCards?: Array<{
     cardId: string;
     title?: string;
@@ -110,6 +118,15 @@ export async function streamPipelineGeneration(input: {
   let retrievedEvidence = '';
   let completed = false;
   let finishReason: string | null = null;
+  let referenceChapters:
+    | Array<{
+        chapterNo: number;
+        title?: string;
+        status: 'included' | 'partial' | 'excluded';
+        reason?: 'budget' | 'unavailable' | 'excerpt';
+        chars: number;
+      }>
+    | undefined;
   let personaCards:
     | Array<{
         cardId: string;
@@ -179,6 +196,7 @@ export async function streamPipelineGeneration(input: {
           completed?: boolean;
           finishReason?: string | null;
           personaCards?: unknown;
+          referenceChapters?: unknown;
         };
         try {
           event = JSON.parse(dataPart);
@@ -210,10 +228,13 @@ export async function streamPipelineGeneration(input: {
             if (typeof event.retrievedEvidence === 'string') {
               retrievedEvidence = event.retrievedEvidence;
             }
-            // 收到 end 事件即为「上游流正常收束」；finishReason 缺失说明供应商未给结束原因
-            completed = true;
+            // 旧版 end 未携带完成标记时，沿用正常收束的约定。
+            completed = event.completed !== false;
             if (typeof event.finishReason === 'string' || event.finishReason === null) {
               finishReason = event.finishReason;
+            }
+            if (Array.isArray(event.referenceChapters)) {
+              referenceChapters = event.referenceChapters as NonNullable<typeof referenceChapters>;
             }
             if (Array.isArray(event.personaCards)) {
               personaCards = event.personaCards as NonNullable<typeof personaCards>;
@@ -244,6 +265,7 @@ export async function streamPipelineGeneration(input: {
       completed,
       finishReason,
       ...(personaCards ? { personaCards } : {}),
+      ...(referenceChapters ? { referenceChapters } : {}),
     };
   }
 
@@ -258,6 +280,7 @@ export async function streamPipelineGeneration(input: {
       completed,
       finishReason,
       ...(personaCards ? { personaCards } : {}),
+      ...(referenceChapters ? { referenceChapters } : {}),
     };
   }
   if (!text) {
@@ -270,6 +293,7 @@ export async function streamPipelineGeneration(input: {
       completed,
       finishReason,
       ...(personaCards ? { personaCards } : {}),
+      ...(referenceChapters ? { referenceChapters } : {}),
     };
   }
   return {
@@ -280,6 +304,7 @@ export async function streamPipelineGeneration(input: {
     completed,
     finishReason,
     ...(personaCards ? { personaCards } : {}),
+    ...(referenceChapters ? { referenceChapters } : {}),
   };
 }
 

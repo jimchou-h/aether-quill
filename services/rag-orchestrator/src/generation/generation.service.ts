@@ -14,6 +14,7 @@
  */
 
 import axios from 'axios';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildChapterSummaryPromptRules,
   CHAPTER_SUMMARY_FIELD_LIMITS,
@@ -29,6 +30,7 @@ import {
 import {
   applyThinkingTokenReserve,
   formatEmptyChatContentError,
+  resolveOfficialDeepSeekMaxOutputTokens,
   shouldEnableChatThinking,
   shouldRetryChatWithoutThinking,
   withChatThinkingMode,
@@ -69,12 +71,32 @@ interface ProviderCallOptions {
   frequencyPenalty?: number;
   provider?: LlmChatProviderId;
   enableThinking?: boolean;
+  allowThinkingFallback?: boolean;
+  thinkingOutputLimit?: number;
 }
 
 interface ProviderStreamStats {
   sawReasoning: boolean;
   finishReason: string | null;
   sawDone: boolean;
+}
+
+const DISCUSSION_OUTLINE_MAX_ATTEMPTS = 3;
+
+function isTransientProviderFailure(error: unknown): boolean {
+  const source = error instanceof Error ? (error.cause ?? error) : error;
+  const failure = source as { code?: string; response?: { status?: number } } | null;
+  const status = failure?.response?.status;
+  if (typeof status === 'number') {
+    return [408, 429, 500, 502, 503, 504].includes(status);
+  }
+  return [
+    'ECONNRESET',
+    'ECONNABORTED',
+    'ETIMEDOUT',
+    'EAI_AGAIN',
+    'ERR_STREAM_PREMATURE_CLOSE',
+  ].includes(failure?.code ?? '');
 }
 
 function isLlmChatProviderId(value: unknown): value is LlmChatProviderId {
@@ -131,7 +153,8 @@ function formatProviderHttpError(
     error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const detailPart = detail ? `: ${detail}` : fallbackMessage ? `: ${fallbackMessage}` : '';
   return new Error(
-    `${vendor} 调用失败${statusPart} (model=${meta.model}, url=${meta.providerUrl})${detailPart}`
+    `${vendor} 调用失败${statusPart} (model=${meta.model}, url=${meta.providerUrl})${detailPart}`,
+    { cause: error }
   );
 }
 
@@ -268,6 +291,7 @@ export class GenerationService {
     try {
       let response = await this.callProviderApi(messages, callOptions);
       if (
+        callOptions.allowThinkingFallback !== false &&
         shouldRetryChatWithoutThinking({
           thinkingEnabled: callOptions.enableThinking === true,
           contentEmpty: !response.content.trim(),
@@ -303,7 +327,8 @@ export class GenerationService {
   async *generateStream(
     trace: TraceRecord,
     context: GenerationContext,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { discussionOutline?: boolean; onThinking?: () => void }
   ): AsyncGenerator<string, void, unknown> {
     const messages = this.buildLlmMessages(context, trace.prompt);
     const systemMessage = messages.find((m) => m.role === 'system')?.content ?? '';
@@ -312,15 +337,24 @@ export class GenerationService {
     this.updateTrace(trace.id, { status: 'generating' });
     let fullContent = '';
     const callOptions = this.resolveCallOptionsForTrace(trace);
-    const stats: ProviderStreamStats = { sawReasoning: false, finishReason: null, sawDone: false };
+    let stats: ProviderStreamStats = { sawReasoning: false, finishReason: null, sawDone: false };
 
     try {
-      for await (const chunk of this.callProviderStream(messages, trace, signal, { stats })) {
-        if (signal?.aborted) {
-          break;
+      if (options?.discussionOutline) {
+        // 大纲 API 在结束后一次返回，独立缓冲每次调用，避免断流片段混入下一次结果。
+        const result = await this.generateDiscussionOutline(messages, trace, signal);
+        fullContent = result.text;
+        stats = result.stats;
+        if (fullContent && !signal?.aborted) yield fullContent;
+      } else {
+        for await (const chunk of this.callProviderStream(messages, trace, signal, {
+          stats,
+          onThinking: options?.onThinking,
+        })) {
+          if (signal?.aborted) break;
+          fullContent += chunk;
+          yield chunk;
         }
-        fullContent += chunk;
-        yield chunk;
       }
 
       if (signal?.aborted) {
@@ -333,6 +367,7 @@ export class GenerationService {
       }
 
       if (
+        callOptions.allowThinkingFallback !== false &&
         shouldRetryChatWithoutThinking({
           thinkingEnabled: callOptions.enableThinking === true,
           contentEmpty: !fullContent.trim(),
@@ -368,7 +403,10 @@ export class GenerationService {
         return;
       }
 
-      if (!fullContent.trim()) {
+      const lengthLimited = stats.finishReason === 'length';
+      const returnPartialOutput =
+        options?.discussionOutline === true && lengthLimited && stats.sawDone;
+      if (!fullContent.trim() && !returnPartialOutput) {
         throw new Error(
           formatEmptyChatContentError({
             sawReasoning: stats.sawReasoning,
@@ -380,16 +418,16 @@ export class GenerationService {
       if (!stats.sawDone) {
         throw new Error('模型流未完成：缺少供应商结束标记，已收到的正文可能不完整');
       }
-      if (stats.finishReason && stats.finishReason !== 'stop') {
+      if (stats.finishReason && stats.finishReason !== 'stop' && !returnPartialOutput) {
         throw new Error(
-          stats.finishReason === 'length'
+          lengthLimited
             ? '模型输出达到长度上限，正文已截断，请缩短输入或分段重试'
             : `模型未正常完成正文生成（finish_reason=${stats.finishReason}）`
         );
       }
 
       this.updateTrace(trace.id, {
-        status: 'completed',
+        status: returnPartialOutput ? 'failed' : 'completed',
         result: fullContent,
         completedAt: new Date().toISOString(),
         // 把供应商结束原因落到 trace，供调用方区分「正常收束」与「被截断／提前断流」
@@ -416,6 +454,35 @@ export class GenerationService {
     }
   }
 
+  private async generateDiscussionOutline(
+    messages: LlmChatMessage[],
+    trace: TraceRecord,
+    signal?: AbortSignal
+  ): Promise<{ text: string; stats: ProviderStreamStats }> {
+    for (let attempt = 1; ; attempt += 1) {
+      const stats: ProviderStreamStats = {
+        sawReasoning: false,
+        finishReason: null,
+        sawDone: false,
+      };
+      let text = '';
+      const canRetry = attempt < DISCUSSION_OUTLINE_MAX_ATTEMPTS;
+      try {
+        for await (const chunk of this.callProviderStream(messages, trace, signal, { stats })) {
+          text += chunk;
+        }
+        const ordinaryFinish =
+          !stats.finishReason || ['stop', 'length'].includes(stats.finishReason);
+        if (signal?.aborted || !canRetry || !ordinaryFinish || (stats.sawDone && text.trim())) {
+          return { text, stats };
+        }
+      } catch (error) {
+        if (signal?.aborted || !canRetry || !isTransientProviderFailure(error)) throw error;
+      }
+      await delay(400 * attempt, undefined, { signal });
+    }
+  }
+
   private resolveUtilityCallProfile() {
     return resolveGenerationCallProfile({ templateKey: '' });
   }
@@ -438,27 +505,39 @@ export class GenerationService {
         : provider.maxTokens;
     const templateKey =
       typeof trace.context?.templateKey === 'string' ? trace.context.templateKey : '';
+    const model = trace.model?.trim() || provider.model;
+    const nextChapterDiscussion = templateKey.trim() === 'next_chapter_discussion';
     return {
-      model: trace.model?.trim() || provider.model,
+      model,
       maxTokens,
       temperature,
       frequencyPenalty,
       provider: providerId,
       enableThinking: shouldEnableChatThinking(templateKey),
+      allowThinkingFallback: !nextChapterDiscussion,
+      thinkingOutputLimit:
+        nextChapterDiscussion && providerId === 'deepseek'
+          ? resolveOfficialDeepSeekMaxOutputTokens(model)
+          : undefined,
     };
   }
 
   private buildProviderRequestBody(
     messages: LlmChatMessage[],
     provider: ProviderRuntimeConfig,
-    options?: ProviderCallOptions
+    options?: ProviderCallOptions,
+    stream = false
   ): Record<string, unknown> {
+    const thinkingEnabled = options?.enableThinking === true;
+    const thinkingOutputLimit = thinkingEnabled ? options?.thinkingOutputLimit : undefined;
     const body: Record<string, unknown> = {
       model: options?.model ?? provider.model,
       messages,
-      max_tokens: options?.maxTokens ?? provider.maxTokens,
+      max_tokens:
+        thinkingOutputLimit ??
+        applyThinkingTokenReserve(options?.maxTokens ?? provider.maxTokens, thinkingEnabled),
       temperature: options?.temperature ?? provider.temperature,
-      stream: false,
+      stream,
     };
     if (
       typeof options?.frequencyPenalty === 'number' &&
@@ -466,7 +545,7 @@ export class GenerationService {
     ) {
       body.frequency_penalty = options.frequencyPenalty;
     }
-    return body;
+    return withChatThinkingMode(body, thinkingEnabled ? 'enabled' : 'disabled');
   }
 
   // ─── Provider 适配（DeepSeek / SiliconFlow，OpenAI 兼容 chat/completions）──
@@ -700,6 +779,12 @@ export class GenerationService {
       priorSnapshot?: Record<string, unknown>;
     }>;
   }): string {
+    const content = input.content.trim();
+    const omitted = '\n\n【中段已省略，以下为章末正文】\n\n';
+    const contentExcerpt =
+      content.length <= 24_000
+        ? content
+        : content.slice(0, 8_000) + omitted + content.slice(-(16_000 - omitted.length));
     const roster = input.personas
       .map((persona, index) => {
         const priorParts: string[] = [];
@@ -731,14 +816,14 @@ export class GenerationService {
       '4. snapshot.clothing 为着装；snapshot.status 为情绪/伤势/醉酒等瞬时状态；各字段 <=80 字',
       '5. summaryLine 为一句中文（<=120字），须同时体现着装与状态（若有）',
       '6. 若本章未出场，appeared 为 false，snapshot 可沿用历史快照并在 summaryLine 注明「本章未出场」',
-      '7. 若正文未明确换装或形象变化，clothing/appearance 须与历史快照一致',
+      '7. 逐项以正文中最后确认的状态为准。脱下、丢失、交出或离开都是变化，写清变化完成后还穿着什么、在哪里、还持有什么。明确变化优先于历史快照和人物设定，正文未交代变化的字段沿用上次已知状态。',
       '',
       `章节：第${input.chapterNo}章${input.title ? ` ${input.title}` : ''}`,
       '角色名单：',
       roster,
       '',
       '正文：',
-      input.content.trim().slice(0, 24000),
+      contentExcerpt,
     ].join('\n');
   }
 
@@ -1167,16 +1252,7 @@ export class GenerationService {
       typeof promptOrMessages === 'string'
         ? [{ role: 'user' as const, content: promptOrMessages }]
         : promptOrMessages;
-    const body = withChatThinkingMode(
-      this.buildProviderRequestBody(messages, provider, {
-        ...options,
-        maxTokens: applyThinkingTokenReserve(
-          options?.maxTokens ?? provider.maxTokens,
-          options?.enableThinking === true
-        ),
-      }),
-      options?.enableThinking ? 'enabled' : 'disabled'
-    );
+    const body = this.buildProviderRequestBody(messages, provider, options);
     const model = String(body.model ?? provider.model);
 
     try {
@@ -1217,7 +1293,7 @@ export class GenerationService {
     messages: LlmChatMessage[],
     trace: TraceRecord,
     signal?: AbortSignal,
-    extras?: { enableThinking?: boolean; stats?: ProviderStreamStats }
+    extras?: { enableThinking?: boolean; stats?: ProviderStreamStats; onThinking?: () => void }
   ): AsyncGenerator<string, void, unknown> {
     if (signal?.aborted) {
       return;
@@ -1235,25 +1311,12 @@ export class GenerationService {
         : undefined);
     const provider = this.resolveProviderConfig(providerId);
 
-    const streamBody = withChatThinkingMode(
-      {
-        model: callOptions.model ?? provider.model,
-        messages,
-        max_tokens: applyThinkingTokenReserve(
-          callOptions.maxTokens ?? provider.maxTokens,
-          thinkingEnabled
-        ),
-        temperature: callOptions.temperature ?? provider.temperature,
-        stream: true,
-      },
-      thinkingEnabled ? 'enabled' : 'disabled'
+    const streamBody = this.buildProviderRequestBody(
+      messages,
+      provider,
+      { ...callOptions, enableThinking: thinkingEnabled },
+      true
     );
-    if (
-      typeof callOptions.frequencyPenalty === 'number' &&
-      Number.isFinite(callOptions.frequencyPenalty)
-    ) {
-      streamBody.frequency_penalty = callOptions.frequencyPenalty;
-    }
 
     let response;
     try {
@@ -1319,6 +1382,13 @@ export class GenerationService {
 
     const utf8 = createUtf8StreamDecoder();
     let lineBuffer = '';
+    const recordReasoning = (finishReason?: string | null) => {
+      const stats = extras?.stats;
+      if (!stats) return;
+      if (!stats.sawReasoning) extras?.onThinking?.();
+      stats.sawReasoning = true;
+      if (finishReason) stats.finishReason = finishReason;
+    };
 
     try {
       for await (const chunk of stream) {
@@ -1337,12 +1407,7 @@ export class GenerationService {
             return;
           }
           if (event.type === 'reasoning') {
-            if (extras?.stats) {
-              extras.stats.sawReasoning = true;
-              if (event.finishReason) {
-                extras.stats.finishReason = event.finishReason;
-              }
-            }
+            recordReasoning(event.finishReason);
             continue;
           }
           if (event.type === 'content') {
@@ -1374,12 +1439,7 @@ export class GenerationService {
           return;
         }
         if (event.type === 'reasoning') {
-          if (extras?.stats) {
-            extras.stats.sawReasoning = true;
-            if (event.finishReason) {
-              extras.stats.finishReason = event.finishReason;
-            }
-          }
+          recordReasoning(event.finishReason);
           continue;
         }
         if (event.type === 'content') {

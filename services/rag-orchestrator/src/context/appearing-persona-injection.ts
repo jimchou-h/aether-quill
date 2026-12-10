@@ -1,5 +1,5 @@
 import type { PersonaContextPayload } from './persona-snapshot';
-import { resolvePersonaSnapshotAsOfChapter } from './persona-snapshot';
+import { formatChapterEndingState, resolvePersonaSnapshotAsOfChapter } from './persona-snapshot';
 import { applyHeadCharBudget, PERSONA_CARD_INJECT_MAX_CHARS } from './narrative-budget';
 
 export type KnowledgeDocForPersonaInject = {
@@ -15,6 +15,7 @@ export type AppearingPersonaInjectionInput = {
   personas: PersonaContextPayload[];
   knowledgeDocuments: KnowledgeDocForPersonaInject[];
   currentChapterNo?: number;
+  chapterContentHashes?: ReadonlyMap<number, string>;
   /** 每张静态卡最大字符 */
   staticCardMaxChars?: number;
   /** 默认 true。按场成稿关掉：完整卡已在【检索证据】，这里只留快照。 */
@@ -78,7 +79,11 @@ export function buildAppearingPersonaInjection(input: AppearingPersonaInjectionI
 
     const snapshot =
       persona && input.currentChapterNo
-        ? resolvePersonaSnapshotAsOfChapter(persona.chapterStates ?? [], input.currentChapterNo)
+        ? resolvePersonaSnapshotAsOfChapter(
+            persona.chapterStates,
+            input.currentChapterNo,
+            input.chapterContentHashes
+          )
         : null;
 
     const parts: string[] = [`---------- 出场角色·${name} ----------`];
@@ -92,23 +97,14 @@ export function buildAppearingPersonaInjection(input: AppearingPersonaInjectionI
         parts.push(applyHeadCharBudget(persona.profile, Math.min(400, maxChars)));
       }
     }
-    if (snapshot?.summaryLine || snapshot?.snapshot) {
-      parts.push('【动态快照】');
-      if (snapshot.summaryLine) {
-        parts.push(snapshot.summaryLine);
-      } else if (snapshot.snapshot) {
-        const s = snapshot.snapshot;
-        parts.push(
-          [
-            s.clothing ? `着装：${s.clothing}` : '',
-            s.appearance ? `外貌：${s.appearance}` : '',
-            s.status ? `状态：${s.status}` : '',
-          ]
-            .filter(Boolean)
-            .join('；') || '（有快照记录）'
-        );
-      }
-    } else if (persona?.state?.trim()) {
+    const endingState = formatChapterEndingState(snapshot);
+    if (endingState) {
+      parts.push('【动态快照】', endingState);
+    } else if (
+      !persona?.chapterStates?.length &&
+      persona?.state?.trim() &&
+      persona.state.trim() !== '待更新'
+    ) {
       parts.push(`【当前状态】\n${applyHeadCharBudget(persona.state, 300)}`);
     }
     parts.push(`---------- 出场角色·${name}·结束 ----------`);
@@ -123,7 +119,7 @@ export function buildAppearingPersonaInjection(input: AppearingPersonaInjectionI
   }
 
   return {
-    text: `【出场人物设定】（静态卡裁剪 + 动态快照；勿与其他角色合并）\n\n${blocks.join('\n\n')}`,
+    text: `【出场人物设定】（衔接前章时，章末状态优先于静态设定，从变化完成后接写；勿与其他角色合并）\n\n${blocks.join('\n\n')}`,
     injectedNames,
   };
 }

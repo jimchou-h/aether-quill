@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import axios from 'axios';
 import { ProjectsService, type ChapterRecord, type PersonaRecord } from './projects.service';
+import { hashChapterContent } from './chapter-content-hash.util';
 
 const PROJECT_ID = 'p-persona-1';
 
@@ -13,12 +15,15 @@ interface ProgressEvent {
 interface PersistScope {
   type: string;
   projectId?: string;
+  includePersonas?: boolean;
 }
 
 interface ServiceInternals {
   knowledgeStore: Map<string, { chapters: ChapterRecord[] }>;
   personasStore: Map<string, PersonaRecord[]>;
   getProjectOrThrow: (projectId: string) => unknown;
+  settingsStore: Map<string, { updatePersonaOnSave?: boolean }>;
+  indexChapterSummaryVector: () => Promise<void>;
   ensureProjectState: (projectId: string) => void;
   syncPersonaGraphFromChapter: (
     projectId: string,
@@ -77,6 +82,8 @@ function createHarness() {
   internals.knowledgeStore = new Map([[PROJECT_ID, { chapters: [makeChapter()] }]]);
   internals.personasStore = new Map([[PROJECT_ID, [makePersona()]]]);
   internals.getProjectOrThrow = () => ({ id: PROJECT_ID });
+  internals.settingsStore = new Map([[PROJECT_ID, { updatePersonaOnSave: false }]]);
+  internals.indexChapterSummaryVector = async () => {};
   internals.ensureProjectState = () => {};
   internals.syncPersonaGraphFromChapter = async () => ({ stateUpdated: true, stateFailed: false });
   internals.persistStateAndAwaitPgSync = async (scope) => {
@@ -91,6 +98,124 @@ function createHarness() {
 
   return { service, internals, persistedScopes, flags };
 }
+
+test('修改正文使旧快照待更新，单改标题保留，重新提取后使用新版', async (t) => {
+  const { service, internals, persistedScopes } = createHarness();
+  Reflect.deleteProperty(internals, 'syncPersonaGraphFromChapter');
+  const chapter = internals.knowledgeStore.get(PROJECT_ID)!.chapters[0]!;
+  const persona = internals.personasStore.get(PROJECT_ID)![0]!;
+  const original = chapter.content;
+  persona.chapterStates = [
+    {
+      chapterNo: 2,
+      appeared: true,
+      snapshot: { clothing: '披着斗篷' },
+      summaryLine: '披着斗篷',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+  await service.upsertChapter(PROJECT_ID, { chapterNo: 2, title: '改章名', content: original });
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    []
+  );
+  assert.equal(persona.chapterStates[0]?.sourceContentHash, undefined);
+
+  const revised = '沈砚把斗篷留在门边，只穿里衣去了城外。';
+  await service.upsertChapter(PROJECT_ID, { chapterNo: 2, title: '改正文', content: revised });
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    ['沈砚']
+  );
+  assert.equal(persona.chapterStates[0]?.sourceContentHash, hashChapterContent(original));
+  assert.equal(persistedScopes.at(-1)?.includePersonas, true);
+
+  t.mock.method(axios, 'post', async () => ({
+    data: { personas: [{ name: '沈砚', appeared: true, snapshot: { clothing: '只穿里衣' } }] },
+  }));
+  const action = await service.executeChapterAfterSave(PROJECT_ID, 2, { actions: ['persona'] });
+  assert.equal(action.completed, true);
+  assert.equal(persona.chapterStates[0]?.sourceContentHash, hashChapterContent(revised));
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    []
+  );
+});
+
+test('人物提取未结束时改写正文，旧结果不能落成当前快照', async (t) => {
+  const { service, internals } = createHarness();
+  Reflect.deleteProperty(internals, 'syncPersonaGraphFromChapter');
+  const chapter = internals.knowledgeStore.get(PROJECT_ID)!.chapters[0]!;
+  const persona = internals.personasStore.get(PROJECT_ID)![0]!;
+  const revised = '沈砚把斗篷脱下来放在城门边。';
+  t.mock.method(axios, 'post', async () => {
+    await service.upsertChapter(PROJECT_ID, {
+      chapterNo: 2,
+      title: chapter.title,
+      content: revised,
+    });
+    return {
+      data: { personas: [{ name: '沈砚', appeared: true, snapshot: { clothing: '披着斗篷' } }] },
+    };
+  });
+  const action = await service.executeChapterAfterSave(PROJECT_ID, 2, { actions: ['persona'] });
+  assert.equal(action.completed, false);
+  assert.equal(persona.chapterStates, undefined);
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    ['沈砚']
+  );
+});
+
+test('写下一章前发现已出场角色缺少章末状态，补提取后就绪', async (t) => {
+  const { service, internals } = createHarness();
+  Reflect.deleteProperty(internals, 'syncPersonaGraphFromChapter');
+  const chapter = makeChapter();
+  chapter.content = '沈砚披着斗篷进门，临走把斗篷脱下来挂在门边。';
+  internals.knowledgeStore.set(PROJECT_ID, { chapters: [chapter] });
+  internals.personasStore.set(PROJECT_ID, [
+    makePersona({
+      chapterStates: [
+        {
+          chapterNo: 1,
+          appeared: true,
+          snapshot: { clothing: '斗篷' },
+          summaryLine: '着装：斗篷',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    }),
+    makePersona({ id: 'per-2', name: '陆遥' }),
+  ]);
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    ['沈砚']
+  );
+  t.mock.method(axios, 'post', async () => ({
+    data: {
+      personas: [
+        {
+          name: '沈砚',
+          appeared: true,
+          snapshot: { clothing: '只穿里衣', possessions: '斗篷留在门边' },
+          summaryLine: '披着斗篷进门',
+        },
+      ],
+    },
+  }));
+  assert.equal(
+    (await service.executeChapterAfterSave(PROJECT_ID, 2, { actions: ['persona'] })).completed,
+    true
+  );
+  assert.deepEqual(
+    service.getWriteContextReadiness(PROJECT_ID, 3).priorChapterMissingPersonaStates,
+    []
+  );
+  assert.equal(
+    internals.personasStore.get(PROJECT_ID)?.[0]?.state,
+    '着装：只穿里衣；持有：斗篷留在门边'
+  );
+});
 
 test('人物更新成功时先等人物快照落库，再报告 completed', async () => {
   const { service } = createHarness();
@@ -168,6 +293,53 @@ test('人物快照持久化失败时报告 failed 且整体标记未完成', asy
 
   assert.equal(events.at(-1)?.status, 'failed');
   assert.equal(result.completed, false);
+});
+
+test('批量误判出场时单人兜底，部分失败仍保留成功快照并报告失败', async (t) => {
+  const { service, internals, persistedScopes } = createHarness();
+  const first = makePersona({ id: 'p1', name: '周鸣', state: '旧状态' });
+  const second = makePersona({ id: 'p2', name: '沈砚', state: '旧状态' });
+  internals.personasStore.set(PROJECT_ID, [first, second]);
+  internals.knowledgeStore.get(PROJECT_ID)!.chapters[0]!.content = '周鸣受伤。沈砚走来。';
+  delete (internals as Partial<ServiceInternals>).syncPersonaGraphFromChapter;
+  (internals as unknown as { getRagOrchestratorUrl: () => string }).getRagOrchestratorUrl = () =>
+    'http://mock';
+  t.mock.method(
+    axios,
+    'post',
+    async () =>
+      ({
+        data: {
+          personas: [
+            { name: '周鸣', appeared: false, summaryLine: '旧状态' },
+            { name: '沈砚', appeared: true, summaryLine: '', snapshot: {} },
+          ],
+        },
+      }) as never
+  );
+  const called: string[] = [];
+  internals.generatePersonaState = async (input) => {
+    called.push(input.personaName);
+    assert.equal(input.chapterContent, '周鸣受伤。沈砚走来。');
+    return input.personaName === '周鸣'
+      ? { snapshot: { status: '受伤' }, summaryLine: '状态：受伤' }
+      : null;
+  };
+  const events: ProgressEvent[] = [];
+  const result = await service.executeChapterAfterSave(
+    PROJECT_ID,
+    2,
+    { actions: ['persona'] },
+    undefined,
+    (event) => events.push(event)
+  );
+  assert.deepEqual(called, ['周鸣', '沈砚']);
+  assert.equal(first.chapterStates?.[0]?.summaryLine, '状态：受伤');
+  assert.equal(second.state, '旧状态');
+  assert.equal(second.chapterStates, undefined);
+  assert.equal(events.at(-1)?.status, 'failed');
+  assert.equal(result.completed, false);
+  assert.deepEqual(persistedScopes, [{ type: 'personas', projectId: PROJECT_ID }]);
 });
 
 test('回退路径：提取失败不编造状态，仍记录出场', async () => {

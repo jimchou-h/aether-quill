@@ -70,6 +70,7 @@ export function formatPersonaStateDisplay(state: string | undefined | null): str
       if (summaryLine) {
         return summaryLine;
       }
+      return '待更新';
     } catch {
       return PERSONA_STATE_INCOMPLETE_HINT;
     }
@@ -92,4 +93,33 @@ export function formatPersonaStateDisplay(state: string | undefined | null): str
   }
 
   return trimmed;
+}
+
+/** 聚合每个人物的跨行状态，避免泄漏被裁断的 JSON 后续行。 */
+export function formatPersonaSnapshotPreview(preview: string): string {
+  const blocks: string[] = [];
+  for (const line of preview.split('\n')) {
+    if (line.startsWith('【') || /^[^\s："{}]+：/u.test(line) || blocks.length === 0) {
+      blocks.push(line);
+    } else {
+      blocks[blocks.length - 1] += `\n${line}`;
+    }
+  }
+  return blocks
+    .map((block) => {
+      const match = block.match(/^([^：]+：)([\s\S]*?)(（(?:截至第\d+章|手工状态，截至最新)）)?$/u);
+      if (!match || block.startsWith('【')) return block;
+      const state = match[2];
+      const continuity = state.startsWith('本章未出场，沿用：') ? '本章未出场，沿用：' : '';
+      return `${match[1]}${continuity}${formatPersonaStateDisplay(state.slice(continuity.length))}${match[3] ?? ''}`;
+    })
+    .join('\n');
+}
+
+export function personaStateEditPayload(
+  value: string,
+  initial: string,
+  editing: boolean
+): { state?: string } {
+  return editing && value === initial ? {} : { state: value.trim() || undefined };
 }

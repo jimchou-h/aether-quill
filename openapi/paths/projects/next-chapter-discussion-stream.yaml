@@ -4,13 +4,17 @@ post:
   summary: Discuss the next chapter (SSE)
   description: |
     Streams an answer for the next unsaved chapter. The server validates project access and that
-    the target is still the next chapter before opening the stream, then reads the prior chapter
-    tail, bounded recent summaries, typed chapter-summary entries (未收线 / 人物), the author's
-    outline summary and author-named prior chapters. No project material is sent to the model
-    when access is denied. Recalled entries carry source chapter numbers and summary
-    fingerprints; unmatched or stale entries are excluded. Persona cards are never taken from
+    the target is still the next chapter before opening the stream. Chapter materials come only
+    from `referenceChapterNos` selected at request time, subject to access, freshness and budget;
+    the project outline summary remains a separate planning reference. `end.referenceChapters`
+    reports included, partial or excluded chapters only after the generation chain confirms the
+    model call; a missing report means unknown and an empty report confirms an empty selection.
+    `summaryStatus` explains whether a selected chapter's saved summary entered the prompt.
+    No project material is sent to the model when access is denied. Persona cards are never taken from
     general retrieval: only the author's `personaCardIds` selection is injected, at most once per
-    card. Each `data:` line is JSON with `event` of `start` | `content` | `end` | `error`;
+    card. Each `data:` line is JSON with `event` of `start` | `stage` | `content` | `end` | `error`.
+    A `stage` frame with `stage: thinking` confirms the provider has started reasoning. It does
+    not carry reasoning text. `content` frames contain incremental reply text.
     `end.completed=false` marks an incomplete reply that the client must show as retryable rather
     than a finished answer. `end.personaCards` reports which selected cards actually entered the
     final model request (included / partial / excluded with reason), and is present only after the

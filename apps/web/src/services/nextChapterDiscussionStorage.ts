@@ -1,10 +1,18 @@
 import { openDB, type IDBPDatabase } from 'idb';
 
-import type { DiscussionEvidenceRef, DiscussionHistoryMessage } from './api';
+import type {
+  DiscussionEvidenceRef,
+  DiscussionHistoryMessage,
+  DiscussionReferenceChapterReportItem,
+} from './api';
 import {
   normalizePersonaCardIds,
   normalizePersonaCardReport,
 } from '../utils/discussionPersonaCards';
+import {
+  normalizeReferenceChapterNos,
+  normalizeReferenceChapterReport,
+} from '../utils/discussionReferenceChapters';
 
 /** 与项目编辑对话完全隔离的独立命名空间：按账号 + 项目 + 目标章恢复会话。 */
 export const NEXT_CHAPTER_DISCUSSION_DB_NAME = 'aether-quill-next-chapter-discussion';
@@ -18,6 +26,8 @@ export interface NextChapterDiscussionSessionRecord {
   selectedDirection: string;
   /** 作者勾选的角色卡文档标识；无此字段的旧会话从空选开始。 */
   selectedPersonaCardIds?: string[];
+  referenceChapterNos?: number[];
+  outlineReferenceChapters?: DiscussionReferenceChapterReportItem[];
   outlineDraft: string;
   /** 作者在面板里手改后的大纲；刷新时优先恢复，避免被 AI 原稿覆盖。 */
   editedOutline?: string;
@@ -71,6 +81,9 @@ export function normalizeNextChapterDiscussionRecord(
       )
     : [];
   const selectedPersonaCardIds = normalizePersonaCardIds(candidate.selectedPersonaCardIds);
+  const outlineReferenceChapters = normalizeReferenceChapterReport(
+    candidate.outlineReferenceChapters
+  );
   return {
     key,
     messages: trimDiscussionMessages(candidate.messages as DiscussionHistoryMessage[]).map(
@@ -79,17 +92,23 @@ export function normalizeNextChapterDiscussionRecord(
         const report = normalizePersonaCardReport(
           (message as DiscussionHistoryMessage).personaCards
         );
+        const referenceChapters = normalizeReferenceChapterReport(message.referenceChapters);
         return {
           role: message.role,
           content: message.content,
           ...(message.incomplete ? { incomplete: true } : {}),
           ...(report ? { personaCards: report } : {}),
+          ...(referenceChapters ? { referenceChapters } : {}),
         };
       }
     ),
     selectedDirection:
       typeof candidate.selectedDirection === 'string' ? candidate.selectedDirection : '',
     ...(selectedPersonaCardIds.length > 0 ? { selectedPersonaCardIds } : {}),
+    ...(Array.isArray(candidate.referenceChapterNos)
+      ? { referenceChapterNos: normalizeReferenceChapterNos(candidate.referenceChapterNos) }
+      : {}),
+    ...(outlineReferenceChapters ? { outlineReferenceChapters } : {}),
     outlineDraft:
       typeof candidate.outlineDraft === 'string'
         ? candidate.outlineDraft
@@ -135,16 +154,12 @@ export function createNextChapterDiscussionIdbStorage(
       );
     },
     async save(record) {
-      try {
-        await (
-          await openDatabase()
-        ).put(NEXT_CHAPTER_DISCUSSION_STORE, {
-          ...record,
-          messages: trimDiscussionMessages(record.messages),
-        });
-      } catch {
-        // 隐私模式 / 配额拒绝：降级为不持久化，不打断讨论
-      }
+      await (
+        await openDatabase()
+      ).put(NEXT_CHAPTER_DISCUSSION_STORE, {
+        ...record,
+        messages: trimDiscussionMessages(record.messages),
+      });
     },
     async remove(key) {
       try {

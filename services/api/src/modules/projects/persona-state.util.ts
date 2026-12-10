@@ -30,12 +30,17 @@ export interface ChapterPersonaStateItem {
   summaryLine?: string;
 }
 
-function parseCompleteSnapshot(normalized: string): PersonaSnapshot | null {
+function parseCompleteSnapshot(normalized: string, strict = false): PersonaSnapshot | null {
   if (!normalized.startsWith('{')) {
     return null;
   }
   try {
-    const normalizedSnapshot = normalizePersonaSnapshot(JSON.parse(normalized));
+    const raw = JSON.parse(normalized);
+    if (strict) {
+      const snapshot = normalizeExtractedPersonaSnapshot(raw);
+      return Object.keys(snapshot).length ? snapshot : null;
+    }
+    const normalizedSnapshot = normalizePersonaSnapshot(raw);
     const snapshot: PersonaSnapshot = {};
     for (const [key, value] of Object.entries(normalizedSnapshot)) {
       if (typeof value === 'string' && value) {
@@ -46,6 +51,21 @@ function parseCompleteSnapshot(normalized: string): PersonaSnapshot | null {
   } catch {
     return null;
   }
+}
+
+export function normalizeExtractedPersonaSnapshot(raw: unknown): PersonaSnapshot {
+  const snapshot = normalizePersonaSnapshot(raw);
+  for (const key of Object.keys(snapshot) as Array<keyof PersonaSnapshot>) {
+    const value = snapshot[key];
+    if (
+      !value ||
+      /^(?:暂无|未知|无|待更新|未提供|不详)[。！!\s]*$/u.test(value) ||
+      /^(?:抱歉|无法(?:从|提取|判断)|没有足够信息|信息不足)/u.test(value)
+    ) {
+      delete snapshot[key];
+    }
+  }
+  return snapshot;
 }
 
 export interface ParsedPersonaStateOutput {
@@ -69,6 +89,16 @@ export function parsePersonaStateModelOutput(raw: string): ParsedPersonaStateOut
   }
 
   return { snapshot: { status: normalized }, summaryLine: normalized };
+}
+
+/** 自动提取只接受完整的结构化快照，历史状态展示仍使用宽松解析。 */
+export function parseExtractedPersonaState(raw: string): ParsedPersonaStateOutput | null {
+  const normalized = normalizePersonaStateOutput(raw);
+  if (!normalized) return null;
+  const snapshot = parseCompleteSnapshot(normalized, true);
+  if (!snapshot) return null;
+  const summaryLine = buildSummaryLineFromSnapshot(snapshot);
+  return summaryLine ? { snapshot, summaryLine } : null;
 }
 
 export function resolvePersonaStateText(raw: string): string {

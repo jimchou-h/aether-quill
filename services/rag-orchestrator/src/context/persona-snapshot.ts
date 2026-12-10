@@ -18,6 +18,7 @@ export interface PersonaChapterStateRecord {
   appeared: boolean;
   snapshot: PersonaSnapshot;
   summaryLine: string;
+  sourceContentHash?: string;
   updatedAt: string;
 }
 
@@ -33,7 +34,24 @@ export interface PersonaContextPayload {
 
 const SUMMARY_LINE_LIMIT = 120;
 
-export function buildSummaryLineFromSnapshot(snapshot: PersonaSnapshot): string {
+export function buildPersonaSnapshotContentHashes(
+  chapters: Array<{ chapterNo: number; contentHash?: string; content?: string }>
+): Map<number, string> {
+  const hashes = new Map<number, string>();
+  for (const chapter of chapters) {
+    const hash =
+      chapter.contentHash ??
+      (chapter.content !== undefined
+        ? createHash('sha256').update(chapter.content).digest('hex')
+        : undefined);
+    if (hash) {
+      hashes.set(chapter.chapterNo, hash);
+    }
+  }
+  return hashes;
+}
+
+function formatSnapshotFields(snapshot: PersonaSnapshot): string {
   const parts: string[] = [];
   if (snapshot.clothing) {
     parts.push(`着装：${snapshot.clothing}`);
@@ -50,16 +68,30 @@ export function buildSummaryLineFromSnapshot(snapshot: PersonaSnapshot): string 
   if (snapshot.possessions) {
     parts.push(`持有：${snapshot.possessions}`);
   }
-  const line = parts.join('；');
-  if (!line) {
+  return parts.join('；');
+}
+
+export function buildSummaryLineFromSnapshot(snapshot: PersonaSnapshot): string {
+  return clampSummaryLine(formatSnapshotFields(snapshot));
+}
+
+export function formatChapterEndingState(record: PersonaChapterStateRecord | null): string {
+  if (!record) {
     return '';
   }
-  return line.length > SUMMARY_LINE_LIMIT ? line.slice(0, SUMMARY_LINE_LIMIT) : line;
+  const fields = formatSnapshotFields(record.snapshot ?? {});
+  const state = fields || record.summaryLine?.trim();
+  if (!state || state === '待更新') {
+    return '';
+  }
+  const prefix = record.appeared ? '' : '本章未出场，沿用：';
+  return `第${record.chapterNo}章结束：${prefix}${state}`;
 }
 
 export function resolvePersonaSnapshotAsOfChapter(
   chapterStates: PersonaChapterStateRecord[] | undefined,
-  asOfBeforeChapterNo: number
+  asOfBeforeChapterNo: number,
+  chapterContentHashes?: ReadonlyMap<number, string>
 ): PersonaChapterStateRecord | null {
   if (!chapterStates?.length || !Number.isFinite(asOfBeforeChapterNo) || asOfBeforeChapterNo <= 1) {
     return null;
@@ -70,6 +102,12 @@ export function resolvePersonaSnapshotAsOfChapter(
       best = record;
     }
   }
+  if (
+    best?.sourceContentHash &&
+    best.sourceContentHash !== chapterContentHashes?.get(best.chapterNo)
+  ) {
+    return null;
+  }
   return best;
 }
 
@@ -78,9 +116,9 @@ function formatPersonaSnapshotPromptLine(
   record: PersonaChapterStateRecord | null,
   fallbackState?: string
 ): string {
-  if (record?.summaryLine?.trim()) {
-    const prefix = record.appeared ? '' : '本章未出场，沿用：';
-    return `${name}：${prefix}${record.summaryLine.trim()}（截至第${record.chapterNo}章）`;
+  const endingState = formatChapterEndingState(record);
+  if (endingState) {
+    return `${name}：${endingState}`;
   }
   const fallback = fallbackState?.trim();
   if (fallback && fallback !== '待更新') {
@@ -92,6 +130,7 @@ function formatPersonaSnapshotPromptLine(
 export function buildPersonaSnapshotSection(input: {
   personas: PersonaContextPayload[];
   currentChapterNo?: number;
+  chapterContentHashes?: ReadonlyMap<number, string>;
   mode?: 'all_published' | 'active_only';
 }): { text: string; injectedCount: number; asOfChapterNo: number | null } {
   const mode = input.mode ?? 'all_published';
@@ -107,13 +146,16 @@ export function buildPersonaSnapshotSection(input: {
 
   const lines = filtered.map((persona) => {
     const record =
-      asOf !== null ? resolvePersonaSnapshotAsOfChapter(persona.chapterStates, asOf) : null;
-    return formatPersonaSnapshotPromptLine(persona.name, record, persona.state);
+      asOf !== null
+        ? resolvePersonaSnapshotAsOfChapter(persona.chapterStates, asOf, input.chapterContentHashes)
+        : null;
+    const legacyState = persona.chapterStates?.length ? undefined : persona.state;
+    return formatPersonaSnapshotPromptLine(persona.name, record, legacyState);
   });
 
   const anchor =
     asOf !== null && asOf > 1
-      ? `（截至第 ${asOf - 1} 章结束，除非本章明确要求变化否则须保持一致）`
+      ? '（各角色以标注章节的结束状态为依据。衔接前章时，章末状态优先于静态设定，从变化完成后接写）'
       : '（写首章时可自由设定，后续章节须与此保持一致）';
 
   return {
@@ -130,3 +172,4 @@ export function clampSummaryLine(line: string): string {
   }
   return trimmed.length > SUMMARY_LINE_LIMIT ? trimmed.slice(0, SUMMARY_LINE_LIMIT) : trimmed;
 }
+import { createHash } from 'node:crypto';

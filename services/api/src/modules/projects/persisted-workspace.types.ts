@@ -115,6 +115,7 @@ export interface PersistedProjectState {
           possessions?: string;
         };
         summaryLine: string;
+        sourceContentHash?: string;
         updatedAt: string;
       }>;
       createdAt: string;

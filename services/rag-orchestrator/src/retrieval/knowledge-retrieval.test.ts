@@ -712,4 +712,55 @@ describe('讨论模板的角色卡证据滤除', () => {
     );
     assert.ok(withoutIds.evidenceText.includes('祠堂守夜人'));
   });
+
+  it('过滤已删除的旧普通索引，再给当前文档分配证据配额', async () => {
+    const chunks: ChunkWithEmbedding[] = [
+      {
+        id: 'old-chunk',
+        documentId: 'deleted-card',
+        content: '已删除的守夜人档案',
+        embedding: [],
+        metadata: { doc_type: 'world_setting' },
+      },
+      {
+        id: 'current-chunk',
+        documentId: 'current-document',
+        content: '仍存在的河埠船票记录',
+        embedding: [],
+        metadata: { doc_type: 'world_setting' },
+      },
+    ];
+    const vectorStore = {
+      invalidateProject: () => undefined,
+      retrieve: async () => chunks,
+    };
+    const reranker = {
+      rerank: (_query: string, rows: ChunkWithEmbedding[], topN: number) => rows.slice(0, topN),
+    };
+    const options = { topN: 1, enrichFullDocuments: false, excludePersonaCardDocs: true };
+
+    const result = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '守夜人',
+      { ...options, currentDiscussionDocumentIds: new Set(['current-document']) }
+    );
+    assert.doesNotMatch(result.evidenceText, /已删除的守夜人档案/);
+    assert.match(result.evidenceText, /仍存在的河埠船票记录/);
+    assert.deepEqual(
+      result.citations.map((citation) => citation.sourceId),
+      ['current-document']
+    );
+
+    const noCurrentDocuments = await retrieveKnowledgeForDraft(
+      vectorStore as never,
+      reranker as never,
+      'p1',
+      '守夜人',
+      { ...options, currentDiscussionDocumentIds: new Set() }
+    );
+    assert.equal(noCurrentDocuments.evidenceText, '');
+    assert.deepEqual(noCurrentDocuments.citations, []);
+  });
 });

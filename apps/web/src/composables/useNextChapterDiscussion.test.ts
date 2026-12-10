@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import type { DiscussionHistoryMessage } from '../services/api';
 import {
   useNextChapterDiscussion,
   type NextChapterDiscussionApi,
+  type NextChapterDiscussionSnapshot,
 } from './useNextChapterDiscussion';
 
 function makeApi(options: { completed?: boolean; error?: string } = {}) {
   const calls: Array<{
     question: string;
     targetChapterNo: number;
-    history?: unknown[];
+    history?: DiscussionHistoryMessage[];
     selectedDirection?: string;
   }> = [];
   const api: NextChapterDiscussionApi = {
@@ -51,6 +53,92 @@ function makeApi(options: { completed?: boolean; error?: string } = {}) {
 }
 
 describe('下一章讨论会话', () => {
+  it('清空讨论保存空会话并保留选材，忽略晚到的大纲和回复', async () => {
+    const { api } = makeApi();
+    let finishOutline!: () => void;
+    let finishReply!: () => void;
+    let requestSignal: AbortSignal | undefined;
+    api.organizeNextChapterOutline = () =>
+      new Promise((resolve) => {
+        finishOutline = () => resolve({ outlineText: '晚到的草案', goal: '', evidenceRefs: [] });
+      });
+    api.streamNextChapterDiscussion = (_key, _input, callbacks, options) =>
+      new Promise((resolve) => {
+        requestSignal = options?.signal;
+        finishReply = () => {
+          callbacks.onContent?.('晚到的回复');
+          callbacks.onEnd?.({ completed: true, traceId: 'late' });
+          resolve();
+        };
+      });
+    const chat = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+    chat.hydrate({
+      messages: [{ role: 'user', content: '旧提问' }],
+      selectedDirection: '旧方向',
+      selectedPersonaCardIds: ['card-one'],
+      referenceChapterNos: [],
+      outlineDraft: '旧草案',
+      editedOutline: '手改草案',
+      evidenceRefs: [],
+    });
+    const organizing = chat.organize('旧提问');
+    const sending = chat.send('再说一点');
+    let saved: NextChapterDiscussionSnapshot | undefined;
+    assert.equal(
+      await chat.clearDiscussion(async (snapshot) => {
+        saved = snapshot;
+      }),
+      true
+    );
+    assert.equal(requestSignal?.aborted, true);
+    finishOutline();
+    finishReply();
+    assert.equal(await organizing, null);
+    assert.equal(await sending, false);
+    assert.deepEqual(chat.messages.value, []);
+    assert.equal(chat.editedOutline.value, '');
+    assert.equal(chat.selectedDirection.value, '');
+    assert.deepEqual(saved?.messages, []);
+    assert.deepEqual(saved?.referenceChapterNos, []);
+    assert.deepEqual(saved?.selectedPersonaCardIds, ['card-one']);
+  });
+
+  it('清空写入失败时保留原有讨论和草案', async () => {
+    const { api } = makeApi();
+    const chat = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+    chat.hydrate({
+      messages: [{ role: 'user', content: '旧提问' }],
+      selectedDirection: '',
+      outlineDraft: '旧草案',
+      evidenceRefs: [],
+    });
+    await assert.rejects(
+      chat.clearDiscussion(async () => {
+        throw new Error('写入失败');
+      }),
+      /写入失败/
+    );
+    assert.equal(chat.messages.value[0]?.content, '旧提问');
+    assert.equal(chat.outlineDraft.value, '旧草案');
+  });
+
+  it('续聊时发送恢复后的最近 40 条消息', async () => {
+    const { api, calls } = makeApi();
+    const chat = useNextChapterDiscussion({ projectId: 'p1', targetChapterNo: 4, api });
+    chat.hydrate({
+      messages: Array.from({ length: 42 }, (_, index) => ({
+        role: index % 2 ? 'assistant' : 'user',
+        content: `记录 ${index}。`,
+      })),
+      selectedDirection: '',
+      outlineDraft: '',
+      evidenceRefs: [],
+    });
+    await chat.send('继续这个走向');
+    assert.equal(calls[0]?.history?.length, 40);
+    assert.equal(calls[0]?.history?.[0]?.content, '记录 2。');
+  });
+
   it('带上已选方向本轮历史，刷新后可沿用恢复的消息', async () => {
     const { api, calls } = makeApi();
     const snapshots: Array<{ messages: unknown[] }> = [];
@@ -117,6 +205,39 @@ describe('下一章讨论会话', () => {
     const snapshot = await chat.organize('整理成章节大纲');
     assert.match(snapshot?.outlineDraft ?? '', /本章目标/);
     assert.equal(snapshot?.evidenceRefs[0]?.chapterNo, 12);
+  });
+
+  it('整理大纲将最后一问只作为本轮指示，并保留它的回复和早先记录', async () => {
+    const requests: Array<Parameters<NextChapterDiscussionApi['organizeNextChapterOutline']>[1]> =
+      [];
+    const baseApi = makeApi().api;
+    const chat = useNextChapterDiscussion({
+      projectId: 'p1',
+      targetChapterNo: 120,
+      api: {
+        ...baseApi,
+        async organizeNextChapterOutline(projectId, payload) {
+          requests.push(payload);
+          return baseApi.organizeNextChapterOutline(projectId, payload);
+        },
+      },
+    });
+    const question = '先看看周鸣为什么改口';
+    const earlier = [
+      { role: 'user' as const, content: question },
+      { role: 'assistant' as const, content: '他在祠堂改口。' },
+      { role: 'user' as const, content: '先看看蓝铜钥匙' },
+      { role: 'assistant' as const, content: '第117章有钥匙线索。' },
+    ];
+    const reply = { role: 'assistant' as const, content: '第118章有周鸣改口的依据。' };
+    const messages = [...earlier, { role: 'user' as const, content: question }, reply];
+    chat.hydrate({ messages, selectedDirection: '', outlineDraft: '', evidenceRefs: [] });
+
+    await chat.organize(question);
+
+    assert.equal(requests[0]?.question, question);
+    assert.deepEqual(requests[0]?.history, [...earlier, reply]);
+    assert.deepEqual(chat.messages.value, messages);
   });
 });
 
@@ -266,6 +387,50 @@ describe('下一章讨论边界回归', () => {
     assert.equal(calls, 2);
     assert.equal(chat.outlineDraft.value, '完整大纲');
     assert.equal(chat.error.value, '');
+  });
+
+  it('重新整理截断时保留手改草案和采纳所需的原目标与来源', async () => {
+    const baseApi = makeApi().api;
+    const original = await baseApi.organizeNextChapterOutline('p1', {
+      question: '周鸣回到河埠',
+      targetChapterNo: 4,
+    });
+    original.personaCards = [{ cardId: 'zhou', status: 'included', chars: 80 }];
+    let result = original;
+    const api: NextChapterDiscussionApi = {
+      ...baseApi,
+      async organizeNextChapterOutline() {
+        return result;
+      },
+    };
+    const snapshots: NextChapterDiscussionSnapshot[] = [];
+    const chat = useNextChapterDiscussion({
+      projectId: 'p1',
+      targetChapterNo: 4,
+      api,
+      onSnapshot: (snapshot) => snapshots.push(snapshot),
+    });
+    await chat.organize('周鸣回到河埠');
+    chat.setEditedOutline('周鸣先去找守船人。');
+    const saved = snapshots.at(-1)!;
+
+    result = {
+      outlineText: '改去祠堂，场景一……',
+      goal: '改去祠堂',
+      evidenceRefs: [],
+      personaCards: [],
+      completed: false,
+    };
+    await chat.organize('改去祠堂');
+
+    assert.equal(chat.editedOutline.value, '周鸣先去找守船人。');
+    assert.equal(chat.outlineDraft.value, original.outlineText);
+    assert.equal(chat.outlineGoal.value, original.goal);
+    assert.deepEqual(chat.evidenceRefs.value, original.evidenceRefs);
+    assert.deepEqual(chat.outlinePersonaCards.value, original.personaCards);
+    assert.deepEqual(snapshots.at(-1), saved);
+    assert.equal(chat.errorKind.value, 'outline');
+    assert.match(chat.error.value, /大纲未完整生成.*已保留/);
   });
 
   it('刷新后保留作者手改的大纲', () => {

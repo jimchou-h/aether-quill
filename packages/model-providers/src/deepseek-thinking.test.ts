@@ -6,6 +6,7 @@ import {
   formatEmptyChatContentError,
   isOfficialDeepSeekChatModel,
   isSiliconFlowHybridThinkingModel,
+  resolveOfficialDeepSeekMaxOutputTokens,
   shouldEnableChatThinking,
   shouldRetryChatWithoutThinking,
   withChatThinkingMode,
@@ -56,9 +57,10 @@ test('withDeepSeekNonThinkingChatBody disables thinking per vendor', () => {
   assert.equal('enable_thinking' in qwen, false);
 });
 
-test('shouldEnableChatThinking opens plan draft and direct draft', () => {
+test('shouldEnableChatThinking opens drafts and next chapter discussion', () => {
   assert.equal(shouldEnableChatThinking('chapter.optimize.direct-draft'), true);
   assert.equal(shouldEnableChatThinking('chapter.optimize.draft'), true);
+  assert.equal(shouldEnableChatThinking('next_chapter_discussion'), true);
   assert.equal(shouldEnableChatThinking('chapter.optimize.plan'), false);
   assert.equal(shouldEnableChatThinking(''), false);
 });
@@ -68,6 +70,14 @@ test('applyThinkingTokenReserve only adds headroom when thinking is on', () => {
   assert.equal(applyThinkingTokenReserve(4096, true), 4096 + CHAT_THINKING_TOKEN_RESERVE);
   assert.equal(applyThinkingTokenReserve(60000, true), 65536);
   assert.equal(applyThinkingTokenReserve(0, true), 0);
+});
+
+test('the official output cap applies only to recognized DeepSeek V4 model IDs', () => {
+  assert.equal(resolveOfficialDeepSeekMaxOutputTokens('deepseek-flash'), 393_216);
+  assert.equal(resolveOfficialDeepSeekMaxOutputTokens('deepseek-v4-flash'), 393_216);
+  assert.equal(resolveOfficialDeepSeekMaxOutputTokens('deepseek-v4-pro'), 393_216);
+  assert.equal(resolveOfficialDeepSeekMaxOutputTokens('deepseek-reasoner'), undefined);
+  assert.equal(resolveOfficialDeepSeekMaxOutputTokens('deepseek-ai/DeepSeek-V4-Flash'), undefined);
 });
 
 test('shouldRetryChatWithoutThinking only retries empty thinking passes', () => {
@@ -112,4 +122,6 @@ test('withChatThinkingMode enables SiliconFlow DS 3.2 thinking', () => {
 
   const official = withChatThinkingMode({ model: 'deepseek-v4-flash', stream: true }, 'enabled');
   assert.deepEqual(official.thinking, { type: 'enabled' });
+  const officialAlias = withChatThinkingMode({ model: 'deepseek-flash', stream: true }, 'enabled');
+  assert.deepEqual(officialAlias.thinking, { type: 'enabled' });
 });

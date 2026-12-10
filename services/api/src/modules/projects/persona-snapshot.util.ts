@@ -16,7 +16,15 @@ export interface PersonaChapterStateRecord {
   appeared: boolean;
   snapshot: PersonaSnapshot;
   summaryLine: string;
+  sourceContentHash?: string;
   updatedAt: string;
+}
+
+export function isPersonaSnapshotCurrent(
+  record: PersonaChapterStateRecord,
+  contentHash: string | undefined
+): boolean {
+  return !record.sourceContentHash || record.sourceContentHash === contentHash;
 }
 
 function clampField(value: string | undefined): string | undefined {
@@ -177,6 +185,7 @@ export function upsertPersonaChapterState(
     appeared: boolean;
     snapshot: PersonaSnapshot;
     summaryLine: string;
+    sourceContentHash?: string;
     updatedAt?: string;
   }
 ): PersonaChapterStateRecord[] {
@@ -185,6 +194,7 @@ export function upsertPersonaChapterState(
     appeared: input.appeared,
     snapshot: normalizePersonaSnapshot(input.snapshot),
     summaryLine: input.summaryLine.trim() || buildSummaryLineFromSnapshot(input.snapshot),
+    ...(input.sourceContentHash ? { sourceContentHash: input.sourceContentHash } : {}),
     updatedAt: input.updatedAt ?? new Date().toISOString(),
   };
   const list = [...(chapterStates ?? [])];
@@ -203,9 +213,11 @@ export function formatPersonaSnapshotPromptLine(
   record: PersonaChapterStateRecord | null,
   fallbackState?: string
 ): string {
-  if (record?.summaryLine?.trim()) {
+  const ending =
+    buildSummaryLineFromSnapshot(record?.snapshot ?? {}) || record?.summaryLine?.trim();
+  if (record && ending) {
     const prefix = record.appeared ? '' : '本章未出场，沿用：';
-    return `${name}：${prefix}${record.summaryLine.trim()}（截至第${record.chapterNo}章）`;
+    return `${name}：${prefix}${ending}（截至第${record.chapterNo}章）`;
   }
   const fallback = fallbackState?.trim();
   if (fallback && fallback !== '待更新') {

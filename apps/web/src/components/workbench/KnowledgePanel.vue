@@ -19,7 +19,7 @@ withDefaults(
     <div class="kb-items">
       <div class="kb-item">
         <span class="kb-label">项目</span>
-        <span class="kb-value">{{ projectName || '-' }}</span>
+        <span class="kb-value" :title="projectName">{{ projectName || '-' }}</span>
       </div>
       <div class="kb-divider"></div>
       <div class="kb-item">
@@ -74,6 +74,7 @@ withDefaults(
 .kb-item {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 0.4rem;
 }
 
@@ -87,6 +88,8 @@ withDefaults(
   font-size: 0.85rem;
   font-weight: 600;
   color: #111827;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

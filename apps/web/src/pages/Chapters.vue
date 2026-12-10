@@ -87,12 +87,13 @@ provide(CHAPTER_AI_ACTIVITY_INTERRUPT_KEY, activityInterruptHandler);
 
 async function runChapterAfterSaveIfConfirmed(
   chapterNo: number,
-  pendingActions: ChapterPendingAction[]
-): Promise<'ran' | 'skipped' | 'declined'> {
+  pendingActions: ChapterPendingAction[],
+  confirmAfterSave = true
+): Promise<'ran' | 'skipped' | 'declined' | 'failed'> {
   if (pendingActions.length === 0) {
     return 'skipped';
   }
-  if (!confirmChapterAfterSaveActions(pendingActions)) {
+  if (confirmAfterSave && !confirmChapterAfterSaveActions(pendingActions)) {
     return 'declined';
   }
 
@@ -116,6 +117,7 @@ async function runChapterAfterSaveIfConfirmed(
 
   try {
     let lastError: string | null = null;
+    let completed = false;
     await apiClient.chapterAfterSaveSSE(
       projectId.value,
       chapterNo,
@@ -137,13 +139,17 @@ async function runChapterAfterSaveIfConfirmed(
         onError: (errMessage) => {
           lastError = errMessage;
         },
+        onDone: (result) => {
+          completed = result.completed;
+        },
       },
       { signal }
     );
-    if (lastError) {
-      failAiTaskProgress(aiTaskProgress, lastError);
-      errorMessage.value = presentError(lastError);
-      return 'declined';
+    if (lastError || !completed) {
+      const failure = lastError || `第 ${chapterNo} 章后处理未全部完成`;
+      failAiTaskProgress(aiTaskProgress, failure);
+      errorMessage.value = presentError(failure);
+      return 'failed';
     }
     completeAiTaskProgress(aiTaskProgress, `第 ${chapterNo} 章后处理已完成`);
     return 'ran';
@@ -155,10 +161,23 @@ async function runChapterAfterSaveIfConfirmed(
     const failText = presentErrorFromCaught(error, '章节后处理失败');
     failAiTaskProgress(aiTaskProgress, failText);
     errorMessage.value = failText;
-    throw error;
+    return 'failed';
   } finally {
     activityInterruptHandler.value = null;
     afterSaveSse.abort();
+  }
+}
+
+async function handleUpdatePersonaStates(chapterNo: number) {
+  errorMessage.value = '';
+  message.value = '';
+  const outcome = await runChapterAfterSaveIfConfirmed(
+    chapterNo,
+    [{ type: 'persona', label: '更新人物出场与状态', estimatedTokens: 800 }],
+    false
+  );
+  if (outcome === 'ran') {
+    message.value = presentSuccess(`第 ${chapterNo} 章人物状态提取已完成`);
   }
 }
 
@@ -252,7 +271,7 @@ function handleClickOutside(event: MouseEvent) {
 }
 
 function sortByChapterNo(items: ChapterItem[]) {
-  return [...items].sort((a, b) => a.chapterNo - b.chapterNo);
+  return [...items].sort((a, b) => b.chapterNo - a.chapterNo);
 }
 
 async function loadWorkspace() {
@@ -925,6 +944,7 @@ onUnmounted(() => {
       :summary-form-error="summaryFormError"
       @select="selectedChapterNo = $event"
       @summarize="handleSummarizeChapter"
+      @update-persona-states="handleUpdatePersonaStates"
       @generate-relation-events="handleGenerateChapterRelationEvents"
       @writing-optimize="handleOpenWritingOptimizeDialog"
       @scene-workbench="handleOpenWorkbenchDialog"

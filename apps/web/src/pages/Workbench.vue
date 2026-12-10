@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import { MessageOutlined } from '@ant-design/icons-vue';
 import {
   apiClient,
+  buildGenerationPersonaProfile,
   buildPersonasContextPayload,
   type PersonaItem,
   type PreviewRetrievalResult,
@@ -29,7 +31,6 @@ import type {
   DiscussionEvidenceRef,
   StructuredInfoParseResult,
 } from '../services/api';
-import NextChapterDiscussionPanel from '../components/chat/NextChapterDiscussionPanel.vue';
 import { confirmAction } from '../composables/useAppConfirm';
 import {
   isAdoptTargetProjectStale,
@@ -46,6 +47,9 @@ import {
 } from '../utils/discussionTarget';
 import '../components/workbench/workbench-tokens.css';
 
+const NextChapterDiscussionPanel = defineAsyncComponent(
+  () => import('../components/chat/NextChapterDiscussionPanel.vue')
+);
 const route = useRoute();
 const projectId = computed(() => String(route.params.id || ''));
 const workbenchStructuredByChapter = ref<Record<string, ChapterStructuredInfo>>({});
@@ -101,6 +105,8 @@ const lastDiscussionTargetNo = ref<number | null>(null);
 /** 目标章须由服务端确认后，才允许发送、整理与采纳。 */
 const discussionTargetStatus = ref<'idle' | 'loading' | 'confirmed' | 'error'>('idle');
 const discussionTargetUserId = computed(() => auth.user?.userId ?? '');
+const discussionDialogZIndex = 1400;
+const discussionTrigger = ref<HTMLButtonElement | null>(null);
 let discussionTargetRequestId = 0;
 
 /** 收起、切项目、退出登录、重新打开共用：让在途的目标请求失效，晚到响应不得改写目标锁。 */
@@ -165,9 +171,11 @@ function rememberDiscussionTarget(): void {
   clearDiscussionTarget();
 }
 
-function closeDiscussion(): void {
+async function closeDiscussion(): Promise<void> {
   discussionOpen.value = false;
   rememberDiscussionTarget();
+  await nextTick();
+  discussionTrigger.value?.focus({ preventScroll: true });
 }
 
 /** 服务端确认项目与目标章；成功前面板可输入，但发送、整理与采纳保持锁定。 */
@@ -252,8 +260,29 @@ async function toggleDiscussion(): Promise<void> {
 const readinessVisible = ref(false);
 const readinessLoading = ref(false);
 const readinessBatchSummarizing = ref(false);
+const readinessUpdatingPersonas = ref(false);
 const readinessSnapshot = ref<WriteContextReadiness | null>(null);
-const readinessTask = ref<WriteTaskPayload | null>(null);
+type GenerationIntent = 'outline' | 'draft' | 'regenerate' | 'regenerate-outline';
+const readinessRequest = ref<{
+  projectId: string;
+  task: WriteTaskPayload;
+  intent: GenerationIntent;
+} | null>(null);
+const readinessBusy = computed(
+  () => readinessBatchSummarizing.value || readinessUpdatingPersonas.value
+);
+function isOutlineIntent(intent: GenerationIntent | undefined) {
+  return intent === 'outline' || intent === 'regenerate-outline';
+}
+const readinessNeedsSummary = computed(
+  () =>
+    isOutlineIntent(readinessRequest.value?.intent) &&
+    Boolean(readinessSnapshot.value?.priorChaptersMissingSummary.length)
+);
+watch(projectId, () => {
+  readinessVisible.value = false;
+  readinessRequest.value = null;
+});
 
 const evidenceCount = computed(
   () =>
@@ -425,6 +454,7 @@ function buildPreviewProjectCtx(
       summary: string;
       content: string;
       contentTail: string;
+      contentHash?: string;
       structuredMatchingText?: string;
     }
   >();
@@ -442,6 +472,7 @@ function buildPreviewProjectCtx(
       content: ch.content,
       contentTail:
         ch.content.trim().length <= tailK ? ch.content.trim() : ch.content.trim().slice(-tailK),
+      contentHash: ch.contentHash,
       structuredMatchingText: resolveEffectiveStructuredMatchingText(structured),
     });
   }
@@ -465,9 +496,7 @@ function buildPreviewProjectCtx(
 
   return {
     outlineSummary: workspace.knowledge.outlineSummary,
-    personaProfile: activePersona
-      ? `${activePersona.name}\n人物设定：${activePersona.profile}\n当前状态：${activePersona.state}`
-      : '未配置人物设定',
+    personaProfile: activePersona ? buildGenerationPersonaProfile(activePersona) : '未配置人物设定',
     chapters: [...chapterCtxByNo.values()].sort((a, b) => a.chapterNo - b.chapterNo),
     knowledgeDocuments: docList.map((doc) => ({
       id: doc.id,
@@ -530,66 +559,152 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
   }
 }
 
-async function proceedAfterReadiness(task: WriteTaskPayload, intent: 'outline' | 'draft') {
+async function proceedAfterReadiness(task: WriteTaskPayload, intent: GenerationIntent) {
   readinessVisible.value = false;
   readinessSnapshot.value = null;
-  readinessTask.value = null;
+  readinessRequest.value = null;
+  if (intent === 'regenerate-outline') {
+    outputTab.value = 'outline';
+    await generationStore.generateOutline(projectId.value, task);
+    return;
+  }
+  if (intent === 'regenerate') {
+    generationStore.resetDraft();
+    outputTab.value = 'draft';
+    await generationStore.generate(projectId.value, task);
+    return;
+  }
   await openRetrievalPreview(task, intent);
 }
 
-async function handleGenerateOutline(task: WriteTaskPayload) {
-  lastWriteTask.value = task;
+async function checkGenerationReadiness(task: WriteTaskPayload, intent: GenerationIntent) {
+  if (readinessLoading.value) {
+    return;
+  }
   if (task.chapterNo <= 1) {
-    await openRetrievalPreview(task, 'outline');
+    await proceedAfterReadiness(task, intent);
     return;
   }
 
+  const requestedProjectId = projectId.value;
   readinessLoading.value = true;
   try {
-    const readiness = await apiClient.getWriteContextReadiness(projectId.value, task.chapterNo);
-    if (readiness.priorChaptersMissingSummary.length > 0) {
+    const readiness = await apiClient.getWriteContextReadiness(requestedProjectId, task.chapterNo);
+    if (projectId.value !== requestedProjectId) {
+      return;
+    }
+    if (
+      readiness.priorChapterMissingPersonaStates?.length ||
+      (isOutlineIntent(intent) && readiness.priorChaptersMissingSummary.length)
+    ) {
       readinessSnapshot.value = readiness;
-      readinessTask.value = task;
+      readinessRequest.value = { projectId: requestedProjectId, task, intent };
       readinessVisible.value = true;
       return;
     }
   } catch (error) {
-    presentInfo(presentErrorFromCaught(error, '上下文就绪检查失败，将直接继续生成'));
+    if (projectId.value === requestedProjectId) {
+      presentInfo(presentErrorFromCaught(error, '上下文就绪检查失败，将直接继续生成'));
+    }
   } finally {
     readinessLoading.value = false;
   }
 
-  await openRetrievalPreview(task, 'outline');
+  if (projectId.value === requestedProjectId) {
+    await proceedAfterReadiness(task, intent);
+  }
+}
+
+async function handleGenerateOutline(task: WriteTaskPayload) {
+  lastWriteTask.value = task;
+  await checkGenerationReadiness(task, 'outline');
 }
 
 async function handleReadinessContinue() {
-  const task = readinessTask.value;
-  if (!task) {
+  const request = readinessRequest.value;
+  if (!request || request.projectId !== projectId.value) {
     return;
   }
-  await proceedAfterReadiness(task, 'outline');
+  await proceedAfterReadiness(request.task, request.intent);
 }
 
 async function handleReadinessBatchSummarize() {
-  const task = readinessTask.value;
+  const request = readinessRequest.value;
   const snapshot = readinessSnapshot.value;
-  if (!task || !snapshot) {
+  if (!request || request.projectId !== projectId.value || !snapshot) {
     return;
   }
 
   readinessBatchSummarizing.value = true;
   errorMessage.value = '';
   try {
-    await apiClient.createBatchSummaryJob(projectId.value, {
+    await apiClient.createBatchSummaryJob(request.projectId, {
       chapterNos: snapshot.priorChaptersMissingSummary,
     });
     presentSuccess(`已提交第 ${snapshot.priorChaptersMissingSummary.join('、')} 章摘要任务`);
     await refreshWorkspaceData();
-    await proceedAfterReadiness(task, 'outline');
+    if (request.projectId !== projectId.value) {
+      return;
+    }
+    if (snapshot.priorChapterMissingPersonaStates?.length) {
+      readinessSnapshot.value = { ...snapshot, priorChaptersMissingSummary: [] };
+      return;
+    }
+    await proceedAfterReadiness(request.task, request.intent);
   } catch (error) {
     errorMessage.value = presentErrorFromCaught(error, '批量补摘要失败');
   } finally {
     readinessBatchSummarizing.value = false;
+  }
+}
+
+async function handleReadinessUpdatePersonas() {
+  const request = readinessRequest.value;
+  if (!request || request.projectId !== projectId.value) {
+    return;
+  }
+  const chapterNo = request.task.chapterNo - 1;
+  readinessUpdatingPersonas.value = true;
+  try {
+    let completed = false;
+    let failure = '';
+    await apiClient.chapterAfterSaveSSE(request.projectId, chapterNo, ['persona'], {
+      onDone: (result) => {
+        completed = result.completed;
+      },
+      onError: (message) => {
+        failure = message;
+      },
+    });
+    if (request.projectId !== projectId.value) {
+      return;
+    }
+    const readiness = await apiClient.getWriteContextReadiness(
+      request.projectId,
+      request.task.chapterNo
+    );
+    if (request.projectId !== projectId.value) {
+      return;
+    }
+    readinessSnapshot.value = {
+      ...readiness,
+      priorChaptersMissingSummary: readiness.priorChaptersMissingSummary.filter((chapter) =>
+        readinessSnapshot.value?.priorChaptersMissingSummary.includes(chapter)
+      ),
+    };
+    if (failure || !completed || readiness.priorChapterMissingPersonaStates?.length) {
+      throw new Error(failure || `第 ${chapterNo} 章人物状态未全部更新`);
+    }
+    presentSuccess(`第 ${chapterNo} 章人物状态已更新`);
+    if (!readinessNeedsSummary.value) {
+      await proceedAfterReadiness(request.task, request.intent);
+    }
+  } catch (error) {
+    if (request.projectId === projectId.value) {
+      presentErrorFromCaught(error, '更新上一章人物状态失败');
+    }
+  } finally {
+    readinessUpdatingPersonas.value = false;
   }
 }
 
@@ -629,14 +744,13 @@ function handleConfirmOutline() {
   }
 }
 
-function handleRegenerateOutline() {
+async function handleRegenerateOutline() {
   const task = pendingGenerateTask.value ?? lastWriteTask.value;
   if (!task?.goal.trim()) {
     presentInfo('请先在左侧填写本章目标');
     return;
   }
-  outputTab.value = 'outline';
-  void generationStore.generateOutline(projectId.value, task);
+  await checkGenerationReadiness(task, 'regenerate-outline');
 }
 
 async function handleGenerateDraft() {
@@ -650,7 +764,7 @@ async function handleGenerateDraft() {
     presentInfo('请先在左侧填写写作要求');
     return;
   }
-  await openRetrievalPreview(task, 'draft');
+  await checkGenerationReadiness(task, 'draft');
 }
 
 function handleOutlineTextUpdate(value: string) {
@@ -716,9 +830,7 @@ async function handleRegenerateDraft() {
   if (!task || !generationStore.outlineConfirmed) {
     return;
   }
-  generationStore.resetDraft();
-  outputTab.value = 'draft';
-  await generationStore.generate(projectId.value, task);
+  await checkGenerationReadiness(task, 'regenerate');
 }
 
 async function handleAdoptDiscussion(
@@ -728,6 +840,12 @@ async function handleAdoptDiscussion(
 ) {
   // 发起时就锁定项目与章号；确认框与冲突重试沿用同一目标，不能随路由变化。
   const target = lockedTarget ?? lockDiscussionAdoptTarget(projectId.value, peekDiscussionTarget());
+  const adoptTrigger = document.activeElement;
+  const restoreAdoptFocus = () => {
+    if (adoptTrigger instanceof HTMLButtonElement && adoptTrigger.isConnected) {
+      adoptTrigger.focus({ preventScroll: true });
+    }
+  };
   let allowOverwrite = overwrite;
   const hasUnsaved =
     generationStore.isStreaming ||
@@ -740,6 +858,8 @@ async function handleAdoptDiscussion(
       content: '采纳讨论大纲会替换当前工作台的大纲和草稿。取消可保留原内容与讨论草案。',
       okText: '采纳并替换',
       cancelText: '取消',
+      zIndex: discussionDialogZIndex + 10,
+      afterClose: restoreAdoptFocus,
     });
     if (!confirmed) {
       return;
@@ -804,6 +924,8 @@ async function handleAdoptDiscussion(
         content: `第 ${chapterNo} 章在服务器保留着未保存的大纲/草稿。采纳讨论大纲会替换它，确认继续吗？`,
         okText: '确认替换',
         cancelText: '取消',
+        zIndex: discussionDialogZIndex + 10,
+        afterClose: restoreAdoptFocus,
       });
       if (!confirmed) {
         presentInfo('已取消采纳，服务器草稿已保留');
@@ -836,24 +958,32 @@ onMounted(() => {
         <h1 class="wb-page-title">写作工作台</h1>
         <p class="wb-page-subtitle">三步完成：配置要求 → 确认大纲 → 生成并保存正文</p>
       </div>
-      <button
-        type="button"
-        class="aq-btn aq-btn-ghost"
-        data-testid="discussion-open"
-        @click="toggleDiscussion"
-      >
-        讨论下一章（第 {{ discussionTargetChapterNo ?? targetChapterNo }} 章）
-      </button>
-      <KnowledgePanel
-        v-if="!loading"
-        class="wb-knowledge-inline"
-        :project-name="projectName"
-        :chapter-count="chapterCount"
-        :outline-ready="outlineReady"
-        :active-persona-name="activePersonaName"
-        :outline-summary="outlineSummary"
-        compact
-      />
+      <div class="wb-page-header-tools">
+        <button
+          ref="discussionTrigger"
+          type="button"
+          class="aq-btn aq-btn-secondary wb-discussion-trigger"
+          data-testid="discussion-open"
+          aria-haspopup="dialog"
+          @click="toggleDiscussion"
+        >
+          <MessageOutlined aria-hidden="true" />
+          讨论下一章
+          <span class="wb-discussion-target">
+            第 {{ discussionTargetChapterNo ?? targetChapterNo }} 章
+          </span>
+        </button>
+        <KnowledgePanel
+          v-if="!loading"
+          class="wb-knowledge-inline"
+          :project-name="projectName"
+          :chapter-count="chapterCount"
+          :outline-ready="outlineReady"
+          :active-persona-name="activePersonaName"
+          :outline-summary="outlineSummary"
+          compact
+        />
+      </div>
     </header>
 
     <div v-if="loading" class="wb-loading">
@@ -916,21 +1046,22 @@ onMounted(() => {
             @interrupt-streaming="generationStore.interruptStreaming"
           />
         </main>
-
-        <aside v-if="discussionOpen" class="wb-discussion" aria-label="下一章讨论">
-          <NextChapterDiscussionPanel
-            :project-id="projectId"
-            :target-chapter-no="discussionTargetChapterNo ?? targetChapterNo"
-            :open="discussionOpen"
-            :target-pending="!isDiscussionTargetReady(discussionTargetStatus)"
-            :target-error="discussionTargetStatus === 'error'"
-            @close="closeDiscussion"
-            @retry-target="retryDiscussionTarget"
-            @adopt="handleAdoptDiscussion"
-          />
-        </aside>
       </div>
     </template>
+
+    <NextChapterDiscussionPanel
+      v-if="discussionOpen"
+      :project-id="projectId"
+      :target-chapter-no="discussionTargetChapterNo ?? targetChapterNo"
+      :chapters="editorStore.chapters"
+      :open="discussionOpen"
+      :z-index="discussionDialogZIndex"
+      :target-pending="!isDiscussionTargetReady(discussionTargetStatus)"
+      :target-error="discussionTargetStatus === 'error'"
+      @close="closeDiscussion"
+      @retry-target="retryDiscussionTarget"
+      @adopt="handleAdoptDiscussion"
+    />
 
     <div
       v-if="readinessVisible && readinessSnapshot"
@@ -941,16 +1072,24 @@ onMounted(() => {
     >
       <div class="wb-readiness-dialog" @click.stop>
         <h3 id="readiness-title">前文上下文提示</h3>
-        <p class="wb-readiness-text">
+        <p v-if="readinessNeedsSummary" class="wb-readiness-text">
           第
           <strong>{{ readinessSnapshot.priorChaptersMissingSummary.join('、') }}</strong>
           章缺少摘要，AI 对前文剧情理解可能不完整。前章衔接段仍会注入；近期池将使用正文摘录降级。
+        </p>
+        <p
+          v-if="readinessSnapshot.priorChapterMissingPersonaStates?.length"
+          class="wb-readiness-text"
+        >
+          第 <strong>{{ readinessSnapshot.chapterNo - 1 }}</strong> 章缺少
+          <strong>{{ readinessSnapshot.priorChapterMissingPersonaStates.join('、') }}</strong>
+          的可用章末状态。更新后，本章可以从这些人物在上一章结束时的状态接着写。
         </p>
         <footer class="wb-readiness-actions">
           <button
             type="button"
             class="ghost-button"
-            :disabled="readinessBatchSummarizing"
+            :disabled="readinessBusy"
             @click="readinessVisible = false"
           >
             取消
@@ -958,18 +1097,32 @@ onMounted(() => {
           <button
             type="button"
             class="ghost-button"
-            :disabled="readinessBatchSummarizing"
+            :disabled="readinessBusy"
             @click="handleReadinessContinue"
           >
             仍继续生成
           </button>
           <button
+            v-if="readinessNeedsSummary"
             type="button"
-            class="primary-button"
-            :disabled="readinessBatchSummarizing"
+            :class="
+              readinessSnapshot.priorChapterMissingPersonaStates?.length
+                ? 'ghost-button'
+                : 'primary-button'
+            "
+            :disabled="readinessBusy"
             @click="handleReadinessBatchSummarize"
           >
             {{ readinessBatchSummarizing ? '提交中...' : '一键补摘要' }}
+          </button>
+          <button
+            v-if="readinessSnapshot.priorChapterMissingPersonaStates?.length"
+            type="button"
+            class="primary-button"
+            :disabled="readinessBusy"
+            @click="handleReadinessUpdatePersonas"
+          >
+            {{ readinessUpdatingPersonas ? '正在提取人物状态…' : '更新上一章人物状态' }}
           </button>
         </footer>
       </div>
@@ -1030,7 +1183,7 @@ onMounted(() => {
 .wb-page-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 1rem;
   margin-bottom: 1.25rem;
@@ -1039,6 +1192,38 @@ onMounted(() => {
 .wb-page-header-main {
   flex: 1 1 16rem;
   min-width: 0;
+}
+
+.wb-page-header-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0.625rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.wb-discussion-trigger {
+  flex: none;
+  min-height: 2.75rem;
+  gap: 0.5rem;
+  border-radius: var(--wb-radius-sm);
+  border-color: var(--aq-border);
+  background: var(--aq-primary-soft);
+  color: var(--aq-primary-hover);
+  font-weight: 600;
+}
+
+.wb-discussion-target {
+  padding-inline-start: 0.55rem;
+  border-inline-start: 1px solid var(--aq-border);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.wb-discussion-trigger:hover:not(:disabled) {
+  border-color: var(--aq-primary);
+  background: color-mix(in srgb, var(--aq-primary-muted) 45%, var(--aq-surface));
 }
 
 .wb-page-title {
@@ -1057,8 +1242,11 @@ onMounted(() => {
 }
 
 .wb-knowledge-inline {
-  flex: 1 1 20rem;
-  max-width: 36rem;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 2.75rem;
+  max-width: 100%;
 }
 
 .wb-stepper-block {
@@ -1089,14 +1277,6 @@ onMounted(() => {
 .wb-sidebar,
 .wb-main {
   min-width: 0;
-}
-
-.wb-discussion {
-  min-width: 0;
-  grid-column: 3;
-}
-.wb-layout:has(.wb-discussion) {
-  grid-template-columns: minmax(280px, 0.34fr) minmax(0, 0.46fr) minmax(320px, 0.34fr);
 }
 
 .wb-loading {

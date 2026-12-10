@@ -159,12 +159,22 @@ export interface DiscussionPersonaCardReportItem {
   chars: number;
 }
 
+export interface DiscussionReferenceChapterReportItem {
+  chapterNo: number;
+  title?: string;
+  status: 'included' | 'partial' | 'excluded';
+  reason?: 'budget' | 'unavailable' | 'excerpt';
+  summaryStatus?: 'included' | 'partial' | 'missing' | 'stale' | 'budget';
+  chars?: number;
+}
+
 export interface DiscussionHistoryMessage {
   role: 'user' | 'assistant';
   content: string;
   incomplete?: boolean;
   /** 本条回复实际带入的角色卡报告：仅用于展示，不随消息历史发给模型。 */
   personaCards?: DiscussionPersonaCardReportItem[];
+  referenceChapters?: DiscussionReferenceChapterReportItem[];
 }
 
 export interface DiscussionEvidenceRef {
@@ -191,6 +201,7 @@ export interface NextChapterDiscussionEndEvent {
   error?: string;
   /** 缺失表示无法确认本轮是否入模，界面须显示暂无结果。 */
   personaCards?: DiscussionPersonaCardReportItem[];
+  referenceChapters?: DiscussionReferenceChapterReportItem[];
 }
 
 async function ensureAuthToken(): Promise<string> {
@@ -587,6 +598,7 @@ export const apiClient = {
           summary: string;
           content?: string;
           contentTail?: string;
+          contentHash?: string;
           structuredMatchingText?: string;
         }>;
         knowledgeDocuments?: Array<{
@@ -1021,6 +1033,7 @@ export const apiClient = {
   async syncProjectContext(
     projectId: string,
     options: {
+      chapterNo?: number;
       selectedEventIds?: string[];
     } = {}
   ) {
@@ -1047,6 +1060,8 @@ export const apiClient = {
     const contextUrl = ragBaseURL
       ? `${ragBaseURL}/api/projects/${projectId}/context`
       : `/api/projects/${projectId}/context`;
+    const priorChapterNo = (options.chapterNo ?? 1) - 1;
+    const tailChars = workspace.settings.priorChapterTailChars ?? 800;
 
     const response = await fetch(contextUrl, {
       method: 'POST',
@@ -1056,7 +1071,7 @@ export const apiClient = {
       body: JSON.stringify({
         systemPromptText: resolvedSystemPromptText,
         personaProfile: activePersona
-          ? `${activePersona.name}\n人物设定：${activePersona.profile}\n当前状态：${activePersona.state}`
+          ? buildGenerationPersonaProfile(activePersona)
           : '未配置人物设定',
         outlineSummary: workspace.knowledge.outlineSummary,
         chapters: (() => {
@@ -1066,6 +1081,7 @@ export const apiClient = {
               chapterNo: number;
               title: string;
               summary: string;
+              contentTail?: string;
               structuredMatchingText?: string;
               contentHash?: string;
               updatedAt?: string;
@@ -1081,6 +1097,9 @@ export const apiClient = {
               chapterNo: chapter.chapterNo,
               title: chapter.title,
               summary: chapter.summary || chapter.content.slice(0, 160),
+              ...(chapter.chapterNo === priorChapterNo && tailChars > 0
+                ? { contentTail: chapter.content.trim().slice(-tailChars) }
+                : {}),
               structuredMatchingText: resolveEffectiveStructuredMatchingText(structured),
               ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
               ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
@@ -1113,8 +1132,7 @@ export const apiClient = {
         chapterSummaryMemoryCount:
           (workspace.settings as { chapterSummaryMemoryCount?: number })
             .chapterSummaryMemoryCount ?? 3,
-        priorChapterTailChars:
-          (workspace.settings as { priorChapterTailChars?: number }).priorChapterTailChars ?? 800,
+        priorChapterTailChars: tailChars,
         contextExcerptMaxChars:
           (workspace.settings as { contextExcerptMaxChars?: number }).contextExcerptMaxChars ?? 400,
         outlineMaxChars:
@@ -1336,9 +1354,11 @@ export const apiClient = {
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
       personaCardIds?: string[];
+      referenceChapterNos?: number[];
     },
     callbacks: {
       onContent?: (text: string) => void;
+      onThinking?: () => void;
       onEnd?: (event: NextChapterDiscussionEndEvent) => void;
       onError?: (message: string) => void;
     },
@@ -1356,17 +1376,22 @@ export const apiClient = {
       (dataPart) => {
         try {
           const event = JSON.parse(dataPart) as {
-            event?: 'start' | 'content' | 'end' | 'error';
+            event?: 'start' | 'stage' | 'content' | 'end' | 'error';
+            stage?: string;
             data?: string;
             traceId?: string;
             chapterNo?: number;
             completed?: boolean;
             error?: string;
             personaCards?: DiscussionPersonaCardReportItem[];
+            referenceChapters?: DiscussionReferenceChapterReportItem[];
           };
           switch (event.event) {
+            case 'stage':
+              if (event.stage === 'thinking') callbacks.onThinking?.();
+              break;
             case 'content':
-              callbacks.onContent?.((event.data || '').replace(/\\n/g, '\n'));
+              callbacks.onContent?.(event.data || '');
               break;
             case 'end':
               callbacks.onEnd?.({
@@ -1375,6 +1400,9 @@ export const apiClient = {
                 completed: event.completed === true,
                 ...(event.error ? { error: event.error } : {}),
                 ...(Array.isArray(event.personaCards) ? { personaCards: event.personaCards } : {}),
+                ...(Array.isArray(event.referenceChapters)
+                  ? { referenceChapters: event.referenceChapters }
+                  : {}),
               });
               break;
             case 'error':
@@ -1396,6 +1424,7 @@ export const apiClient = {
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
       personaCardIds?: string[];
+      referenceChapterNos?: number[];
     }
   ) {
     const response = await http.post(
@@ -1409,6 +1438,7 @@ export const apiClient = {
       traceId?: string;
       completed?: boolean;
       personaCards?: DiscussionPersonaCardReportItem[];
+      referenceChapters?: DiscussionReferenceChapterReportItem[];
     }>(response.data);
   },
 
@@ -1484,6 +1514,7 @@ export const apiClient = {
     const useProjectApi = fromDiscussion;
     if (!useProjectApi) {
       await this.syncProjectContext(projectId, {
+        chapterNo: task.chapterNo,
         selectedEventIds: task.selectedEventIds,
       });
     }
@@ -2507,6 +2538,7 @@ export interface WriteContextReadiness {
   chapterNo: number;
   priorChapterExists: boolean;
   priorChaptersMissingSummary: number[];
+  priorChapterMissingPersonaStates?: string[];
   recommendedActions: Array<'batch_summarize'>;
 }
 
@@ -2556,6 +2588,7 @@ export interface PersonaChapterStateRecord {
   appeared: boolean;
   snapshot: PersonaSnapshot;
   summaryLine: string;
+  sourceContentHash?: string;
   updatedAt: string;
 }
 
@@ -2590,6 +2623,11 @@ export function buildPersonasContextPayload(personas: PersonaItem[]) {
     status: persona.status,
     chapterStates: persona.chapterStates,
   }));
+}
+
+export function buildGenerationPersonaProfile(persona: PersonaItem): string {
+  const profile = `${persona.name}\n人物设定：${persona.profile}`;
+  return persona.chapterStates?.length ? profile : `${profile}\n当前状态：${persona.state}`;
 }
 
 export type ChapterSummarySource = 'llm' | 'fallback' | 'manual';

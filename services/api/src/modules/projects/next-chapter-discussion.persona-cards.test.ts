@@ -5,6 +5,16 @@ import { assembleDiscussionPersonaCards } from './next-chapter-discussion.person
 const card = (id: string, title: string, content: string) => ({ id, title, content });
 
 describe('讨论角色卡组装', () => {
+  it('节选末尾的空白不计入实际带入字符数', () => {
+    const result = assembleDiscussionPersonaCards({
+      requestedIds: ['card'],
+      cards: [{ id: 'card', title: '周鸣', content: '着装 后续描述超过单卡预算' }],
+      perCardMaxChars: 14,
+    });
+    const actualBlock = result.blockText.trim().split('\n\n').at(-1);
+    assert.equal(actualBlock, '角色卡：周鸣（节选）\n着装');
+    assert.equal(result.report[0]?.chars, actualBlock?.length);
+  });
   it('空选不产生角色卡块，也不产生报告', () => {
     const result = assembleDiscussionPersonaCards({
       requestedIds: [],

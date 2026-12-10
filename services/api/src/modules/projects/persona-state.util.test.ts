@@ -4,8 +4,16 @@ import {
   normalizePersonaStateOutput,
   parseChapterPersonaStatesFromModelContent,
   parsePersonaStateModelOutput,
+  parseExtractedPersonaState,
   resolvePersonaStateText,
 } from './persona-state.util';
+
+test('automatic extraction rejects unstructured or empty output', () => {
+  assert.equal(parseExtractedPersonaState('抱歉，我无法从提供的信息中提取有效状态'), null);
+  assert.equal(parseExtractedPersonaState('{"status":""}'), null);
+  assert.equal(parseExtractedPersonaState('{"status":"抱歉，无法提取"}'), null);
+  assert.equal(parseExtractedPersonaState('{"status":"冷静"}')?.summaryLine, '状态：冷静');
+});
 
 test('normalizePersonaStateOutput strips label and blank lines', () => {
   assert.equal(normalizePersonaStateOutput('人物状态：已饮酒，情绪失控'), '已饮酒，情绪失控');

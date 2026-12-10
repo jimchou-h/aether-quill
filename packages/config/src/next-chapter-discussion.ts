@@ -4,8 +4,8 @@
  */
 export const DISCUSSION_OUTLINE_MAX_OUTPUT_TOKENS = 2048;
 
-/** 整理大纲草案的接收上限（字符），与 OpenAPI maxLength 及提示词输出规模一致。 */
-export const DISCUSSION_OUTLINE_MAX_CHARS = 6_000;
+/** 讨论回复的基础输出额度，思考额度由编排器另外预留。 */
+export const DISCUSSION_CHAT_MAX_OUTPUT_TOKENS = 6144;
 
 /** 单轮可勾选的角色卡数量上限，与 OpenAPI maxItems 一致。 */
 export const DISCUSSION_PERSONA_CARD_MAX_COUNT = 12;

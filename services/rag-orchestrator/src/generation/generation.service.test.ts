@@ -8,6 +8,17 @@ import {
 import { GLOBAL_SYSTEM_DEFAULT_TEXT, isLegacySingleUserPrompt } from './system-prompt.util';
 import { GenerationService, isUtilityGenerationTruncated } from './generation.service';
 
+it('keeps a long chapter ending in the persona extraction prompt', () => {
+  const prompt = GenerationService.prototype.buildChapterPersonaStatesExtractPrompt({
+    chapterNo: 106,
+    content: `林策披黑袍进门。${'旧场景。'.repeat(6_500)}林策脱下黑袍，只穿里衣出了门。`,
+    personas: [{ name: '林策', profile: '平时披黑袍', state: '着装：黑袍' }],
+  });
+  assert.match(prompt, /林策披黑袍进门/);
+  assert.match(prompt, /林策脱下黑袍，只穿里衣出了门/);
+  assert.match(prompt, /最后确认的状态/);
+});
+
 describe('isLegacySingleUserPrompt', () => {
   it('defaults to false', () => {
     const prev = process.env.LLM_PROMPT_LEGACY_SINGLE_USER;

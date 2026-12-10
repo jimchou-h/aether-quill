@@ -7,6 +7,7 @@ export interface AppConfirmOptions {
   cancelText?: string;
   danger?: boolean;
   zIndex?: number;
+  afterClose?: () => void;
 }
 
 /** 统一确认框，替代 window.confirm */
@@ -19,6 +20,7 @@ export function confirmAction(options: AppConfirmOptions): Promise<boolean> {
       cancelText: options.cancelText ?? '取消',
       okType: options.danger ? 'danger' : 'primary',
       zIndex: options.zIndex,
+      afterClose: options.afterClose,
       onOk: () => resolve(true),
       onCancel: () => resolve(false),
     });

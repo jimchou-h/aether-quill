@@ -4,15 +4,22 @@ import type {
   DiscussionEvidenceRef,
   DiscussionHistoryMessage,
   DiscussionPersonaCardReportItem,
+  DiscussionReferenceChapterReportItem,
   NextChapterDiscussionEndEvent,
   SseStreamOptions,
 } from '../services/api';
 import { normalizePersonaCardIds } from '../utils/discussionPersonaCards';
+import {
+  normalizeReferenceChapterNos,
+  normalizeReferenceChapterReport,
+} from '../utils/discussionReferenceChapters';
 
 export interface NextChapterDiscussionSnapshot {
   messages: DiscussionHistoryMessage[];
   selectedDirection: string;
   selectedPersonaCardIds?: string[];
+  referenceChapterNos?: number[];
+  outlineReferenceChapters?: DiscussionReferenceChapterReportItem[];
   outlineDraft: string;
   editedOutline?: string;
   /** 整理接口返回的本章目标；采纳时以它为准，不回退面板里可能已过期的旧方向。 */
@@ -29,9 +36,11 @@ export interface NextChapterDiscussionApi {
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
       personaCardIds?: string[];
+      referenceChapterNos?: number[];
     },
     callbacks: {
       onContent?: (text: string) => void;
+      onThinking?: () => void;
       onEnd?: (event: NextChapterDiscussionEndEvent) => void;
       onError?: (message: string) => void;
     },
@@ -45,6 +54,7 @@ export interface NextChapterDiscussionApi {
       history?: DiscussionHistoryMessage[];
       selectedDirection?: string;
       personaCardIds?: string[];
+      referenceChapterNos?: number[];
     }
   ): Promise<{
     outlineText: string;
@@ -54,10 +64,12 @@ export interface NextChapterDiscussionApi {
     /** 大纲未被输出预算截断时为 true；false 表示只拿到部分草案。 */
     completed?: boolean;
     personaCards?: DiscussionPersonaCardReportItem[];
+    referenceChapters?: DiscussionReferenceChapterReportItem[];
   }>;
 }
 
-const HISTORY_WINDOW_MESSAGES = 24;
+// 与 NextChapterDiscussionRequest.history 的 OpenAPI 上限保持一致。
+const HISTORY_WINDOW_MESSAGES = 40;
 
 export function useNextChapterDiscussion(input: {
   projectId: string | (() => string);
@@ -71,13 +83,17 @@ export function useNextChapterDiscussion(input: {
     typeof input.targetChapterNo === 'function' ? input.targetChapterNo() : input.targetChapterNo;
   const messages = shallowRef<DiscussionHistoryMessage[]>([]);
   const streaming = ref(false);
+  const replyStage = ref<'waiting' | 'thinking' | 'replying' | null>(null);
+  const latestReplyIndex = ref(-1);
   const organizing = ref(false);
   const error = ref('');
   /** 错误来源：讨论回复 or 整理大纲；面板据此决定「重试」走哪条路径。 */
   const errorKind = ref<'discussion' | 'outline' | null>(null);
   const selectedDirection = ref('');
   const selectedPersonaCardIds = ref<string[]>([]);
-  /** 本次整理请求实际带入的角色卡报告；null 表示无法确认是否入模。 */
+  const referenceChapterNos = shallowRef<number[]>();
+  const outlineReferenceChapters = shallowRef<DiscussionReferenceChapterReportItem[]>();
+  /** 当前草案的角色卡带入报告；null 表示无法确认是否入模。 */
   const outlinePersonaCards = shallowRef<DiscussionPersonaCardReportItem[] | null>(null);
   const outlineDraft = ref('');
   const editedOutline = ref('');
@@ -93,6 +109,8 @@ export function useNextChapterDiscussion(input: {
       messages: messages.value,
       selectedDirection: selectedDirection.value,
       selectedPersonaCardIds: selectedPersonaCardIds.value,
+      referenceChapterNos: referenceChapterNos.value,
+      outlineReferenceChapters: outlineReferenceChapters.value,
       outlineDraft: outlineDraft.value,
       editedOutline: editedOutline.value,
       outlineGoal: outlineGoal.value,
@@ -104,9 +122,17 @@ export function useNextChapterDiscussion(input: {
     input.onSnapshot?.(snapshot());
   }
 
-  function buildHistory(): DiscussionHistoryMessage[] {
+  function buildHistory(currentQuestion?: string): DiscussionHistoryMessage[] {
+    const history = messages.value.slice(-(HISTORY_WINDOW_MESSAGES + 1));
+    if (currentQuestion !== undefined) {
+      const lastUser = history.filter((message) => message.role === 'user').at(-1);
+      // 整理从最后一问取本轮指示，只移除该条提问，保留助手回复和更早的记录。
+      if (lastUser?.content.trim() === currentQuestion) {
+        history.splice(history.lastIndexOf(lastUser), 1);
+      }
+    }
     // 报告是展示数据：发给模型的消息历史只保留角色、内容与未完成标记。
-    return messages.value.slice(-HISTORY_WINDOW_MESSAGES).map((message) => ({
+    return history.slice(-HISTORY_WINDOW_MESSAGES).map((message) => ({
       role: message.role,
       content: message.content,
       ...(message.incomplete ? { incomplete: true } : {}),
@@ -122,9 +148,18 @@ export function useNextChapterDiscussion(input: {
       content: message.content,
       ...(message.incomplete ? { incomplete: true } : {}),
       ...(Array.isArray(message.personaCards) ? { personaCards: message.personaCards } : {}),
+      ...(Array.isArray(message.referenceChapters)
+        ? { referenceChapters: message.referenceChapters }
+        : {}),
     }));
     selectedDirection.value = restored.selectedDirection ?? '';
     selectedPersonaCardIds.value = normalizePersonaCardIds(restored.selectedPersonaCardIds);
+    referenceChapterNos.value = Array.isArray(restored.referenceChapterNos)
+      ? normalizeReferenceChapterNos(restored.referenceChapterNos)
+      : undefined;
+    outlineReferenceChapters.value = normalizeReferenceChapterReport(
+      restored.outlineReferenceChapters
+    );
     outlineDraft.value = restored.outlineDraft ?? '';
     // 作者手改优先于 AI 原稿，否则刷新会把编辑内容冲掉。
     editedOutline.value = restored.editedOutline ?? restored.outlineDraft ?? '';
@@ -133,7 +168,7 @@ export function useNextChapterDiscussion(input: {
     emitSnapshot();
   }
 
-  function detach() {
+  function resetConversation() {
     generation += 1;
     inflight?.abort();
     inflight = null;
@@ -141,14 +176,39 @@ export function useNextChapterDiscussion(input: {
     error.value = '';
     errorKind.value = null;
     selectedDirection.value = '';
-    selectedPersonaCardIds.value = [];
+    outlineReferenceChapters.value = undefined;
     outlinePersonaCards.value = null;
     outlineDraft.value = '';
     editedOutline.value = '';
     outlineGoal.value = '';
     evidenceRefs.value = [];
     streaming.value = false;
+    replyStage.value = null;
+    latestReplyIndex.value = -1;
     organizing.value = false;
+  }
+
+  function detach() {
+    resetConversation();
+    selectedPersonaCardIds.value = [];
+    referenceChapterNos.value = undefined;
+  }
+
+  async function clearDiscussion(
+    persist: (snapshot: NextChapterDiscussionSnapshot) => Promise<void>
+  ): Promise<boolean> {
+    const ownGeneration = generation;
+    await persist({
+      messages: [],
+      selectedDirection: '',
+      selectedPersonaCardIds: [...selectedPersonaCardIds.value],
+      referenceChapterNos: referenceChapterNos.value,
+      outlineDraft: '',
+      evidenceRefs: [],
+    });
+    if (ownGeneration !== generation) return false;
+    resetConversation();
+    return true;
   }
 
   function setDirection(value: string) {
@@ -158,6 +218,11 @@ export function useNextChapterDiscussion(input: {
 
   function setSelectedPersonaCardIds(ids: unknown) {
     selectedPersonaCardIds.value = normalizePersonaCardIds(ids);
+    emitSnapshot();
+  }
+
+  function setReferenceChapterNos(chapterNos: number[]) {
+    referenceChapterNos.value = normalizeReferenceChapterNos(chapterNos);
     emitSnapshot();
   }
 
@@ -176,6 +241,8 @@ export function useNextChapterDiscussion(input: {
     emitSnapshot();
 
     streaming.value = true;
+    replyStage.value = 'waiting';
+    latestReplyIndex.value = messages.value.length;
     error.value = '';
     errorKind.value = null;
     const ownGeneration = generation;
@@ -186,6 +253,7 @@ export function useNextChapterDiscussion(input: {
     let failed = false;
     let completed = false;
     let report: DiscussionPersonaCardReportItem[] | undefined;
+    let referenceReport: DiscussionReferenceChapterReportItem[] | undefined;
 
     const writeAssistant = (incomplete: boolean) => {
       if (ownGeneration !== generation) {
@@ -200,6 +268,7 @@ export function useNextChapterDiscussion(input: {
           content: answer,
           ...(incomplete ? { incomplete: true } : {}),
           ...(report ? { personaCards: report } : {}),
+          ...(referenceReport ? { referenceChapters: referenceReport } : {}),
         },
       ];
     };
@@ -213,9 +282,17 @@ export function useNextChapterDiscussion(input: {
           history: history.length > 0 ? history : undefined,
           selectedDirection: selectedDirection.value || undefined,
           personaCardIds: [...selectedPersonaCardIds.value],
+          referenceChapterNos: referenceChapterNos.value,
         },
         {
+          onThinking: () => {
+            if (ownGeneration === generation && replyStage.value === 'waiting') {
+              replyStage.value = 'thinking';
+            }
+          },
           onContent: (piece) => {
+            if (ownGeneration !== generation || !piece) return;
+            replyStage.value = 'replying';
             answer += piece;
             writeAssistant(true);
           },
@@ -228,6 +305,7 @@ export function useNextChapterDiscussion(input: {
             if (Array.isArray(event.personaCards)) {
               report = event.personaCards;
             }
+            referenceReport = normalizeReferenceChapterReport(event.referenceChapters);
             if (!event.completed) {
               failed = true;
               errorKind.value = 'discussion';
@@ -264,6 +342,7 @@ export function useNextChapterDiscussion(input: {
           writeAssistant(true);
         }
         streaming.value = false;
+        replyStage.value = null;
         if (inflight === controller) {
           inflight = null;
         }
@@ -294,24 +373,29 @@ export function useNextChapterDiscussion(input: {
       const result = await input.api.organizeNextChapterOutline(projectId, {
         question: trimmed,
         targetChapterNo,
-        history: buildHistory(),
+        history: buildHistory(trimmed),
         selectedDirection: selectedDirection.value || undefined,
         personaCardIds: [...selectedPersonaCardIds.value],
+        referenceChapterNos: referenceChapterNos.value,
       });
       // 切换项目/目标章或关闭面板后，旧请求的晚到结果不得写入新会话。
       if (!stillOwned()) {
         return null;
+      }
+      if (result.completed === false) {
+        errorKind.value = 'outline';
+        if (outlineDraft.value || editedOutline.value) {
+          error.value = '大纲未完整生成，原草案已保留，可重试。';
+          return null;
+        }
+        error.value = '大纲未完整生成，已保留本次生成的片段，可重试。';
       }
       outlineDraft.value = result.outlineText;
       editedOutline.value = result.outlineText;
       outlineGoal.value = String(result.goal ?? '').trim();
       evidenceRefs.value = result.evidenceRefs ?? [];
       outlinePersonaCards.value = Array.isArray(result.personaCards) ? result.personaCards : null;
-      if (result.completed === false) {
-        // 输出预算截断：保留已有草案，明确提示未完整生成，而不是当成正文截断。
-        errorKind.value = 'outline';
-        error.value = '大纲未完整生成，已保留当前草案，请重试重新整理。';
-      }
+      outlineReferenceChapters.value = normalizeReferenceChapterReport(result.referenceChapters);
       emitSnapshot();
       return snapshot();
     } catch (err) {
@@ -332,11 +416,15 @@ export function useNextChapterDiscussion(input: {
   return {
     messages: readonly(messages),
     streaming: readonly(streaming),
+    replyStage: readonly(replyStage),
+    latestReplyIndex: readonly(latestReplyIndex),
     organizing: readonly(organizing),
     error: readonly(error),
     errorKind: readonly(errorKind),
     selectedDirection: readonly(selectedDirection),
     selectedPersonaCardIds: readonly(selectedPersonaCardIds),
+    referenceChapterNos: readonly(referenceChapterNos),
+    outlineReferenceChapters: readonly(outlineReferenceChapters),
     outlinePersonaCards: readonly(outlinePersonaCards),
     outlineDraft: readonly(outlineDraft),
     editedOutline: readonly(editedOutline),
@@ -345,8 +433,10 @@ export function useNextChapterDiscussion(input: {
     hasMessages: computed(() => messages.value.length > 0),
     hydrate,
     detach,
+    clearDiscussion,
     setDirection,
     setSelectedPersonaCardIds,
+    setReferenceChapterNos,
     setEditedOutline,
     send,
     organize,

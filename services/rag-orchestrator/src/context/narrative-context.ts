@@ -32,7 +32,11 @@ import {
 import { resolveNextChapterHead } from './next-chapter-head';
 import { resolvePriorChapterTail } from './prior-chapter-tail';
 import { resolveMemoryChapterSummaryEmbeddingQuery } from '../retrieval/knowledge-retrieval';
-import { buildPersonaSnapshotSection, type PersonaContextPayload } from './persona-snapshot';
+import {
+  buildPersonaSnapshotContentHashes,
+  buildPersonaSnapshotSection,
+  type PersonaContextPayload,
+} from './persona-snapshot';
 import { applyHeadCharBudget, applyOutlineBudget } from './narrative-budget';
 import {
   buildAppearingPersonaInjection,
@@ -183,6 +187,9 @@ export async function buildNarrativeContextText(
   );
   const currentChapterNo = input.currentChapterNo;
   const appearingNames = resolveAppearingNames(input);
+  const chapterContentHashes = input.personas?.some((persona) => persona.chapterStates?.length)
+    ? buildPersonaSnapshotContentHashes(input.chapters)
+    : undefined;
 
   // §1 前章正文尾部衔接
   let priorTail = resolvePriorChapterTail(input.chapters, currentChapterNo ?? 0, tailChars);
@@ -218,6 +225,7 @@ export async function buildNarrativeContextText(
           personas: input.personas ?? [],
           knowledgeDocuments: input.knowledgeDocuments ?? [],
           currentChapterNo,
+          chapterContentHashes,
           staticCardMaxChars: personaMax,
           includeStaticCard: input.includeAppearingStaticCards,
         })
@@ -229,6 +237,7 @@ export async function buildNarrativeContextText(
     snapshotSection = buildPersonaSnapshotSection({
       personas: input.personas ?? [],
       currentChapterNo,
+      chapterContentHashes,
     });
     if (snapshotSection.text) {
       sections.push(snapshotSection.text);

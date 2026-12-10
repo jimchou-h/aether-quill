@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatPersonaStateDisplay } from './personaStateDisplay';
+import {
+  formatPersonaSnapshotPreview,
+  formatPersonaStateDisplay,
+  personaStateEditPayload,
+} from './personaStateDisplay';
+
+test('多行截断快照完整降级，不泄露后续行，也保留其他人物', () => {
+  const preview =
+    '【人物状态】\n沈砚：状态：{\n  "clothing": "斗篷",\n  "appearance": "梳着高马尾\n周鸣：状态：平静';
+  assert.equal(
+    formatPersonaSnapshotPreview(preview),
+    '【人物状态】\n沈砚：状态内容不完整，建议重新生成人物状态\n周鸣：状态：平静'
+  );
+  assert.equal(
+    formatPersonaSnapshotPreview(
+      '沈砚：状态：{\n  "clothing": "斗篷",\n  "appearance": "梳着高马尾'
+    ),
+    '沈砚：状态内容不完整，建议重新生成人物状态'
+  );
+});
+
+test('编辑其他字段不提交旧状态，状态修改时才提交', () => {
+  assert.deepEqual(personaStateEditPayload('', '', true), {});
+  assert.deepEqual(personaStateEditPayload('新状态', '', true), { state: '新状态' });
+});
+
+test('empty snapshots and preview preserve labels without leaking JSON', () => {
+  assert.equal(formatPersonaStateDisplay('{"clothing":"","status":""}'), '待更新');
+  assert.equal(
+    formatPersonaSnapshotPreview('【人物当前快照】\n周鸣：{"clothing":"斗篷",'),
+    '【人物当前快照】\n周鸣：状态内容不完整，建议重新生成人物状态'
+  );
+  assert.equal(
+    formatPersonaSnapshotPreview('周鸣：{"clothing":"斗篷"}（截至第2章）'),
+    '周鸣：着装：斗篷（截至第2章）'
+  );
+});
 
 test('formatPersonaStateDisplay converts snapshot json', () => {
   const raw = '{"clothing":"穿着休闲装","appearance":"顶级神颜","status":"冷静"}';

@@ -76,11 +76,12 @@ import {
 } from './chapter-summary-index.util';
 import {
   parseChapterPersonaStatesFromModelContent,
-  parsePersonaStateModelOutput,
+  parseExtractedPersonaState,
+  normalizeExtractedPersonaSnapshot,
 } from './persona-state.util';
 import {
   buildSummaryLineFromSnapshot,
-  normalizePersonaSnapshot,
+  isPersonaSnapshotCurrent,
   renumberChapterStatesAfterDelete,
   renumberChapterStatesByMap,
   resolvePersonaSnapshotAsOfChapter,
@@ -541,8 +542,8 @@ type RestoredWorkspace = {
 
 type WorkspacePgSyncScope =
   | { type: 'full' }
-  | { type: 'chapter'; projectId: string; chapterNo: number }
-  | { type: 'project-knowledge'; projectId: string }
+  | { type: 'chapter'; projectId: string; chapterNo: number; includePersonas?: boolean }
+  | { type: 'project-knowledge'; projectId: string; includePersonas?: boolean }
   | { type: 'outline'; projectId: string }
   | { type: 'personas'; projectId: string };
 
@@ -798,14 +799,45 @@ export class ProjectsService implements OnModuleInit {
     }
 
     const knowledge = this.knowledgeStore.get(projectId)!;
-    return buildWriteContextReadiness(
-      normalized,
-      knowledge.chapters.map((ch) => ({
-        chapterNo: ch.chapterNo,
-        summary: ch.summary,
-        content: ch.content,
-      }))
+    const readiness = buildWriteContextReadiness(normalized, knowledge.chapters);
+    const priorChapter = knowledge.chapters.find(
+      (chapter) => chapter.chapterNo === readiness.chapterNo - 1
     );
+    const personas = this.personasStore.get(projectId) ?? [];
+    const priorChapterMissingPersonaStates = [];
+    if (priorChapter?.content.trim()) {
+      const contentHash = priorChapter.contentHash ?? hashChapterContent(priorChapter.content);
+      for (const persona of personas) {
+        if (!personaAppearsInChapterContent(persona, personas, priorChapter.content)) {
+          continue;
+        }
+        const snapshot = persona.chapterStates?.find(
+          (record) =>
+            record.chapterNo === priorChapter.chapterNo &&
+            record.appeared &&
+            isPersonaSnapshotCurrent(record, contentHash)
+        );
+        const state =
+          buildSummaryLineFromSnapshot(snapshot?.snapshot ?? {}) || snapshot?.summaryLine?.trim();
+        if (!state || state === '待更新') {
+          priorChapterMissingPersonaStates.push(persona.name);
+        }
+      }
+    }
+    return { ...readiness, priorChapterMissingPersonaStates };
+  }
+
+  private bindLegacyPersonaSnapshots(projectId: string, chapterNo: number, contentHash: string) {
+    let changed = false;
+    for (const persona of this.personasStore?.get(projectId) ?? []) {
+      for (const record of persona.chapterStates ?? []) {
+        if (record.chapterNo === chapterNo && !record.sourceContentHash) {
+          record.sourceContentHash = contentHash;
+          changed = true;
+        }
+      }
+    }
+    return changed;
   }
 
   getSettings(projectId: string, userId?: string) {
@@ -1150,11 +1182,18 @@ export class ProjectsService implements OnModuleInit {
       .map((doc) => ({ id: doc.id, title: doc.title }));
   }
 
+  listCurrentDiscussionDocumentIds(projectId: string): string[] {
+    return this.documentsService
+      .findAll(projectId)
+      .filter((doc) => doc.docType !== 'persona_card')
+      .map((doc) => doc.id);
+  }
+
   /** 按标识读取当前项目最新可用的角色卡；已删除或不属于本项目的标识不返回。 */
   getPersonaCardsByIds(
     projectId: string,
     cardIds: string[]
-  ): Array<{ id: string; title: string; content: string }> {
+  ): Array<{ id: string; title: string; content: string; personaId?: string | null }> {
     this.getProjectOrThrow(projectId);
     const wanted = new Set(cardIds);
     if (wanted.size === 0) {
@@ -1167,6 +1206,7 @@ export class ProjectsService implements OnModuleInit {
         id: doc.id,
         title: doc.title,
         content: doc.content,
+        personaId: doc.personaId,
       }));
   }
 
@@ -1571,6 +1611,8 @@ export class ProjectsService implements OnModuleInit {
     });
 
     const workbenchDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
+    const includePersonas =
+      previousHash !== null && this.bindLegacyPersonaSnapshots(projectId, chapterNo, previousHash);
 
     let targetChapter: ChapterRecord;
     if (existing) {
@@ -1614,6 +1656,7 @@ export class ProjectsService implements OnModuleInit {
       type: 'chapter',
       projectId,
       chapterNo,
+      ...(includePersonas ? { includePersonas } : {}),
     });
 
     void this.indexChapterSummaryVector(projectId, targetChapter).catch((error) => {
@@ -2010,20 +2053,23 @@ export class ProjectsService implements OnModuleInit {
     if (selected.persona) {
       onProgress?.({ event: 'progress', action: 'persona', status: 'started' });
       try {
+        const sourceContent = chapter.content;
         const { stateUpdated, stateFailed } = await this.syncPersonaGraphFromChapter(
           projectId,
           chapterNo,
-          chapter.content,
+          sourceContent,
           chapter.title
         );
         await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-        if (!stateUpdated && stateFailed) {
+        const stale =
+          this.getChapterRecordForPipeline(projectId, chapterNo)?.content !== sourceContent;
+        if (stateFailed || stale) {
           allCompleted = false;
         }
         onProgress?.({
           event: 'progress',
           action: 'persona',
-          status: stateUpdated ? 'completed' : stateFailed ? 'failed' : 'skipped',
+          status: stateFailed || stale ? 'failed' : stateUpdated ? 'completed' : 'skipped',
         });
       } catch {
         allCompleted = false;
@@ -2180,6 +2226,7 @@ export class ProjectsService implements OnModuleInit {
     const knowledge = this.knowledgeStore.get(projectId)!;
     const imported: ChapterRecord[] = [];
     const now = new Date();
+    let boundLegacySnapshots = false;
 
     for (const chapter of chapters) {
       const existing = knowledge.chapters.find((item) => item.chapterNo === chapter.chapterNo);
@@ -2187,13 +2234,20 @@ export class ProjectsService implements OnModuleInit {
       const nextSummary = buildFallbackChapterSummary(chapter.content);
 
       if (existing) {
+        const nextHash = hashChapterContent(chapter.content);
+        const previousHash = existing.contentHash ?? hashChapterContent(existing.content);
+        if (previousHash !== nextHash) {
+          boundLegacySnapshots =
+            this.bindLegacyPersonaSnapshots(projectId, existing.chapterNo, previousHash) ||
+            boundLegacySnapshots;
+        }
         existing.title = chapter.title.trim();
         existing.content = chapter.content;
-        existing.contentHash = hashChapterContent(chapter.content);
+        existing.contentHash = nextHash;
         existing.summary = nextSummary;
         existing.summarySource = 'fallback';
         existing.summaryUpdatedAt = now;
-        existing.summaryContentVersion = hashChapterContent(chapter.content);
+        existing.summaryContentVersion = nextHash;
         existing.updatedAt = now;
         imported.push(existing);
       } else {
@@ -2224,7 +2278,11 @@ export class ProjectsService implements OnModuleInit {
     });
 
     this.relinkRelationEventsForProject(projectId);
-    await this.persistStateAndAwaitPgSync({ type: 'project-knowledge', projectId });
+    await this.persistStateAndAwaitPgSync({
+      type: 'project-knowledge',
+      projectId,
+      ...(boundLegacySnapshots ? { includePersonas: true } : {}),
+    });
     await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
 
     return {
@@ -3451,6 +3509,7 @@ export class ProjectsService implements OnModuleInit {
             chapterNo: task.chapterNo,
             outlineId,
             writeTask: task,
+            appearingCharacters: task.appearingCharacters,
             retrievalInstruction: task.goal,
             retrievalChapterSummary: chapterSummaryForRetrieval,
             retrievalChapterTitle: structuredChapter?.title || `第${task.chapterNo}章`,
@@ -5257,8 +5316,13 @@ export class ProjectsService implements OnModuleInit {
       now,
     });
 
+    const previousHash = chapter.contentHash ?? hashChapterContent(chapter.content);
+    const nextHash = hashChapterContent(safeDraftText);
+    const includePersonas =
+      previousHash !== nextHash &&
+      this.bindLegacyPersonaSnapshots(projectId, normalizedChapterNo, previousHash);
     chapter.content = safeDraftText;
-    chapter.contentHash = hashChapterContent(safeDraftText);
+    chapter.contentHash = nextHash;
     chapter.summary = summaryFields.summary;
     chapter.summarySource = summaryFields.summarySource;
     chapter.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
@@ -5276,6 +5340,7 @@ export class ProjectsService implements OnModuleInit {
       type: 'chapter',
       projectId,
       chapterNo: normalizedChapterNo,
+      ...(includePersonas ? { includePersonas } : {}),
     });
 
     const settingsForApply = this.settingsStore.get(projectId)!;
@@ -5489,6 +5554,17 @@ export class ProjectsService implements OnModuleInit {
 
     try {
       await this.pgSyncQueue.enqueue(async () => {
+        if (
+          (scope.type === 'chapter' || scope.type === 'project-knowledge') &&
+          scope.includePersonas
+        ) {
+          // 先写旧快照的来源，再保存新正文。两个写操作在同一队列项内按顺序执行。
+          await syncPersonasToPostgres(
+            this.prisma,
+            scope.projectId,
+            payload.personas[scope.projectId] ?? []
+          );
+        }
         switch (scope.type) {
           case 'full':
             await syncWorkspaceToPostgres(this.prisma, payload);
@@ -5762,7 +5838,9 @@ export class ProjectsService implements OnModuleInit {
             chapters: (knowledge.chapters || []).map((chapter) => ({
               ...chapter,
               contentHash:
-                typeof chapter.contentHash === 'string' ? chapter.contentHash : undefined,
+                typeof chapter.contentHash === 'string'
+                  ? chapter.contentHash
+                  : hashChapterContent(chapter.content),
               summarySource: chapter.summarySource as ChapterSummarySource | undefined,
               updatedAt: new Date(chapter.updatedAt),
               summaryUpdatedAt: chapter.summaryUpdatedAt
@@ -5937,6 +6015,12 @@ export class ProjectsService implements OnModuleInit {
     if (personas.length === 0) {
       return { stateUpdated: false, stateFailed: false };
     }
+    const sourceContentHash = hashChapterContent(chapterContent);
+    const isCurrentChapterContent = () =>
+      this.getChapterRecordForPipeline(projectId, chapterNo)?.content === chapterContent;
+    if (!isCurrentChapterContent()) {
+      return { stateUpdated: false, stateFailed: true };
+    }
 
     const roster = personas.map((persona) => ({ id: persona.id, name: persona.name }));
     let batchApplied = false;
@@ -5951,47 +6035,58 @@ export class ProjectsService implements OnModuleInit {
           title: chapterTitle?.trim() || undefined,
           content: chapterContent,
           personas: personas.map((persona) => {
-            const prior = resolvePersonaSnapshotAsOfChapter(persona.chapterStates, chapterNo);
+            const prior = this.resolveCurrentPriorPersonaSnapshot(projectId, persona, chapterNo);
+            const legacyState = persona.chapterStates?.length ? '' : persona.state;
             return {
               name: persona.name,
               profile: persona.profile,
-              state: persona.state,
-              priorSnapshot: prior?.snapshot ?? snapshotFromLegacyState(persona.state),
+              state: prior?.summaryLine || legacyState,
+              priorSnapshot: prior?.snapshot ?? snapshotFromLegacyState(legacyState),
             };
           }),
         },
         { timeout: 120000 }
       );
 
-      const items = parseChapterPersonaStatesFromModelContent(data?.personas ?? data);
+      const items = parseChapterPersonaStatesFromModelContent(data?.personas ?? data)
+        .map((item) => ({ ...item, snapshot: normalizeExtractedPersonaSnapshot(item.snapshot) }))
+        .filter((item) => Object.keys(item.snapshot).length > 0);
       if (items.length > 0) {
         const byName = new Map(items.map((item) => [item.name.trim(), item]));
         for (const persona of personas) {
+          if (!isCurrentChapterContent()) {
+            return { stateUpdated, stateFailed: true };
+          }
           const item = byName.get(persona.name.trim());
           if (item) {
             const appeared =
               item.appeared || personaAppearsInChapterContent(persona, roster, chapterContent);
-            const snapshot =
-              item.snapshot ??
-              normalizePersonaSnapshot(snapshotFromLegacyState(item.state ?? item.summaryLine));
-            const summaryLine =
-              item.summaryLine?.trim() ||
-              buildSummaryLineFromSnapshot(snapshot) ||
-              item.state?.trim() ||
-              '';
-            if (summaryLine) {
-              persona.chapterStates = upsertPersonaChapterState(persona.chapterStates, {
+            const snapshot = item.snapshot;
+            if (appeared && !item.appeared) {
+              const fallback = await this.applyFallbackPersonaChapterSync(
+                projectId,
+                persona,
+                roster,
                 chapterNo,
-                appeared,
-                snapshot,
-                summaryLine,
-              });
-              persona.state = summaryLine;
-              stateUpdated = true;
-            } else if (appeared) {
-              // 出场了却没产出可写状态，不能当成「无人出场」的 skipped。
-              stateFailed = true;
+                chapterContent,
+                true
+              );
+              stateUpdated = stateUpdated || fallback.stateUpdated;
+              stateFailed = stateFailed || fallback.stateFailed;
+              continue;
             }
+            const summaryLine = buildSummaryLineFromSnapshot(snapshot);
+            persona.chapterStates = upsertPersonaChapterState(persona.chapterStates, {
+              chapterNo,
+              appeared,
+              snapshot,
+              summaryLine,
+              sourceContentHash,
+            });
+            if (persona.chapterStates.at(-1)?.chapterNo === chapterNo) {
+              persona.state = summaryLine;
+            }
+            stateUpdated = true;
             if (appeared) {
               persona.appearedChapterNos = addChapterAppearance(
                 persona.appearedChapterNos,
@@ -6027,6 +6122,9 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (!batchApplied) {
+      if (!isCurrentChapterContent()) {
+        return { stateUpdated, stateFailed: true };
+      }
       updateAppearancesForChapter(personas, chapterNo, chapterContent);
       for (const persona of personas) {
         const fallback = await this.applyFallbackPersonaChapterSync(
@@ -6041,7 +6139,23 @@ export class ProjectsService implements OnModuleInit {
       }
     }
 
-    return { stateUpdated, stateFailed };
+    return { stateUpdated, stateFailed: stateFailed || !isCurrentChapterContent() };
+  }
+
+  private resolveCurrentPriorPersonaSnapshot(
+    projectId: string,
+    persona: PersonaRecord,
+    chapterNo: number
+  ) {
+    const prior = resolvePersonaSnapshotAsOfChapter(persona.chapterStates, chapterNo);
+    if (!prior?.sourceContentHash) {
+      return prior;
+    }
+    const chapter = this.getChapterRecordForPipeline(projectId, prior.chapterNo);
+    const current = chapter
+      ? (chapter.contentHash ?? hashChapterContent(chapter.content))
+      : undefined;
+    return isPersonaSnapshotCurrent(prior, current) ? prior : null;
   }
 
   private async applyFallbackPersonaChapterSync(
@@ -6049,49 +6163,55 @@ export class ProjectsService implements OnModuleInit {
     persona: PersonaRecord,
     roster: Array<{ id: string; name: string }>,
     chapterNo: number,
-    chapterContent: string
+    chapterContent: string,
+    forceAppeared = false
   ): Promise<{ stateUpdated: boolean; stateFailed: boolean }> {
-    const appeared = personaAppearsInChapterContent(persona, roster, chapterContent);
-    if (appeared) {
-      persona.appearedChapterNos = addChapterAppearance(persona.appearedChapterNos, chapterNo);
-    } else {
-      persona.appearedChapterNos = removeChapterFromAppearances(
-        persona.appearedChapterNos,
-        chapterNo
-      );
+    const isCurrentChapterContent = () =>
+      this.getChapterRecordForPipeline(projectId, chapterNo)?.content === chapterContent;
+    if (!isCurrentChapterContent()) {
+      return { stateUpdated: false, stateFailed: true };
     }
-    persona.lastAppearedChapterNo = computeLastAppearedChapterNo(persona.appearedChapterNos);
+    const appeared =
+      forceAppeared || personaAppearsInChapterContent(persona, roster, chapterContent);
 
     let stateUpdated = false;
     let stateFailed = false;
     if (appeared) {
+      const prior = this.resolveCurrentPriorPersonaSnapshot(projectId, persona, chapterNo);
+      const legacyState = persona.chapterStates?.length ? '' : persona.state;
       const generated = await this.generatePersonaState({
         projectId,
         chapterNo,
         chapterContent,
         personaName: persona.name,
         personaProfile: persona.profile,
-        currentState: persona.state,
-        priorSnapshot:
-          resolvePersonaSnapshotAsOfChapter(persona.chapterStates, chapterNo)?.snapshot ??
-          snapshotFromLegacyState(persona.state),
+        currentState: prior?.summaryLine || legacyState,
+        priorSnapshot: prior?.snapshot ?? snapshotFromLegacyState(legacyState),
       });
 
+      if (!isCurrentChapterContent()) {
+        return { stateUpdated: false, stateFailed: true };
+      }
       if (generated) {
-        if (generated.summaryLine && generated.summaryLine !== persona.state) {
-          persona.state = generated.summaryLine;
-        }
         persona.chapterStates = upsertPersonaChapterState(persona.chapterStates, {
           chapterNo,
           appeared: true,
           snapshot: generated.snapshot,
           summaryLine: generated.summaryLine,
+          sourceContentHash: hashChapterContent(chapterContent),
         });
+        if (generated.summaryLine && persona.chapterStates.at(-1)?.chapterNo === chapterNo) {
+          persona.state = generated.summaryLine;
+        }
         stateUpdated = true;
       } else {
         stateFailed = true;
       }
     }
+    persona.appearedChapterNos = appeared
+      ? addChapterAppearance(persona.appearedChapterNos, chapterNo)
+      : removeChapterFromAppearances(persona.appearedChapterNos, chapterNo);
+    persona.lastAppearedChapterNo = computeLastAppearedChapterNo(persona.appearedChapterNos);
     persona.updatedAt = new Date();
     return { stateUpdated, stateFailed };
   }
@@ -6110,7 +6230,7 @@ export class ProjectsService implements OnModuleInit {
       `你是小说角色状态提取器。`,
       `请基于人物设定与第${input.chapterNo}章正文，输出该人物读完本章后的结构化快照（JSON）。`,
       `字段：clothing（着装）、appearance（外貌）、status（瞬时状态/情绪/伤势）、location（位置）、possessions（持有物）。`,
-      `若正文未明确换装或形象变化，clothing/appearance 须与历史快照一致。`,
+      `逐项以正文中最后确认的状态为准。脱下、丢失、交出或离开都是变化，写清变化完成后还穿着什么、在哪里、还持有什么。明确变化优先于历史快照和人物设定，正文未交代变化的字段沿用上次已知状态。`,
       `禁止输出解释、禁止 Markdown，只输出 JSON 对象。`,
       '',
       `人物名：${input.personaName}`,
@@ -6135,7 +6255,7 @@ export class ProjectsService implements OnModuleInit {
         { timeout: 90000 }
       );
 
-      return parsePersonaStateModelOutput(String(data?.content || '').trim());
+      return parseExtractedPersonaState(String(data?.content || '').trim());
     } catch {
       return null;
     }
@@ -7527,7 +7647,9 @@ export class ProjectsService implements OnModuleInit {
           systemPromptText: this.promptTemplatesService.resolveProjectSystemPromptText(projectId),
           taskPrompts: this.taskPromptsService.getEffectivePublishedTaskPromptsMap(projectId),
           personaProfile: activePersona
-            ? `${activePersona.name}\n人物设定：${activePersona.profile}\n当前状态：${activePersona.state}`
+            ? `${activePersona.name}\n人物设定：${activePersona.profile}${
+                activePersona.chapterStates?.length ? '' : `\n当前状态：${activePersona.state}`
+              }`
             : '未配置人物设定',
           outlineSummary: knowledge.outlineSummary,
           chapterSummaryPromptCount: settings.chapterSummaryPromptCount,
@@ -7567,6 +7689,7 @@ export class ProjectsService implements OnModuleInit {
               appeared: record.appeared,
               snapshot: record.snapshot,
               summaryLine: record.summaryLine,
+              ...(record.sourceContentHash ? { sourceContentHash: record.sourceContentHash } : {}),
               updatedAt: record.updatedAt,
             })),
           })),

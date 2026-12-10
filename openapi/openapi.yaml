@@ -1242,6 +1242,11 @@ components:
           items:
             type: integer
           description: 章号 < N 且缺少摘要的章节列表（升序）
+        priorChapterMissingPersonaStates:
+          type: array
+          items:
+            type: string
+          description: 上一章明确出场且缺少基于当前正文的章末状态的已建档人物名单
         recommendedActions:
           type: array
           items:
@@ -1336,6 +1341,9 @@ components:
         summaryLine:
           type: string
           description: 一行摘要（含着装与状态）
+        sourceContentHash:
+          type: string
+          description: 提取快照时的章节正文哈希，旧快照可缺省
         updatedAt:
           type: string
           format: date-time
@@ -3691,12 +3699,23 @@ components:
           minimum: 1
         history:
           type: array
-          maxItems: 24
+          maxItems: 40
+          description: |
+            有序的讨论记录。`question` 已承载本轮作者发言，`history` 不重复携带该条消息。
+            整理大纲时，可在 `history` 中保留对本轮发言的助手回复。入模时优先保留最近的消息，
+            单条最多使用 4000 字符，合计最多使用 32000 字符。
           items:
             $ref: '#/components/schemas/NextChapterDiscussionHistoryMessage'
         selectedDirection:
           type: string
           maxLength: 2000
+        referenceChapterNos:
+          type: array
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+          description: 本次作者手动勾选的参考章号。省略时兼容旧请求，默认选择已存在的上一章；空数组明确表示不带入章节材料。
         personaCardIds:
           type: array
           maxItems: 12
@@ -3707,6 +3726,29 @@ components:
             作者手动勾选的角色卡（项目知识库中 docType=persona_card 的文档）标识。省略与空数组
             等效：本轮不带入任何角色卡。服务端按标识去重并从当前项目读取最新内容；同一人物的
             多张不同卡片各自独立带入，不按人物或标题合并。标题行、区块头与分隔符都计入预算。
+    NextChapterDiscussionChapterReport:
+      type: object
+      required: [chapterNo, status]
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          description: 仅可读取的本项目章节返回标题。
+        status:
+          type: string
+          enum: [included, partial, excluded]
+        reason:
+          type: string
+          enum: [budget, unavailable, excerpt]
+        summaryStatus:
+          type: string
+          enum: [included, partial, missing, stale, budget]
+          description: 章节摘要实际带入情况；缺省表示旧回执或无可用章节。
+        chars:
+          type: integer
+          minimum: 0
     NextChapterDiscussionPersonaCardReport:
       type: object
       required:
@@ -3784,6 +3826,7 @@ components:
       properties:
         outlineText:
           type: string
+          description: 模型返回的完整大纲或明确标记的片段，服务端不对文本另做字符截断。
         goal:
           type: string
           description: |
@@ -3805,6 +3848,11 @@ components:
           description: 本次整理实际带入最终模型请求的角色卡报告；缺省表示无法确认是否入模。
           items:
             $ref: '#/components/schemas/NextChapterDiscussionPersonaCardReport'
+        referenceChapters:
+          type: array
+          description: 最终模型请求实际带入的参考章报告；缺省表示无法确认，空数组表示确认空选。
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionChapterReport'
     AdoptDiscussionOutlineRequest:
       type: object
       required:
@@ -3817,7 +3865,6 @@ components:
         outlineText:
           type: string
           minLength: 1
-          maxLength: 6000
         goal:
           type: string
           maxLength: 500

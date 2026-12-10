@@ -80,6 +80,9 @@ export function buildWriteOutlineUserPrompt(input: {
   const sections: string[] = [];
 
   sections.push(`【本章写作任务】请为第 ${task.chapterNo} 章拟定章节大纲。`);
+  sections.push(
+    '按已写正文和人物章末状态确定开场。上一章已完成的动作不要再安排为本章事件。若作者明确安排时间跳转或新变化，在大纲里交代过渡。'
+  );
   sections.push(`【写作目标】\n${task.goal.trim()}`);
   sections.push(`【叙事视角】${task.pov.trim()}`);
 

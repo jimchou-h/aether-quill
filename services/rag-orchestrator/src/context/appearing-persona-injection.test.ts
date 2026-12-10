@@ -3,6 +3,34 @@ import { describe, it } from 'node:test';
 import { buildAppearingPersonaInjection } from './appearing-persona-injection';
 
 describe('buildAppearingPersonaInjection', () => {
+  it('uses the previous chapter ending over a conflicting summary', () => {
+    const result = buildAppearingPersonaInjection({
+      appearingNames: ['林策'],
+      currentChapterNo: 107,
+      personas: [
+        {
+          name: '林策',
+          profile: '平时披黑袍',
+          state: '平时披黑袍',
+          status: 'published',
+          chapterStates: [
+            {
+              chapterNo: 106,
+              appeared: true,
+              snapshot: { clothing: '只穿里衣', location: '船舱', possessions: '黑袍留在码头' },
+              summaryLine: '披着黑袍出门',
+              updatedAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      knowledgeDocuments: [],
+    });
+    assert.match(result.text, /第106章结束/);
+    assert.match(result.text, /着装：只穿里衣；位置：船舱；持有：黑袍留在码头/);
+    assert.doesNotMatch(result.text, /披着黑袍出门/);
+  });
+
   it('injects linked static card + snapshot for appearing personas', () => {
     const result = buildAppearingPersonaInjection({
       appearingNames: ['林策'],

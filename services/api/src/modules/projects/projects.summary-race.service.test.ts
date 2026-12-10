@@ -5,15 +5,8 @@ import { chapterSummaryFingerprint } from '@aether-quill/config';
 import { ProjectsService } from './projects.service';
 
 function makeService() {
-  // 只覆盖 runSummaryJob 用到的依赖；构造器本身不发起 IO。
-  return new ProjectsService(
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never
-  );
+  // 覆盖 runSummaryJob 的依赖，避免构造器读取或初始化工作区。
+  return Object.create(ProjectsService.prototype) as ProjectsService;
 }
 
 function jobRecord() {

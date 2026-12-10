@@ -62,14 +62,23 @@ export function readDiscussionPersonaCardReport(
 
 /** 读取当前项目的角色卡文档标识；缺失时返回空数组。 */
 export function readDiscussionPersonaCardDocumentIds(extra?: Record<string, unknown>): string[] {
-  const raw = extra?.discussionPersonaCardDocumentIds;
+  return [...(readDocumentIds(extra?.discussionPersonaCardDocumentIds) ?? [])];
+}
+
+/** 空数组表示项目没有可检索文档，字段缺失时兼容旧 API。 */
+export function readDiscussionCurrentDocumentIds(
+  extra?: Record<string, unknown>
+): ReadonlySet<string> | undefined {
+  return readDocumentIds(extra?.discussionCurrentDocumentIds);
+}
+
+function readDocumentIds(raw: unknown): ReadonlySet<string> | undefined {
   if (!Array.isArray(raw)) {
-    return [];
+    return undefined;
   }
-  const ids = raw
-    .map((value) => (typeof value === 'string' ? value.trim() : ''))
-    .filter((value): value is string => value.length > 0);
-  return [...new Set(ids)];
+  return new Set(
+    raw.map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean)
+  );
 }
 
 /**

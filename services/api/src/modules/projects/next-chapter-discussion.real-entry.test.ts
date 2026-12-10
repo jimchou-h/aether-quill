@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { test, type TestContext } from 'node:test';
+import { NextChapterDiscussionController } from './next-chapter-discussion.controller';
+import {
+  NextChapterDiscussionService,
+  OrchestratorNextChapterDiscussionGateway,
+  type NextChapterDiscussionProjectsPort,
+} from './next-chapter-discussion.service';
+
+async function listen(server: Server): Promise<number> {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return (server.address() as { port: number }).port;
+}
+
+async function close(server: Server): Promise<void> {
+  if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+async function startOrchestrator(testContext: TestContext, provider: Server): Promise<string> {
+  testContext.after(() => close(provider));
+  const providerPort = await listen(provider);
+  const reserved = createServer();
+  const orchestratorPort = await listen(reserved);
+  await close(reserved);
+  const orchestratorUrl = `http://127.0.0.1:${orchestratorPort}`;
+  const providerUrl = `http://127.0.0.1:${providerPort}`;
+  const root = path.resolve(process.cwd(), '..', 'rag-orchestrator');
+  const load = createRequire(path.join(root, 'package.json'));
+  const cwd = await mkdtemp(path.join(tmpdir(), 'aq-discussion-entry-'));
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  Object.assign(env, {
+    NODE_ENV: 'test',
+    RAG_ORCHESTRATOR_PORT: String(orchestratorPort),
+    DEEPSEEK_API_URL: `${providerUrl}/v1`,
+    SILICONFLOW_API_URL: `${providerUrl}/v1`,
+    PROVIDER_API_KEY: 'discussion-test-only',
+    QDRANT_URL: providerUrl,
+    EMBEDDING_PROVIDER: 'siliconflow',
+    EMBEDDING_MODEL: 'BAAI/bge-m3',
+    EMBEDDING_API_KEY: 'discussion-test-only',
+    EMBEDDING_API_BASE: `${providerUrl}/v1`,
+    API_BASE_URL: providerUrl,
+    NO_PROXY: '127.0.0.1,localhost',
+  });
+  const child = spawn(
+    process.execPath,
+    ['--import', pathToFileURL(load.resolve('tsx')).href, path.join(root, 'src', 'main.ts')],
+    { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+  const closed = once(child, 'close');
+  testContext.after(async () => {
+    child.kill();
+    await closed;
+    await rm(cwd, { recursive: true, force: true });
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => (output += String(chunk)));
+  child.stderr.on('data', (chunk) => (output += String(chunk)));
+  const startup = AbortSignal.timeout(30_000);
+  while (child.exitCode === null && !startup.aborted) {
+    if (
+      output.includes(`RAG Orchestrator service running on http://localhost:${orchestratorPort}`)
+    ) {
+      return orchestratorUrl;
+    }
+    await setTimeout(100);
+  }
+  throw new Error(`编排器启动失败：${output.slice(-2_000)}`);
+}
+
+test('整理大纲保留可用内容，并从暂时故障恢复', async (testContext) => {
+  const partialOutline = '场景一：周鸣当众改口。\n场景二：众人决定';
+  let modelText = partialOutline;
+  let providerCalls = 0;
+  let adoptedOutline: string | undefined;
+  const nextResponses: Array<{ status: number } | { text: string; finish?: 'stop' }> = [];
+  const provider = createServer((req, res) => {
+    if (req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    req.resume();
+    req.on('end', () => {
+      providerCalls += 1;
+      const scripted = nextResponses.shift();
+      if (scripted && 'status' in scripted) {
+        res.writeHead(scripted.status, { 'Content-Type': 'application/json' });
+        res.end('{"error":{"message":"供应商拒绝请求"}}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"reasoning_content":"内部推理"}}]}\n\n');
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: scripted?.text ?? modelText } }] })}\n\n`
+      );
+      if (scripted && !scripted.finish) {
+        res.end();
+        return;
+      }
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: scripted?.finish ?? 'length' }] })}\n\n`
+      );
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  const orchestratorUrl = await startOrchestrator(testContext, provider);
+  const project: NextChapterDiscussionProjectsPort = {
+    checkAccess: () => undefined,
+    getChapters: () => [],
+    getOutlineSummary: () => '',
+    getChapterSummaryMemoryCount: () => 0,
+    resolveProjectSystemPromptText: () => '',
+    getRagOrchestratorUrl: () => orchestratorUrl,
+    adoptDiscussionOutline: (_projectId, _chapterNo, payload) => {
+      adoptedOutline = payload.outlineText;
+      return true;
+    },
+  };
+  const discussion = new NextChapterDiscussionService(
+    project,
+    new OrchestratorNextChapterDiscussionGateway()
+  );
+  const controller = new NextChapterDiscussionController(discussion, {} as never, {} as never);
+  const organize = () =>
+    controller.organizeOutline(
+      'discussion-length-test',
+      { question: '周鸣怎样当众改口？', targetChapterNo: 1 },
+      { user: { userId: 'author-test' } } as never
+    );
+
+  await testContext.test('返回已有部分草案，并标记未完整', async () => {
+    const result = await organize();
+    assert.equal(result.outlineText, partialOutline);
+    assert.equal(result.completed, false);
+    assert.ok(result.traceId);
+  });
+
+  await testContext.test('无新草案可返回时提示大纲未完整生成', async () => {
+    modelText = '';
+    const previousCalls = providerCalls;
+    await assert.rejects(organize(), /大纲未完整生成/);
+    assert.equal(providerCalls, previousCalls + 3);
+  });
+
+  await testContext.test('限流和断流后补试，最终返回完整长稿且没有混入旧片段', async () => {
+    const longOutline = `${'周鸣对照笔迹，逐场推敲当晚发生的事。'.repeat(480)}\n收束：两人约定天亮再见。`;
+    nextResponses.push(
+      { status: 429 },
+      { text: '失效草案片段' },
+      { text: longOutline, finish: 'stop' }
+    );
+    const previousCalls = providerCalls;
+    const result = await organize();
+    assert.equal(providerCalls, previousCalls + 3);
+    assert.equal(result.outlineText, longOutline);
+    assert.equal(result.completed, true);
+    assert.equal(adoptedOutline, undefined);
+    await discussion.adoptOutline({
+      projectId: 'discussion-length-test',
+      userId: 'author-test',
+      targetChapterNo: 1,
+      outlineText: result.outlineText,
+      goal: result.goal,
+      evidenceRefs: result.evidenceRefs,
+    });
+    assert.equal(adoptedOutline, longOutline);
+  });
+
+  await testContext.test('模型明确拒绝的请求只调用一次', async () => {
+    nextResponses.length = 0;
+    nextResponses.push({ status: 400 });
+    const previousCalls = providerCalls;
+    await assert.rejects(organize(), /HTTP 400/);
+    assert.equal(providerCalls, previousCalls + 1);
+  });
+});
+
+test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普通向量', async (testContext) => {
+  const modelRequests: string[] = [];
+  const staleTitle = '旧标题正文：周鸣从不离开钟楼。';
+  const staleVector = '旧向量正文：周鸣有一份暗号册。';
+  const currentTitle = '当前标题正文：河埠有两艘渡船。';
+  const currentVector = '当前向量正文：渡船停在北岸。';
+  const vectorHit = (id: string, content: string) => ({
+    id,
+    score: 0.95,
+    payload: { document_id: id, content, doc_type: 'world_setting' },
+  });
+  const provider = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += String(chunk);
+    if (req.url === '/v1/chat/completions') {
+      modelRequests.push(body);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"周鸣乘渡船离开。"}}]}\n\n');
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/embeddings') {
+      res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
+      return;
+    }
+    const collection = '/collections/aq_discussion-stale-card_chunks';
+    if (req.url === collection) {
+      res.end(JSON.stringify({ result: { status: 'green' }, status: 'ok' }));
+      return;
+    }
+    if (req.url === `${collection}/points/search`) {
+      res.end(
+        JSON.stringify({
+          result: [
+            vectorHit('deleted-vector-card', staleVector),
+            vectorHit('current-vector-document', currentVector),
+          ],
+          status: 'ok',
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  const orchestratorUrl = await startOrchestrator(testContext, provider);
+  const projectId = 'discussion-stale-card';
+  const snapshot = await fetch(`${orchestratorUrl}/api/projects/${projectId}/context`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chapters: [{ chapterNo: 1, structuredMatchingText: '周鸣旧档案，河埠渡船' }],
+      knowledgeDocuments: [
+        {
+          id: 'deleted-title-card',
+          title: '周鸣旧档案',
+          content: staleTitle,
+          docType: 'world_setting',
+        },
+        { id: 'current-title-document', title: '河埠渡船', content: currentTitle },
+      ],
+    }),
+  });
+  assert.equal(snapshot.status, 200);
+  await snapshot.text();
+
+  const project: NextChapterDiscussionProjectsPort = {
+    checkAccess: () => undefined,
+    getChapters: () => [],
+    getOutlineSummary: () => '',
+    getChapterSummaryMemoryCount: () => 0,
+    getRagOrchestratorUrl: () => orchestratorUrl,
+    resolveProjectSystemPromptText: () => '',
+    listCurrentDiscussionDocumentIds: () => ['current-title-document', 'current-vector-document'],
+    listPersonaCardOptions: () => [],
+    getPersonaCardsByIds: () => [],
+    adoptDiscussionOutline: () => true,
+  };
+  const discussion = new NextChapterDiscussionService(
+    project,
+    new OrchestratorNextChapterDiscussionGateway()
+  );
+  const input = {
+    projectId,
+    userId: 'author-test',
+    targetChapterNo: 1,
+    question: '周鸣如何到达河埠渡船？',
+    personaCardIds: ['deleted-title-card'],
+  };
+  const events: Record<string, unknown>[] = [];
+  await discussion.streamDiscussion({
+    ...input,
+    sse: {
+      writeEvent: (event) => events.push(event) > 0,
+      isAborted: () => false,
+      abortSignal: new AbortController().signal,
+    },
+  });
+  const outline = await discussion.organizeOutline(input);
+
+  assert.equal(modelRequests.length, 2);
+  for (const request of modelRequests) {
+    assert.ok(!request.includes(staleTitle));
+    assert.ok(!request.includes(staleVector));
+    assert.ok(request.includes(currentTitle));
+    assert.ok(request.includes(currentVector));
+  }
+  const excluded = [
+    { cardId: 'deleted-title-card', status: 'excluded', reason: 'unavailable', chars: 0 },
+  ];
+  assert.deepEqual(events.find((event) => event.event === 'end')?.personaCards, excluded);
+  assert.deepEqual(outline.personaCards, excluded);
+});
+
+test('讨论和整理最终请求开启思考，保留较长会话并只带入所选章节', async (testContext) => {
+  const requests: string[] = [];
+  const provider = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += String(chunk);
+    if (req.url === '/v1/chat/completions') {
+      requests.push(body);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"reasoning_content":"内部推理"}}]}\n\n');
+      res.write('data: {"choices":[{"delta":{"content":"沿用十二章钥匙。"}}]}\n\n');
+      res.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  const url = await startOrchestrator(testContext, provider);
+  const chapters = [12, 118, 119].map((chapterNo) => ({
+    chapterNo,
+    title: `章${chapterNo}`,
+    content: `正文标记${chapterNo}`,
+    summary: `情节：情节标记${chapterNo}\n人物：无\n未收线：钥匙${chapterNo}`,
+  }));
+  await fetch(`${url}/api/projects/selected/context`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chapters,
+      priorChapterTailChars: 800,
+      chapterSummaryPromptCount: 10,
+      chapterSummaryMemoryCount: 10,
+    }),
+  });
+  const port: NextChapterDiscussionProjectsPort = {
+    checkAccess() {},
+    getChapters: () => chapters,
+    getOutlineSummary: () => '',
+    getChapterSummaryMemoryCount: () => 10,
+    resolveProjectSystemPromptText: () => '',
+    getRagOrchestratorUrl: () => url,
+    listCurrentDiscussionDocumentIds: () => [],
+    adoptDiscussionOutline: () => true,
+  };
+  const service = new NextChapterDiscussionService(
+    port,
+    new OrchestratorNextChapterDiscussionGateway()
+  );
+  const base = {
+    projectId: 'selected',
+    userId: 'u',
+    targetChapterNo: 120,
+    question: '第12章如何？',
+    history: Array.from({ length: 42 }, (_, index) => ({
+      role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `对话标记【${index}】`,
+    })),
+  };
+  const events: Record<string, unknown>[] = [];
+  await service.streamDiscussion({
+    ...base,
+    referenceChapterNos: [119, 12],
+    sse: {
+      writeEvent: (event) => events.push(event) > 0,
+      isAborted: () => false,
+      abortSignal: new AbortController().signal,
+    },
+  });
+  const outline = await service.organizeOutline({ ...base, referenceChapterNos: [118] });
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    const body = JSON.parse(request) as { thinking?: unknown; max_tokens: number };
+    assert.deepEqual(body.thinking, { type: 'enabled' });
+    assert.equal(body.max_tokens, 393_216);
+    assert.match(request, /对话标记【2】.*对话标记【41】/);
+    assert.doesNotMatch(request, /对话标记【[01]】/);
+  }
+  assert.doesNotMatch(JSON.stringify(events), /内部推理/);
+  assert.deepEqual(
+    events.slice(0, 3).map(({ event, stage }) => [event, stage]),
+    [
+      ['start', 'next_chapter_discussion'],
+      ['stage', 'thinking'],
+      ['content', undefined],
+    ]
+  );
+  assert.doesNotMatch(outline.outlineText, /内部推理/);
+  assert.match(requests[0]!, /情节标记12/);
+  assert.match(requests[0]!, /已保存章节摘要：\\n情节：情节标记119/);
+  assert.match(requests[0]!, /正文标记119/);
+  assert.doesNotMatch(requests[0]!, /情节标记118/);
+  assert.match(requests[1]!, /情节标记118/);
+  assert.doesNotMatch(requests[1]!, /情节标记12(?!\d)|正文标记119/);
+  assert.deepEqual(
+    (
+      events.find((event) => event.event === 'end')?.referenceChapters as Array<{
+        chapterNo: number;
+      }>
+    ).map((item) => item.chapterNo),
+    [119, 12]
+  );
+  assert.ok(
+    (
+      events.find((event) => event.event === 'end')?.referenceChapters as Array<{
+        summaryStatus: string;
+      }>
+    ).every(({ summaryStatus }) => summaryStatus === 'included')
+  );
+  assert.deepEqual(
+    outline.referenceChapters?.map((item) => item.chapterNo),
+    [118]
+  );
+});

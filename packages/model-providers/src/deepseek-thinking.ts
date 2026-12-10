@@ -3,7 +3,7 @@
  * 官方 DeepSeek：V4 默认 thinking，与 content 共享 max_tokens，长输出会被想干。
  * SiliconFlow：DeepSeek-V3.1/V3.2 等默认 `enable_thinking=true`，复诊会空转数分钟才出 content。
  * 官方 `thinking` 字段不能打到带 `/` 的 SiliconFlow 模型 id 上。
- * 方案改写正文与直接改写显式打开思维链；方案、复诊等其余任务默认关闭。
+ * 下一章讨论、方案改写正文与直接改写显式打开思考；其余任务默认关闭。
  */
 export function isOfficialDeepSeekChatModel(model: string): boolean {
   const normalized = model.trim().toLowerCase();
@@ -12,6 +12,7 @@ export function isOfficialDeepSeekChatModel(model: string): boolean {
   }
   return (
     normalized.startsWith('deepseek-v4') ||
+    normalized === 'deepseek-flash' ||
     normalized === 'deepseek-chat' ||
     normalized === 'deepseek-reasoner'
   );
@@ -38,15 +39,32 @@ export function withDeepSeekNonThinkingChatBody(
   return withChatThinkingMode(body, 'disabled');
 }
 
-/** 方案改写正文、直接改写先想再写；出方案和复诊默认关思维链。 */
+/** 根据任务模板决定是否开启模型思考。 */
 export function shouldEnableChatThinking(templateKey?: string): boolean {
   const key = (templateKey ?? '').trim();
-  return key === 'chapter.optimize.draft' || key === 'chapter.optimize.direct-draft';
+  return (
+    key === 'chapter.optimize.draft' ||
+    key === 'chapter.optimize.direct-draft' ||
+    key === 'next_chapter_discussion'
+  );
 }
 
 /** 思维链与正文共享 max_tokens；开思考时预留一段，避免长改写被想干。 */
 export const CHAT_THINKING_TOKEN_RESERVE = 8192;
 export const CHAT_THINKING_MAX_TOKENS_CAP = 65536;
+
+/** 官方 DeepSeek V4 的单次输出上限，见 https://api-docs.deepseek.com/quick_start/pricing/ 。 */
+export function resolveOfficialDeepSeekMaxOutputTokens(model: string): number | undefined {
+  switch (model.trim().toLowerCase()) {
+    case 'deepseek-flash':
+    case 'deepseek-v4-flash':
+    case 'deepseek-v4-flash-vision-exp':
+    case 'deepseek-v4-pro':
+      return 393_216;
+    default:
+      return undefined;
+  }
+}
 
 export function applyThinkingTokenReserve(maxTokens: number, thinkingEnabled: boolean): number {
   if (!thinkingEnabled || !Number.isFinite(maxTokens) || maxTokens <= 0) {

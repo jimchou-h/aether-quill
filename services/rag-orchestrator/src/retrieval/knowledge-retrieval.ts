@@ -188,7 +188,7 @@ export function shouldIncludeNextChapterHead(input: {
 
 /** 按场成稿不注入近期章节摘要 / 语义记忆：范围内原文 + 前后只读衔接已够。 */
 export function shouldIncludePriorChapterNarrative(templateKey: string): boolean {
-  // 智能精修使用 run 冻结的参考材料，不注入近期摘要／语义记忆／跨章事件卡
+  // 智能精修使用 run 冻结的参考材料，不注入近期摘要或语义记忆。
   if (isChapterRefinementTemplateKey(templateKey)) {
     return false;
   }
@@ -595,6 +595,8 @@ export async function retrieveKnowledgeForDraft(
      * 仅靠 chunk 元数据识别不到，必须按标识排除。
      */
     excludePersonaCardDocumentIds?: string[];
+    /** API 当前可检索的非角色卡文档；空集合时不使用旧索引中的任何文档。 */
+    currentDiscussionDocumentIds?: ReadonlySet<string>;
   }
 ): Promise<KnowledgeRetrievalResult> {
   const trimmed = query.trim();
@@ -614,19 +616,23 @@ export async function retrieveKnowledgeForDraft(
     minScore: resolveRetrievalMinScore(options?.minScore),
     ...(embedOpt !== undefined ? { embeddingQuery: embedOpt } : {}),
   });
-  const rerankedAll = reranker.rerank(trimmed, retrieved, topN);
   const excludedDocumentIds = new Set(
     (options?.excludePersonaCardDocumentIds ?? [])
       .map((id) => String(id ?? '').trim())
       .filter(Boolean)
   );
-  const reranked = options?.excludePersonaCardDocs
-    ? rerankedAll.filter(
-        (chunk) =>
+  const currentDocumentIds = options?.currentDiscussionDocumentIds;
+  const candidates = options?.excludePersonaCardDocs
+    ? retrieved.filter((chunk) => {
+        const documentId = String(chunk.documentId ?? '').trim();
+        return (
           !isPersonaCardChunk(chunk) &&
-          !excludedDocumentIds.has(String(chunk.documentId ?? '').trim())
-      )
-    : rerankedAll;
+          !excludedDocumentIds.has(documentId) &&
+          (!currentDocumentIds || currentDocumentIds.has(documentId))
+        );
+      })
+    : retrieved;
+  const reranked = reranker.rerank(trimmed, candidates, topN);
 
   const shouldEnrich = options?.enrichFullDocuments !== false && Boolean(options?.apiBaseUrl);
   if (shouldEnrich && options?.apiBaseUrl) {

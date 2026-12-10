@@ -43,9 +43,9 @@ export interface DiscussionPromptInput {
   personaCardsBlock?: string;
 }
 
-const HISTORY_MAX_MESSAGES = 12;
-const HISTORY_MAX_MESSAGE_CHARS = 2_000;
-const HISTORY_MAX_TOTAL_CHARS = 12_000;
+const HISTORY_MAX_MESSAGES = 40;
+const HISTORY_MAX_MESSAGE_CHARS = 4_000;
+const HISTORY_MAX_TOTAL_CHARS = 32_000;
 
 function clampHistory(history: DiscussionHistoryMessage[]): DiscussionHistoryMessage[] {
   const usable = history
@@ -97,7 +97,7 @@ export function assembleNextChapterDiscussionPrompt(input: DiscussionPromptInput
   }
 
   if (input.selectedDirection?.trim()) {
-    sections.push(`【已选方向】\n${input.selectedDirection.trim()}`);
+    sections.push(`【历史方向备注】（仅供参考；本轮问题优先）\n${input.selectedDirection.trim()}`);
   }
   if (input.priorTail?.trim()) {
     sections.push(`【上一章结尾·已写事实】\n${input.priorTail.trim()}`);
@@ -161,12 +161,23 @@ export function assembleOutlineOrganizePrompt(input: {
   contextNote?: string;
   styleGuideBlock?: string;
   personaCardsBlock?: string;
+  personaEndingStates?: string;
 }): string {
+  const history = clampHistory(input.history ?? []);
+  let lastUserIndex = history.length - 1;
+  while (lastUserIndex >= 0 && history[lastUserIndex]?.role !== 'user') lastUserIndex -= 1;
+  if (lastUserIndex >= 0 && history[lastUserIndex]?.content.trim() === input.question.trim()) {
+    history.splice(lastUserIndex, 1);
+  }
   return [
     NEXT_CHAPTER_DISCUSSION_TASK_INSTRUCTION,
     '\n【任务】把作者当前选中的方向整理成第 ' +
       input.targetChapterNo +
       ' 章的可编辑大纲草案。只输出大纲文本，包含本章目标、关键场景、冲突与收束，不要写正文。',
+    '按已写正文和人物章末状态确定开场。上一章已完成的动作不要再安排为本章事件。若作者明确安排时间跳转或新变化，在大纲里交代过渡。',
+    ...(input.personaEndingStates?.trim()
+      ? [`【人物章末状态·已写事实】\n${input.personaEndingStates.trim()}`]
+      : []),
     ...(input.selectedDirection ? [`【选中方向】\n${input.selectedDirection}`] : []),
     ...((input.historicalEvidence ?? []).length > 0
       ? [
@@ -198,11 +209,11 @@ export function assembleOutlineOrganizePrompt(input: {
         ]
       : []),
     ...(input.outlineSummary ? [`【全书规划】\n${input.outlineSummary}`] : []),
-    ...(clampHistory(input.history ?? []).length > 0
+    ...(history.length > 0
       ? [
           [
             '【近期讨论】',
-            ...clampHistory(input.history ?? []).map(
+            ...history.map(
               (message) => `${message.role === 'user' ? '作者' : '助手'}：${message.content}`
             ),
           ].join('\n'),

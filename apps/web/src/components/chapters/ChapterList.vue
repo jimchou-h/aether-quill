@@ -29,6 +29,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   select: [chapterNo: number];
   summarize: [chapterNo: number];
+  updatePersonaStates: [chapterNo: number];
   generateRelationEvents: [chapterNo: number];
   writingOptimize: [chapter: ChapterItem];
   sceneWorkbench: [chapter: ChapterItem];
@@ -576,6 +577,13 @@ defineExpose({ clearEditing, getPendingEdit });
                         ? '生成中...'
                         : '生成摘要'
                     }}
+                  </button>
+                  <button
+                    class="dropdown-item"
+                    :disabled="isBusy(selectedChapter.chapterNo) || !selectedChapter.content.trim()"
+                    @click="emit('updatePersonaStates', selectedChapter.chapterNo)"
+                  >
+                    更新人物状态
                   </button>
                   <button
                     class="dropdown-item"

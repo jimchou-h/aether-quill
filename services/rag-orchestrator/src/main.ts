@@ -82,6 +82,7 @@ import {
 import { mergeTitleAndVectorEvidence } from './retrieval/hybrid-knowledge-merge';
 import { resolveKnowledgeDocTypeForRetrieval } from './retrieval/knowledge-doc-type';
 import {
+  readDiscussionCurrentDocumentIds,
   readDiscussionPersonaCardDocumentIds,
   readDiscussionPersonaCardReport,
   resolveDiscussionPersonaCardConfirmation,
@@ -420,6 +421,7 @@ async function getGenerationContext(
     includePriorChapterSummaries?: boolean;
     includeChapterSummaryMemory?: boolean;
     includeAppearingStaticCards?: boolean;
+    includePersonas?: boolean;
     appearingCharacters?: string[];
     eventCardQueryText?: string;
     discussionEvidenceText?: string;
@@ -436,7 +438,7 @@ async function getGenerationContext(
       : undefined;
   const built = await buildNarrativeContextText({
     projectId,
-    personaProfile: ctx.personaProfile,
+    personaProfile: options?.includePersonas === false ? '' : ctx.personaProfile,
     outlineSummary: ctx.outlineSummary,
     chapters: ctx.chapters,
     chapterSummaryPromptCount: ctx.chapterSummaryPromptCount,
@@ -449,7 +451,7 @@ async function getGenerationContext(
     selectedRelationMemory: ctx.selectedRelationMemory,
     identityRelationMemory: ctx.identityRelationMemory,
     currentChapterNo,
-    personas: ctx.personas,
+    personas: options?.includePersonas === false ? [] : ctx.personas,
     knowledgeDocuments: ctx.knowledgeDocuments,
     appearingCharacters: options?.appearingCharacters,
     outlineMatchingQuery: chapter?.structuredMatchingText,
@@ -984,6 +986,9 @@ app.post('/api/projects/:projectId/context', (req, res) => {
                         : undefined,
                   },
                   summaryLine: typeof cs.summaryLine === 'string' ? cs.summaryLine : '',
+                  ...(typeof cs.sourceContentHash === 'string'
+                    ? { sourceContentHash: cs.sourceContentHash }
+                    : {}),
                   updatedAt:
                     typeof cs.updatedAt === 'string' ? cs.updatedAt : new Date().toISOString(),
                 },
@@ -1172,6 +1177,10 @@ app.post('/api/generate', async (req, res) => {
   // 权威角色卡标识：文档刚被改成角色卡时，旧索引与缓存的项目上下文都识别不到，必须按标识排除。
   const discussionPersonaCardDocumentIds = readDiscussionPersonaCardDocumentIds(extra);
   const excludedPersonaCardDocumentIds = new Set(discussionPersonaCardDocumentIds);
+  // 已删除的角色卡不在排除名单，须以 API 当前可检索文档范围筛掉旧索引和旧上下文。
+  const currentDiscussionDocumentIds =
+    readDiscussionCurrentDocumentIds(extra) ??
+    (tk === 'next_chapter_discussion' ? new Set<string>() : undefined);
   // 待确认的带入报告：只有模型调用成功结束后才回传给 API 与界面。
   const discussionPersonaCardReport = readDiscussionPersonaCardReport(extra);
   const chapterScopedEmbeddingQuery = resolveChapterScopedEmbeddingQuery(
@@ -1207,6 +1216,9 @@ app.post('/api/generate', async (req, res) => {
     sseHeadersOpened = true;
   };
   const writeGenerateSse = (payload: Record<string, unknown>) => {
+    if (!useSSE) {
+      return;
+    }
     ensureSseHeaders();
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
     const flushable = res as typeof res & { flush?: () => void };
@@ -1223,7 +1235,6 @@ app.post('/api/generate', async (req, res) => {
   } else if (frozenRetrievedEvidence !== undefined) {
     retrievedEvidence = frozenRetrievedEvidence;
   } else if (!isComplianceTask) {
-    ensureSseHeaders();
     writeGenerateSse({ event: 'stage', stage: 'retrieving' });
     try {
       if (useStructuredChapterKb) {
@@ -1232,11 +1243,14 @@ app.post('/api/generate', async (req, res) => {
         const appearingCharacters = parseAppearingCharactersFromExtra(extra);
         // 讨论类任务只按作者勾选注入角色卡：通用检索的角色卡不进入普通证据。
         const retrievalKnowledgeDocuments = excludePersonaCardEvidence
-          ? (projectCtx.knowledgeDocuments ?? []).filter(
-              (doc) =>
+          ? (projectCtx.knowledgeDocuments ?? []).filter((doc) => {
+              const documentId = String(doc.id ?? '').trim();
+              return (
                 resolveKnowledgeDocTypeForRetrieval(doc) !== 'persona_card' &&
-                !excludedPersonaCardDocumentIds.has(String(doc.id ?? '').trim())
-            )
+                !excludedPersonaCardDocumentIds.has(documentId) &&
+                (!currentDiscussionDocumentIds || currentDiscussionDocumentIds.has(documentId))
+              );
+            })
           : (projectCtx.knowledgeDocuments ?? []);
         const personaCards = listPersonaCardsFromKnowledgeDocs(
           retrievalKnowledgeDocuments,
@@ -1257,7 +1271,10 @@ app.post('/api/generate', async (req, res) => {
         const sr = buildStructuredKnowledgeEvidence(structuredChapterNo, {
           chapterNo: structuredChapterNo,
           chapters: mapChaptersForStructuredKnowledgeMatch(
-            projectCtx.chapters.map((c) => ({
+            (tk === 'next_chapter_discussion'
+              ? [{ chapterNo: structuredChapterNo, structuredMatchingText: String(prompt) }]
+              : projectCtx.chapters
+            ).map((c) => ({
               chapterNo: c.chapterNo,
               structuredMatchingText: c.structuredMatchingText,
             })),
@@ -1287,6 +1304,7 @@ app.post('/api/generate', async (req, res) => {
               embeddingQuery: vectorQuery,
               excludePersonaCardDocs: excludePersonaCardEvidence,
               excludePersonaCardDocumentIds: discussionPersonaCardDocumentIds,
+              currentDiscussionDocumentIds,
             }
           );
         } catch (vectorError) {
@@ -1326,6 +1344,7 @@ app.post('/api/generate', async (req, res) => {
             enrichFullDocuments: true,
             excludePersonaCardDocs: excludePersonaCardEvidence,
             excludePersonaCardDocumentIds: discussionPersonaCardDocumentIds,
+            currentDiscussionDocumentIds,
             ...(chapterScopedEmbeddingQuery !== undefined
               ? { embeddingQuery: chapterScopedEmbeddingQuery }
               : {
@@ -1367,6 +1386,7 @@ app.post('/api/generate', async (req, res) => {
       includePriorChapterSummaries: shouldIncludePriorChapterNarrative(tk),
       includeChapterSummaryMemory: shouldIncludePriorChapterNarrative(tk),
       includeAppearingStaticCards: shouldIncludePriorChapterNarrative(tk),
+      includePersonas: tk !== 'next_chapter_discussion',
       appearingCharacters: parseAppearingCharactersFromExtra(extra),
       eventCardQueryText:
         typeof extra?.retrievalInstruction === 'string'
@@ -1385,7 +1405,11 @@ app.post('/api/generate', async (req, res) => {
         ? extra.staleDiscussionChapterNos.map(Number).filter((n: number) => Number.isFinite(n))
         : undefined,
       priorChapterTailChars:
-        typeof extra?.priorChapterTailChars === 'number' ? extra.priorChapterTailChars : undefined,
+        tk === 'next_chapter_discussion'
+          ? 0
+          : typeof extra?.priorChapterTailChars === 'number'
+            ? extra.priorChapterTailChars
+            : undefined,
     });
   }
   const narrativeMeta = generationContext.narrativeMeta;
@@ -1549,7 +1573,14 @@ app.post('/api/generate', async (req, res) => {
       for await (const chunk of generationService.generateStream(
         trace,
         generationContext,
-        abortController.signal
+        abortController.signal,
+        {
+          discussionOutline: tk === 'next_chapter_discussion' && extra?.organizeOutline === true,
+          onThinking:
+            tk === 'next_chapter_discussion' && extra?.organizeOutline !== true
+              ? () => writeGenerateSse({ event: 'stage', stage: 'thinking', traceId: trace.id })
+              : undefined,
+        }
       )) {
         if (abortController.signal.aborted) {
           break;
@@ -1564,13 +1595,16 @@ app.post('/api/generate', async (req, res) => {
           traceId: trace.id,
           retrievedEvidence,
           // 可选完成元数据：旧调用忽略即可；严格调用据此判定非空内容是否真的收束
-          completed: true,
+          completed: trace.finishReason !== 'length',
           finishReason: trace.finishReason ?? null,
           // 模型调用已成功结束：此时才确认作者勾选的角色卡确实进了本次请求。
           ...resolveDiscussionPersonaCardConfirmation({
             report: discussionPersonaCardReport,
             modelCallSucceeded: true,
           }),
+          ...(tk === 'next_chapter_discussion' && Array.isArray(extra?.discussionChapterReport)
+            ? { referenceChapters: extra.discussionChapterReport }
+            : {}),
         });
       }
       res.end();
@@ -1597,6 +1631,9 @@ app.post('/api/generate', async (req, res) => {
           report: discussionPersonaCardReport,
           modelCallSucceeded: true,
         }),
+        ...(tk === 'next_chapter_discussion' && Array.isArray(extra?.discussionChapterReport)
+          ? { referenceChapters: extra.discussionChapterReport }
+          : {}),
       });
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : 'Generation failed';
@@ -1617,7 +1654,8 @@ const WRITE_CHAPTER_DRAFT_SYSTEM_PROMPT = [
   '1) 必须严格遵循 <chapter-outline> 中已确认的章节大纲结构与节拍；',
   '2) 必须满足写作目标、视角、必须包含与避免项；',
   '3) 保持与【参考上下文】及【检索证据】（如有）一致；',
-  '4) 直接输出小说正文，不要输出大纲、说明或 Markdown 标题。',
+  '4) 若大纲的开场细节与已写的人物章末状态冲突，以已写事实确定开场，继续执行大纲的后续情节。作者明确安排时间跳转或新变化时，写清必要的过渡；',
+  '5) 直接输出小说正文，不要输出大纲、说明或 Markdown 标题。',
 ].join('\n');
 
 // ─── 写作工作台正文：结构化 KB + 确认大纲 + 多阶段 SSE ─────────────────
