@@ -1,3 +1,9 @@
+# persona-state-snapshot-on-save Specification
+
+## Purpose
+
+记录小说人物在每章结束时的着装、外貌、状态、位置和持有物。写作工作台检查快照所据的正文版本，支持补提取，并让章节大纲和正文沿用当前可核实的人物状态。
+
 ## ADDED Requirements
 
 ### Requirement: 章节保存后生成并持久化人物状态快照

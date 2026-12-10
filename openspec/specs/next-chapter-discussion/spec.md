@@ -1,10 +1,10 @@
-# 下一章讨论
+# next-chapter-discussion Specification
 
 ## Purpose
 
-作者可以围绕下一待写章反复推敲剧情，引用小说前文，在明确采纳后将讨论结果带入工作台的章节大纲。
+作者可以在独立弹窗中围绕下一待写章反复推敲剧情，手动选择参考章节和角色卡，在明确采纳后将讨论结果带入工作台的章节大纲，并将可核实的前文依据用于正文续写。
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: 从工作台讨论下一待写章并恢复会话
 
