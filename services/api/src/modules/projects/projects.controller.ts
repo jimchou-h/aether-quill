@@ -17,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { DocumentsService } from '../documents/documents.service';
-import { ProjectsService } from './projects.service';
+import { ProjectsService, type ChapterUpsertPayload } from './projects.service';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import type { ProjectChapterReviewRule, ProjectContentSafetyRule } from '@aether-quill/config';
@@ -1358,7 +1358,7 @@ export class ProjectsController {
   @Post(':id/knowledge/chapters')
   async upsertChapter(
     @Param('id') id: string,
-    @Body() data: { chapterNo: number; title: string; content: string; createOnly?: boolean },
+    @Body() data: ChapterUpsertPayload & { createOnly?: boolean },
     @Request() req: AuthenticatedRequest
   ) {
     const userId = req.user?.userId;

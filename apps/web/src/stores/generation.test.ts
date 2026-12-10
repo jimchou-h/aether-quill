@@ -117,4 +117,53 @@ describe('正文生成流归属', () => {
     second.release();
     await secondRun;
   });
+
+  it('作者可以编辑最终正文，终态后的再传内容和错误保留作者编辑', async () => {
+    const store = useGenerationStore();
+    store.setOutlineText('本章大纲');
+    store.confirmOutline();
+    const stream = stubDraftStream();
+    const run = store.generate('p1', {
+      chapterNo: 3,
+      goal: '本章目标',
+      pov: '第三人称',
+      mustInclude: [],
+      avoid: [],
+    });
+    stream.callbacks().onContent?.('片段');
+    store.setDraftText('请求期间的编辑');
+    assert.equal(store.draftText, '片段');
+    stream.callbacks().onEnd?.('trace', [], [], [], { finalText: '最终正文' });
+    assert.equal(store.draftText, '最终正文');
+    store.setDraftText('作者文本\n第二段');
+    stream.callbacks().onStart?.('晚到', 42);
+    stream.callbacks().onContentReplace?.('晚到内容');
+    stream.callbacks().onError?.('晚到错误');
+    stream.release();
+    await run;
+    assert.equal(store.draftText, '作者文本\n第二段');
+    assert.equal(store.status, 'done');
+    assert.equal(store.chapterNo, 3);
+    assert.equal(store.draftEdited, true);
+  });
+
+  it('正文流关闭但缺少终态时保留片段供查看，并报告失败', async () => {
+    const store = useGenerationStore();
+    store.setOutlineText('本章大纲');
+    store.confirmOutline();
+    const stream = stubDraftStream();
+    const run = store.generate('p1', {
+      chapterNo: 3,
+      goal: '本章目标',
+      pov: '第三人称',
+      mustInclude: [],
+      avoid: [],
+    });
+    stream.callbacks().onContent?.('不完整的正文');
+    stream.release();
+    await run;
+    assert.equal(store.status, 'error');
+    assert.equal(store.draftText, '不完整的正文');
+    assert.equal(store.isDone, false);
+  });
 });

@@ -14,6 +14,7 @@ import RetrievalPreviewDialog from '../components/workbench/RetrievalPreviewDial
 import { useGenerationStore } from '../stores/generation';
 import { useEditorStore } from '../stores/editor';
 import { useAuthStore } from '../stores/auth';
+import { workbenchTasks } from '../utils/workbenchSession';
 import KnowledgePanel from '../components/workbench/KnowledgePanel.vue';
 import PromptConsole from '../components/workbench/PromptConsole.vue';
 import WorkbenchStepper from '../components/workbench/WorkbenchStepper.vue';
@@ -88,8 +89,52 @@ type WriteTaskPayload = {
 
 const pendingGenerateTask = ref<WriteTaskPayload | null>(null);
 const lastWriteTask = ref<WriteTaskPayload | null>(null);
+const taskScope = computed(() => JSON.stringify([auth.user?.userId ?? '', projectId.value]));
+let restoringTask = false;
+watch(
+  taskScope,
+  (key) => {
+    generationStore.bindWorkbenchScope(key);
+    restoringTask = true;
+    lastWriteTask.value = workbenchTasks.get(key) ?? null;
+    pendingGenerateTask.value = null;
+    previewVisible.value = false;
+    restoringTask = false;
+  },
+  { immediate: true, flush: 'sync' }
+);
+watch(
+  lastWriteTask,
+  (task) => {
+    if (restoringTask || !auth.user?.userId || !projectId.value) return;
+    if (task)
+      workbenchTasks.set(taskScope.value, {
+        ...task,
+        mustInclude: [...task.mustInclude],
+        avoid: [...task.avoid],
+        appearingCharacters: [...task.appearingCharacters],
+        selectedEventIds: [...task.selectedEventIds],
+      });
+    else workbenchTasks.delete(taskScope.value);
+  },
+  { flush: 'sync' }
+);
 const previewIntent = ref<'outline' | 'draft'>('outline');
-const outputTab = ref<'outline' | 'draft' | 'evidence'>('outline');
+const outputTab = ref<'outline' | 'draft' | 'evidence'>(
+  generationStore.isDone ? 'draft' : 'outline'
+);
+
+async function confirmDraftReplacement() {
+  if (!generationStore.draftEdited) return true;
+  const scope = taskScope.value;
+  const confirmed = await confirmAction({
+    title: '替换已修改的正文草稿',
+    content: '继续生成会替换你在工作台修改过的草稿。',
+    okText: '确认替换',
+    cancelText: '保留草稿',
+  });
+  return confirmed && scope === taskScope.value;
+}
 
 const discussionOpen = ref(false);
 const targetChapterNo = computed(() => nextUnsavedChapterNo(editorStore.chapters));
@@ -616,7 +661,7 @@ async function checkGenerationReadiness(task: WriteTaskPayload, intent: Generati
 }
 
 async function handleGenerateOutline(task: WriteTaskPayload) {
-  lastWriteTask.value = task;
+  if (!(await confirmDraftReplacement())) return;
   await checkGenerationReadiness(task, 'outline');
 }
 
@@ -716,6 +761,7 @@ async function confirmPreviewAndContinue() {
   }
 
   if (previewIntent.value === 'outline') {
+    lastWriteTask.value = task;
     outputTab.value = 'outline';
     await generationStore.generateOutline(projectId.value, task);
     if (generationStore.hasOutline) {
@@ -745,12 +791,12 @@ function handleConfirmOutline() {
 }
 
 async function handleRegenerateOutline() {
-  const task = pendingGenerateTask.value ?? lastWriteTask.value;
+  const task = lastWriteTask.value;
   if (!task?.goal.trim()) {
     presentInfo('请先在左侧填写本章目标');
     return;
   }
-  await checkGenerationReadiness(task, 'regenerate-outline');
+  if (await confirmDraftReplacement()) await checkGenerationReadiness(task, 'regenerate-outline');
 }
 
 async function handleGenerateDraft() {
@@ -759,12 +805,12 @@ async function handleGenerateDraft() {
     outputTab.value = 'outline';
     return;
   }
-  const task = pendingGenerateTask.value ?? lastWriteTask.value;
+  const task = lastWriteTask.value;
   if (!task) {
     presentInfo('请先在左侧填写写作要求');
     return;
   }
-  await checkGenerationReadiness(task, 'draft');
+  if (await confirmDraftReplacement()) await checkGenerationReadiness(task, 'draft');
 }
 
 function handleOutlineTextUpdate(value: string) {
@@ -772,8 +818,12 @@ function handleOutlineTextUpdate(value: string) {
 }
 
 async function handleAcceptDraft() {
+  const scopeAtSave = taskScope.value;
+  const projectAtSave = projectId.value;
   const chNo = generationStore.chapterNo;
-  const saved = await generationStore.acceptDraft(projectId.value, chNo);
+  const content = generationStore.draftText;
+  const saved = await generationStore.acceptDraft(projectAtSave, chNo);
+  if (scopeAtSave !== taskScope.value) return;
   if (!saved) {
     // 冲突时刷新章节列表，保留本地草稿供作者处理
     void loadWorkspace();
@@ -782,13 +832,15 @@ async function handleAcceptDraft() {
   editorStore.addOrUpdateChapter({
     chapterNo: chNo,
     title: `第${chNo}章`,
-    content: generationStore.draftText,
+    content,
     summary: '',
     updatedAt: new Date().toISOString(),
   });
   presentSuccess(`第${chNo}章草稿已落库`);
   promptConsoleRef.value?.resetForm();
   generationStore.reset();
+  lastWriteTask.value = null;
+  pendingGenerateTask.value = null;
   outputTab.value = 'outline';
   await loadWorkspace();
 
@@ -826,11 +878,11 @@ async function handleAcceptDraft() {
 }
 
 async function handleRegenerateDraft() {
-  const task = pendingGenerateTask.value ?? lastWriteTask.value;
+  const task = lastWriteTask.value;
   if (!task || !generationStore.outlineConfirmed) {
     return;
   }
-  await checkGenerationReadiness(task, 'regenerate');
+  if (await confirmDraftReplacement()) await checkGenerationReadiness(task, 'regenerate');
 }
 
 async function handleAdoptDiscussion(
@@ -892,7 +944,7 @@ async function handleAdoptDiscussion(
       // 只使用服务端复核后的引用，避免原请求里的过期引用被带入工作台。
       evidenceRefs: adopted.evidenceRefs,
     });
-    pendingGenerateTask.value = {
+    lastWriteTask.value = {
       chapterNo,
       goal: payload.goal || payload.outlineText.slice(0, 200),
       pov: '',
@@ -902,7 +954,7 @@ async function handleAdoptDiscussion(
       appearingCharacters: [],
       selectedEventIds: [],
     };
-    lastWriteTask.value = null;
+    pendingGenerateTask.value = null;
     outputTab.value = 'outline';
     discussionOpen.value = false;
     clearDiscussionTarget();
@@ -1038,6 +1090,7 @@ onMounted(() => {
             :ai-task-progress="generationStore.aiTaskProgress"
             :evidence-count="evidenceCount"
             @update:outline-text="handleOutlineTextUpdate"
+            @update:draft-text="generationStore.setDraftText"
             @confirm="handleConfirmOutline"
             @regenerate-outline="handleRegenerateOutline"
             @generate-draft="handleGenerateDraft"
@@ -1072,19 +1125,21 @@ onMounted(() => {
     >
       <div class="wb-readiness-dialog" @click.stop>
         <h3 id="readiness-title">前文上下文提示</h3>
-        <p v-if="readinessNeedsSummary" class="wb-readiness-text">
-          第
-          <strong>{{ readinessSnapshot.priorChaptersMissingSummary.join('、') }}</strong>
-          章缺少摘要，AI 对前文剧情理解可能不完整。前章衔接段仍会注入；近期池将使用正文摘录降级。
-        </p>
-        <p
-          v-if="readinessSnapshot.priorChapterMissingPersonaStates?.length"
-          class="wb-readiness-text"
-        >
-          第 <strong>{{ readinessSnapshot.chapterNo - 1 }}</strong> 章缺少
-          <strong>{{ readinessSnapshot.priorChapterMissingPersonaStates.join('、') }}</strong>
-          的可用章末状态。更新后，本章可以从这些人物在上一章结束时的状态接着写。
-        </p>
+        <div class="wb-readiness-body" tabindex="0">
+          <p v-if="readinessNeedsSummary" class="wb-readiness-text">
+            第
+            <strong>{{ readinessSnapshot.priorChaptersMissingSummary.join('、') }}</strong>
+            章缺少摘要，AI 对前文剧情理解可能不完整。前章衔接段仍会注入；近期池将使用正文摘录降级。
+          </p>
+          <p
+            v-if="readinessSnapshot.priorChapterMissingPersonaStates?.length"
+            class="wb-readiness-text"
+          >
+            第 <strong>{{ readinessSnapshot.chapterNo - 1 }}</strong> 章缺少
+            <strong>{{ readinessSnapshot.priorChapterMissingPersonaStates.join('、') }}</strong>
+            的可用章末状态。更新后，本章可以从这些人物在上一章结束时的状态接着写。
+          </p>
+        </div>
         <footer class="wb-readiness-actions">
           <button
             type="button"
@@ -1153,10 +1208,19 @@ onMounted(() => {
 
 .wb-readiness-dialog {
   width: min(28rem, 100%);
+  max-height: calc(100dvh - 2rem);
+  display: flex;
+  flex-direction: column;
   background: #fff;
   border-radius: 10px;
   padding: 1.25rem;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+.wb-readiness-body {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .wb-readiness-text {
@@ -1168,6 +1232,7 @@ onMounted(() => {
 
 .wb-readiness-actions {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: 0.5rem;
   justify-content: flex-end;

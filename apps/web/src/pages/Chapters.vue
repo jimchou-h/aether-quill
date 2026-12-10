@@ -11,6 +11,8 @@ import {
 import ChapterImportForm from '../components/chapters/ChapterImportForm.vue';
 import ChapterImportDialog from '../components/chapters/ChapterImportDialog.vue';
 import ChapterList from '../components/chapters/ChapterList.vue';
+import { useAuthStore } from '../stores/auth';
+import { deleteChapterDraft, type ChapterEditSubmission } from '../services/chapterDraftStorage';
 import ChapterOptimizeDialog from '../components/chapters/ChapterOptimizeDialog.vue';
 import ChapterOptimizeWorkbenchDialog from '../components/chapters/ChapterOptimizeWorkbenchDialog.vue';
 import AiTaskProgressPanel from '../components/common/AiTaskProgressPanel.vue';
@@ -50,6 +52,10 @@ import {
 } from '../utils/chapterLock';
 const route = useRoute();
 const projectId = computed(() => String(route.params.id || ''));
+const auth = useAuthStore();
+const draftScope = computed(() =>
+  auth.user?.userId && projectId.value ? JSON.stringify([auth.user.userId, projectId.value]) : ''
+);
 
 const chapters = ref<ChapterItem[]>([]);
 const loading = ref(false);
@@ -275,17 +281,22 @@ function sortByChapterNo(items: ChapterItem[]) {
 }
 
 async function loadWorkspace() {
+  const scopeAtLoad = draftScope.value;
+  const projectAtLoad = projectId.value;
   loading.value = true;
   errorMessage.value = '';
   try {
-    const workspace = await apiClient.getWorkspace(projectId.value);
+    const workspace = await apiClient.getWorkspace(projectAtLoad);
+    if (scopeAtLoad !== draftScope.value || projectAtLoad !== projectId.value) return;
     chapters.value = sortByChapterNo(workspace.knowledge.chapters);
     latestSummaryJob.value = workspace.latestSummaryJob;
     syncSelectedChapter();
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载章节失败');
+    if (scopeAtLoad === draftScope.value && projectAtLoad === projectId.value) {
+      errorMessage.value = presentErrorFromCaught(error, '加载章节失败');
+    }
   } finally {
-    loading.value = false;
+    if (projectAtLoad === projectId.value) loading.value = false;
   }
 }
 
@@ -321,16 +332,44 @@ async function handleImportChapter(payload: { chapterNo: number; title: string; 
   }
 }
 
-async function handleSaveChapter(payload: {
-  chapterNo: number;
-  title: string;
-  content: string;
-}): Promise<boolean> {
+async function handleSaveChapter(payload: ChapterEditSubmission): Promise<boolean> {
+  const { draft, restoredFrom, chapterNo, title, content } = payload;
+  const scopeAtSave = draftScope.value;
+  if (!scopeAtSave || draft.scope !== scopeAtSave || savingChapterNo.value !== null) return false;
+  if (!title.trim() || !content.trim()) {
+    errorMessage.value = presentError('请填写章节标题和正文');
+    return false;
+  }
+  const projectAtSave = projectId.value;
+  const isCurrentScope = () => draftScope.value === scopeAtSave;
   savingChapterNo.value = payload.chapterNo;
   errorMessage.value = '';
   message.value = '';
   try {
-    const result = await apiClient.upsertChapter(projectId.value, payload);
+    let contentHash = draft.basisContentHash;
+    if (!contentHash) {
+      const subtle = globalThis.crypto?.subtle;
+      if (!subtle) throw new Error('无法计算正文版本，请保留草稿后重试');
+      const digest = await subtle.digest('SHA-256', new TextEncoder().encode(draft.basisContent));
+      contentHash = Array.from(new Uint8Array(digest), (byte) =>
+        byte.toString(16).padStart(2, '0')
+      ).join('');
+    }
+    if (!isCurrentScope()) return false;
+    const result = await apiClient.upsertChapter(projectAtSave, {
+      chapterNo,
+      title,
+      content,
+      expectedEditBasis: { title: draft.basisTitle, contentHash },
+    });
+    let cleanupFailed = false;
+    try {
+      await deleteChapterDraft(draft.id, draft.changedAt);
+      if (restoredFrom) await deleteChapterDraft(restoredFrom.id, restoredFrom.changedAt);
+    } catch {
+      cleanupFailed = true;
+    }
+    if (!isCurrentScope()) return false;
     if (result.contentChanged === false) {
       message.value = presentSuccess(`第${payload.chapterNo}章无内容变更，已跳过自动处理`);
     } else if (result.pendingActions && result.pendingActions.length > 0) {
@@ -348,11 +387,23 @@ async function handleSaveChapter(payload: {
     } else {
       message.value = presentSuccess(`第${payload.chapterNo}章已更新`);
     }
-    chapterListRef.value?.clearEditing();
+    if (!isCurrentScope()) return false;
+    chapterListRef.value?.clearEditing(draft);
     await loadWorkspace();
+    if (cleanupFailed && isCurrentScope()) errorMessage.value = '章节已保存，但本地草稿清理失败';
     return true;
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '更新章节失败');
+    if (isCurrentScope()) {
+      const saveError = presentErrorFromCaught(error, '更新章节失败');
+      const code = (error as { code?: number; response?: { status?: number } })?.code;
+      if (
+        code === 1307 ||
+        (error as { response?: { status?: number } })?.response?.status === 409
+      ) {
+        await loadWorkspace();
+      }
+      if (isCurrentScope()) errorMessage.value = saveError;
+    }
     return false;
   } finally {
     savingChapterNo.value = null;
@@ -931,6 +982,7 @@ onUnmounted(() => {
 
     <ChapterList
       ref="chapterListRef"
+      :draft-scope="draftScope"
       :chapters="chapters"
       :loading="loading"
       :selected-chapter-no="selectedChapterNo"

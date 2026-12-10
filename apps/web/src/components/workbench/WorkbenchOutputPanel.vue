@@ -35,6 +35,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:outlineText': [value: string];
+  'update:draftText': [value: string];
   confirm: [];
   regenerateOutline: [];
   generateDraft: [];
@@ -121,6 +122,7 @@ function selectTab(id: 'outline' | 'draft' | 'evidence') {
           :phase-panel-collapsed="phasePanelCollapsed"
           :ai-task-progress="aiTaskProgress"
           embedded
+          @update:draft-text="emit('update:draftText', $event)"
           @accept="emit('acceptDraft')"
           @regenerate="emit('regenerateDraft')"
           @interrupt="emit('interruptStreaming')"

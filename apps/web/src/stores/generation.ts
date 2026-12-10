@@ -30,6 +30,10 @@ export const useGenerationStore = defineStore('generation', () => {
   const traceId = ref('');
   const chapterNo = ref(1);
   const draftText = ref('');
+  const originalDraftText = ref('');
+  const draftEdited = computed(
+    () => status.value === 'done' && draftText.value !== originalDraftText.value
+  );
   const citations = ref<CitationItem[]>([]);
   const consistencyNotes = ref<ConsistencyNote[]>([]);
   const usedRelationEvents = ref<UsedRelationEventItem[]>([]);
@@ -43,6 +47,7 @@ export const useGenerationStore = defineStore('generation', () => {
   /** 每次重置或重新发起时递增；旧流的迟到事件按来源令牌丢弃。 */
   let outlineStreamToken = 0;
   let draftStreamToken = 0;
+  let workbenchScope: string | undefined;
 
   const outlineStatus = ref<OutlineStatus>('idle');
   const outlineText = ref('');
@@ -71,6 +76,7 @@ export const useGenerationStore = defineStore('generation', () => {
     status.value = 'idle';
     traceId.value = '';
     draftText.value = '';
+    originalDraftText.value = '';
     citations.value = [];
     consistencyNotes.value = [];
     usedRelationEvents.value = [];
@@ -99,6 +105,15 @@ export const useGenerationStore = defineStore('generation', () => {
     chapterNo.value = 1;
   }
 
+  function bindWorkbenchScope(scope: string) {
+    if (workbenchScope !== undefined && workbenchScope !== scope) {
+      draftAbortController?.abort();
+      outlineAbortController?.abort();
+      reset();
+    }
+    workbenchScope = scope;
+  }
+
   function invalidateOutlineConfirmation() {
     outlineConfirmed.value = false;
   }
@@ -109,6 +124,10 @@ export const useGenerationStore = defineStore('generation', () => {
       invalidateOutlineConfirmation();
       // 是否仍相关由项目后端在生成前按最终大纲统一复核，前端不提前丢弃引用。
     }
+  }
+
+  function setDraftText(value: string) {
+    if (status.value === 'done' && !accepting.value) draftText.value = value;
   }
 
   /** 采纳讨论草案：建立本章待确认大纲，不调用模型、不创建正文。 */
@@ -236,6 +255,7 @@ export const useGenerationStore = defineStore('generation', () => {
     }
 
     resetDraft();
+    chapterNo.value = task.chapterNo;
     status.value = 'streaming';
     draftText.value = '';
     resetAiTaskProgress(aiTaskProgress);
@@ -274,13 +294,12 @@ export const useGenerationStore = defineStore('generation', () => {
             }
           },
           onProgress: (event) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             applyAiTaskProgressEvent(aiTaskProgress, event);
           },
-          onStart: (id, chNo) => {
-            if (!isCurrent()) return;
+          onStart: (id) => {
+            if (!isCurrent() || status.value !== 'streaming') return;
             traceId.value = id;
-            chapterNo.value = chNo;
             applyAiTaskProgressEvent(aiTaskProgress, {
               traceId: id,
               taskKey: 'write.chapter.draft',
@@ -289,19 +308,27 @@ export const useGenerationStore = defineStore('generation', () => {
             });
           },
           onContent: (text) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             draftText.value += text;
           },
           onContentReplace: (text) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             draftText.value = text;
           },
           onEnd: (id, cites, notes, usedEvents, meta) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             traceId.value = id;
-            if (meta?.finalText) {
+            if (meta?.finalText !== undefined) {
               draftText.value = meta.finalText;
             }
+            if (meta?.completed === false || !draftText.value.trim()) {
+              const message = '正文生成没有返回完整草稿，请重试';
+              errorMessage.value = presentError(message);
+              status.value = 'error';
+              failAiTaskProgress(aiTaskProgress, message, traceId.value || undefined);
+              return;
+            }
+            originalDraftText.value = draftText.value;
             citations.value = cites;
             // 生成前的来源变化提示必须活到收尾，不能被编排器终态告警覆盖。
             consistencyNotes.value = [...sourceChanges, ...notes];
@@ -311,14 +338,14 @@ export const useGenerationStore = defineStore('generation', () => {
             completeAiTaskProgress(aiTaskProgress, '章节正文生成完成');
           },
           onSourcesChanged: (msg) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             if (!sourceChanges.some((note) => note.message === msg)) {
               sourceChanges.push({ level: 'warning', message: msg });
               consistencyNotes.value = [...sourceChanges, ...consistencyNotes.value];
             }
           },
           onError: (msg) => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || status.value !== 'streaming') return;
             errorMessage.value = presentError(msg);
             status.value = 'error';
             failAiTaskProgress(aiTaskProgress, msg, traceId.value || undefined);
@@ -328,8 +355,14 @@ export const useGenerationStore = defineStore('generation', () => {
         outlineConfirmed.value ? discussionEvidenceRefs.value : [],
         fromDiscussion.value
       );
+      if (isCurrent() && status.value === 'streaming') {
+        const message = '正文生成中断，缺少完成回执，请重试';
+        errorMessage.value = presentError(message);
+        status.value = 'error';
+        failAiTaskProgress(aiTaskProgress, message, traceId.value || undefined);
+      }
     } catch (error) {
-      if (!isCurrent()) {
+      if (!isCurrent() || status.value !== 'streaming') {
         return;
       }
       if (isSseAbortError(error)) {
@@ -350,7 +383,7 @@ export const useGenerationStore = defineStore('generation', () => {
     projectId: string,
     chapterNoVal: number
   ): Promise<ChapterUpsertResult | null> {
-    if (!draftText.value.trim()) {
+    if (status.value !== 'done' || accepting.value || !draftText.value.trim()) {
       errorMessage.value = presentError('草稿内容为空，无法接受');
       return null;
     }
@@ -376,6 +409,7 @@ export const useGenerationStore = defineStore('generation', () => {
     traceId,
     chapterNo,
     draftText,
+    draftEdited,
     citations,
     consistencyNotes,
     usedRelationEvents,
@@ -400,10 +434,12 @@ export const useGenerationStore = defineStore('generation', () => {
     isOutlineStreaming,
     hasOutline,
     reset,
+    bindWorkbenchScope,
     resetDraft,
     resetOutline,
     invalidateOutlineConfirmation,
     setOutlineText,
+    setDraftText,
     confirmOutline,
     adoptDiscussionOutline,
     generateOutline,

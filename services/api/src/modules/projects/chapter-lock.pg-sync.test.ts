@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { PrismaClient } from '@prisma/client';
 import {
   buildChapterRow,
+  ChapterEditConflictError,
   loadWorkspaceFromPostgres,
   upsertChapterInPostgres,
 } from '../../persistence/workspace-pg-sync';
@@ -52,6 +53,42 @@ test('单章 upsert 的 create 与 update 均写入 isLocked', async () => {
 
   await upsertChapterInPostgres(prisma, 'p1', makePersistedChapter({ isLocked: false }));
   assert.equal(upserts[1].update.isLocked, false);
+});
+
+test('PG 手动保存按已保存标题和正文条件更新，旧基准无法再次写入', async () => {
+  let saved = { title: '原标题', content: '原正文' };
+  const prisma = {
+    $transaction: async (run: (tx: unknown) => Promise<void>) =>
+      run({
+        chapter: {
+          updateMany: async (input: {
+            where: { projectId: string; chapterNo: number; title: string; content: string };
+            data: { title: string; content: string };
+          }) => {
+            assert.equal(input.where.projectId, 'p1');
+            assert.equal(input.where.chapterNo, 1);
+            if (input.where.title !== saved.title || input.where.content !== saved.content)
+              return { count: 0 };
+            saved = { title: input.data.title, content: input.data.content };
+            return { count: 1 };
+          },
+        },
+      }),
+  } as unknown as PrismaClient;
+
+  const basis = saved;
+  await upsertChapterInPostgres(
+    prisma,
+    'p1',
+    makePersistedChapter({ title: '新标题', content: '新正文' }),
+    undefined,
+    basis
+  );
+  await assert.rejects(
+    upsertChapterInPostgres(prisma, 'p1', makePersistedChapter(), undefined, basis),
+    ChapterEditConflictError
+  );
+  assert.deepEqual(saved, { title: '新标题', content: '新正文' });
 });
 
 test('PG 加载章节时恢复 isLocked', async () => {

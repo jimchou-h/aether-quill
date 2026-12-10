@@ -97,3 +97,79 @@ describe('旧摘要依据版本的补写', () => {
     assert.equal(chapter.summaryContentVersion, chapter.contentHash);
   });
 });
+
+describe('手动章节编辑基准', () => {
+  it('持久化进行中仍读取旧标题，成功后才发布手改章节', async () => {
+    const chapter = manualChapter(BASE_AT, LATER_AT);
+    const { service } = makeService([chapter]);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const persist = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    (service as unknown as ServiceInternals).persistStateAndAwaitPgSync = async () => {
+      enter();
+      await persist;
+    };
+    const pending = service.upsertChapter(PROJECT_ID, {
+      chapterNo: 1,
+      title: '新标题',
+      content: chapter.content,
+      expectedEditBasis: { title: chapter.title, contentHash: hashChapterContent(chapter.content) },
+    });
+    await entered;
+    try {
+      assert.equal(chapter.title, '第1章');
+    } finally {
+      release();
+      await pending;
+    }
+    assert.equal(chapter.title, '新标题');
+  });
+
+  it('两个请求使用同一基准，后写入的请求冲突并保留先写入的标题', async () => {
+    const chapter = manualChapter(BASE_AT, LATER_AT);
+    const { service } = makeService([chapter]);
+    const expectedEditBasis = {
+      title: chapter.title,
+      contentHash: hashChapterContent(chapter.content),
+    };
+    const outcomes = await Promise.allSettled([
+      service.upsertChapter(PROJECT_ID, {
+        chapterNo: 1,
+        title: '先保存',
+        content: chapter.content,
+        expectedEditBasis,
+      }),
+      service.upsertChapter(PROJECT_ID, {
+        chapterNo: 1,
+        title: '旧标签的修改',
+        content: chapter.content,
+        expectedEditBasis,
+      }),
+    ]);
+    assert.equal(outcomes[0].status, 'fulfilled');
+    assert.equal(outcomes[1].status, 'rejected');
+    if (outcomes[1].status === 'rejected') {
+      assert.equal(outcomes[1].reason.getStatus(), 409);
+      assert.equal(outcomes[1].reason.getResponse().code, 1307);
+    }
+    assert.equal(chapter.title, '先保存');
+  });
+
+  it('摘要更新时间与正文哈希无关，旧章节也可用编辑基准保存', async () => {
+    const chapter = manualChapter(LATER_AT, LATER_AT, { contentHash: undefined });
+    const { service } = makeService([chapter]);
+    const saved = await service.upsertChapter(PROJECT_ID, {
+      chapterNo: 1,
+      title: '修改后的标题',
+      content: chapter.content,
+      expectedEditBasis: { title: chapter.title, contentHash: hashChapterContent(chapter.content) },
+    });
+    assert.equal(saved.title, '修改后的标题');
+    assert.equal(saved.summary, chapter.summary);
+  });
+});

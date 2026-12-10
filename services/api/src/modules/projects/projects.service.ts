@@ -256,6 +256,8 @@ import {
   syncWorkspaceToPostgres,
   updateProjectOutlineInPostgres,
   upsertChapterInPostgres,
+  ChapterEditConflictError,
+  type SavedChapterText,
 } from '../../persistence/workspace-pg-sync';
 import type { PersistedProjectState } from './persisted-workspace.types';
 import { hashChapterContent } from './chapter-content-hash.util';
@@ -542,10 +544,35 @@ type RestoredWorkspace = {
 
 type WorkspacePgSyncScope =
   | { type: 'full' }
-  | { type: 'chapter'; projectId: string; chapterNo: number; includePersonas?: boolean }
+  | {
+      type: 'chapter';
+      projectId: string;
+      chapterNo: number;
+      includePersonas?: boolean;
+      expectedChapterText?: SavedChapterText;
+      stagedChapter?: ChapterRecord;
+      consumeWorkbenchDraft?: boolean;
+    }
   | { type: 'project-knowledge'; projectId: string; includePersonas?: boolean }
   | { type: 'outline'; projectId: string }
   | { type: 'personas'; projectId: string };
+
+export interface ChapterUpsertPayload {
+  chapterNo: number;
+  title: string;
+  content: string;
+  expectedEditBasis?: { title: string; contentHash: string };
+}
+
+type ChapterUpsertOptions = { postWriteMode?: 'auto' | 'defer'; createOnly?: boolean };
+
+function chapterEditConflict(chapterNo: number): ConflictException {
+  return new ConflictException({
+    code: 1307,
+    message: `第 ${chapterNo} 章的已保存标题或正文已变化，请核对后再保存`,
+    error: 'CHAPTER_VERSION_CONFLICT',
+  });
+}
 
 /** 单次情节梳理请求的超时；超时按失败处理并自动重试一次。 */
 const CHAPTER_OPTIMIZE_PLOT_CONTEXT_TIMEOUT_MS = 120_000;
@@ -593,6 +620,7 @@ export class ProjectsService implements OnModuleInit {
   private readonly identityRelationsStore = new Map<string, PersonaIdentityRelationRecord[]>();
   /** workspace PG 同步串行队列：全量/局部写共享，避免旧快照覆盖 */
   private readonly pgSyncQueue = createAsyncSerialQueue();
+  private manualChapterQueue?: ReturnType<typeof createAsyncSerialQueue>;
   /** 最近访问项目的用户，供无 userId 的内部 sync（如内容安全改写）注入全局生成偏好 */
   private readonly lastActingUserIdByProject = new Map<string, string>();
   /** 同一章同一时间只允许一轮 AI 验收，避免重复提交叠加模型调用 */
@@ -1546,9 +1574,26 @@ export class ProjectsService implements OnModuleInit {
 
   async upsertChapter(
     projectId: string,
-    payload: { chapterNo: number; title: string; content: string },
+    payload: ChapterUpsertPayload,
     userId?: string,
-    options?: { postWriteMode?: 'auto' | 'defer'; createOnly?: boolean }
+    options?: ChapterUpsertOptions
+  ) {
+    if (payload.expectedEditBasis === undefined) {
+      return this.writeChapter(projectId, payload, userId, options);
+    }
+    const queue = (this.manualChapterQueue ??= createAsyncSerialQueue());
+    let saved!: Awaited<ReturnType<ProjectsService['writeChapter']>>;
+    await queue.enqueue(async () => {
+      saved = await this.writeChapter(projectId, payload, userId, options);
+    });
+    return saved;
+  }
+
+  private async writeChapter(
+    projectId: string,
+    payload: ChapterUpsertPayload,
+    userId?: string,
+    options?: ChapterUpsertOptions
   ) {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -1565,17 +1610,69 @@ export class ProjectsService implements OnModuleInit {
 
     const nextHash = hashChapterContent(payload.content);
     const now = new Date();
-    const existing = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
-    if (existing && options?.createOnly) {
+    const stored = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+    if (stored && options?.createOnly) {
       throw new ConflictException({
         code: 1307,
         message: `第 ${chapterNo} 章已被其他流程保存，请保留草稿并重新核对`,
         error: 'CHAPTER_ALREADY_EXISTS',
       });
     }
-    const previousHash = existing
-      ? (existing.contentHash ?? hashChapterContent(existing.content))
-      : null;
+    const previousHash = stored ? (stored.contentHash ?? hashChapterContent(stored.content)) : null;
+    const basis = payload.expectedEditBasis;
+    if (basis !== undefined) {
+      if (
+        !basis ||
+        typeof basis.title !== 'string' ||
+        typeof basis.contentHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(basis.contentHash)
+      ) {
+        throw new BadRequestException('编辑基准必须包含标题和有效的正文哈希');
+      }
+      if (!stored || basis.title !== stored.title || basis.contentHash !== previousHash) {
+        throw chapterEditConflict(chapterNo);
+      }
+    }
+    const expectedChapterText =
+      basis && stored ? { title: stored.title, content: stored.content } : undefined;
+    // 手改带版本保护时先构造候选；在持久化成功以前，查询仍读到已保存版本。
+    const existing = expectedChapterText && stored ? { ...stored } : stored;
+    const workbenchDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
+    const persistChapter = async (
+      chapter: ChapterRecord,
+      includePersonas = false,
+      consumeWorkbenchDraft = false
+    ) => {
+      try {
+        await this.persistStateAndAwaitPgSync({
+          type: 'chapter',
+          projectId,
+          chapterNo,
+          ...(includePersonas ? { includePersonas } : {}),
+          ...(expectedChapterText
+            ? { expectedChapterText, stagedChapter: chapter, consumeWorkbenchDraft }
+            : {}),
+        });
+      } catch (error) {
+        if (error instanceof ChapterEditConflictError) throw chapterEditConflict(chapterNo);
+        throw error;
+      }
+      if (
+        stored &&
+        expectedChapterText &&
+        stored.title === expectedChapterText.title &&
+        stored.content === expectedChapterText.content &&
+        knowledge.chapters.includes(stored)
+      ) {
+        Object.assign(stored, chapter);
+        if (
+          consumeWorkbenchDraft &&
+          knowledge.workbenchStructuredByChapter?.[chapterNo] === workbenchDraft
+        ) {
+          delete knowledge.workbenchStructuredByChapter?.[chapterNo];
+        }
+      }
+    };
     const contentChanged = !existing || previousHash !== nextHash;
     const postWriteMode = options?.postWriteMode ?? 'defer';
 
@@ -1592,11 +1689,7 @@ export class ProjectsService implements OnModuleInit {
         existing.summaryContentVersion = existing.contentHash;
       }
       existing.updatedAt = now;
-      await this.persistStateAndAwaitPgSync({
-        type: 'chapter',
-        projectId,
-        chapterNo,
-      });
+      await persistChapter(existing);
       return {
         ...existing,
         contentChanged: false,
@@ -1610,7 +1703,6 @@ export class ProjectsService implements OnModuleInit {
       now,
     });
 
-    const workbenchDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
     const includePersonas =
       previousHash !== null && this.bindLegacyPersonaSnapshots(projectId, chapterNo, previousHash);
 
@@ -1648,16 +1740,11 @@ export class ProjectsService implements OnModuleInit {
     if (workbenchDraft && !targetChapter.structuredInfo) {
       targetChapter.structuredInfo = workbenchDraft;
     }
-    if (workbenchDraft && knowledge.workbenchStructuredByChapter) {
+    if (!expectedChapterText && workbenchDraft && knowledge.workbenchStructuredByChapter) {
       delete knowledge.workbenchStructuredByChapter[chapterNo];
     }
 
-    await this.persistStateAndAwaitPgSync({
-      type: 'chapter',
-      projectId,
-      chapterNo,
-      ...(includePersonas ? { includePersonas } : {}),
-    });
+    await persistChapter(targetChapter, includePersonas, Boolean(workbenchDraft));
 
     void this.indexChapterSummaryVector(projectId, targetChapter).catch((error) => {
       console.error(
@@ -5546,7 +5633,7 @@ export class ProjectsService implements OnModuleInit {
   private async persistStateAndAwaitPgSync(
     scope: WorkspacePgSyncScope = { type: 'full' }
   ): Promise<void> {
-    const payload = this.buildPersistedPayload();
+    const payload = this.buildPersistedPayload(scope.type === 'chapter' ? scope : undefined);
     if (!usePostgresPersistence()) {
       this.writeJsonMirror(payload);
       return;
@@ -5577,11 +5664,17 @@ export class ProjectsService implements OnModuleInit {
                 `[persistence] 无法同步章节：project=${scope.projectId} chapter=${scope.chapterNo}`
               );
             }
-            await upsertChapterInPostgres(this.prisma, scope.projectId, chapter, {
-              outlineSummary: knowledge?.outlineSummary,
-              indexVersion: knowledge?.indexVersion,
-              lastIndexedAt: knowledge?.lastIndexedAt ?? null,
-            });
+            await upsertChapterInPostgres(
+              this.prisma,
+              scope.projectId,
+              chapter,
+              {
+                outlineSummary: knowledge?.outlineSummary,
+                indexVersion: knowledge?.indexVersion,
+                lastIndexedAt: knowledge?.lastIndexedAt ?? null,
+              },
+              scope.expectedChapterText
+            );
             break;
           }
           case 'project-knowledge': {
@@ -5616,12 +5709,16 @@ export class ProjectsService implements OnModuleInit {
         }
       });
     } catch (err) {
-      console.error('[persistence] workspace PG 同步失败', err);
+      if (!(err instanceof ChapterEditConflictError)) {
+        console.error('[persistence] workspace PG 同步失败', err);
+      }
       throw err;
     }
   }
 
-  private buildPersistedPayload(): PersistedProjectState {
+  private buildPersistedPayload(
+    chapterScope?: Extract<WorkspacePgSyncScope, { type: 'chapter' }>
+  ): PersistedProjectState {
     const payload: PersistedProjectState = {
       projects: this.projects.map((project) => ({
         ...project,
@@ -5659,25 +5756,23 @@ export class ProjectsService implements OnModuleInit {
     }
 
     for (const [projectId, knowledge] of this.knowledgeStore.entries()) {
+      const staged = chapterScope?.projectId === projectId ? chapterScope.stagedChapter : undefined;
+      const draftEntries = Object.entries(knowledge.workbenchStructuredByChapter ?? {}).filter(
+        ([key]) =>
+          !staged || !chapterScope?.consumeWorkbenchDraft || key !== String(staged.chapterNo)
+      );
       payload.knowledge[projectId] = {
         outlineSummary: knowledge.outlineSummary,
-        chapters: knowledge.chapters.map((chapter) => ({
-          ...chapter,
-          updatedAt: chapter.updatedAt.toISOString(),
-          summaryUpdatedAt: chapter.summaryUpdatedAt
-            ? chapter.summaryUpdatedAt.toISOString()
-            : undefined,
-        })),
-        ...(knowledge.workbenchStructuredByChapter &&
-        Object.keys(knowledge.workbenchStructuredByChapter).length > 0
-          ? {
-              workbenchStructuredByChapter: Object.fromEntries(
-                Object.entries(knowledge.workbenchStructuredByChapter).map(([key, value]) => [
-                  String(key),
-                  value,
-                ])
-              ),
-            }
+        chapters: knowledge.chapters.map((saved) => {
+          const chapter = staged?.chapterNo === saved.chapterNo ? staged : saved;
+          return {
+            ...chapter,
+            updatedAt: chapter.updatedAt.toISOString(),
+            summaryUpdatedAt: chapter.summaryUpdatedAt?.toISOString(),
+          };
+        }),
+        ...(draftEntries.length > 0
+          ? { workbenchStructuredByChapter: Object.fromEntries(draftEntries) }
           : {}),
         indexVersion: knowledge.indexVersion,
         lastIndexedAt: knowledge.lastIndexedAt ? knowledge.lastIndexedAt.toISOString() : null,

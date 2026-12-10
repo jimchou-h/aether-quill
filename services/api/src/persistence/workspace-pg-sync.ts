@@ -37,6 +37,10 @@ export const WORKSPACE_PG_CHAPTER_TX_OPTIONS = {
 
 export const CHAPTER_CREATE_MANY_BATCH_SIZE = 40;
 
+export type SavedChapterText = { title: string; content: string };
+
+export class ChapterEditConflictError extends Error {}
+
 export async function createManyInBatches<T>(
   rows: T[],
   batchSize: number,
@@ -76,7 +80,8 @@ export async function upsertChapterInPostgres(
     outlineSummary?: string;
     indexVersion?: number;
     lastIndexedAt?: string | null;
-  }
+  },
+  expectedChapterText?: SavedChapterText
 ): Promise<void> {
   const row = buildChapterRow(projectId, chapter);
   await prisma.$transaction(async (tx) => {
@@ -100,22 +105,31 @@ export async function upsertChapterInPostgres(
         },
       });
     }
+    const update = {
+      title: row.title,
+      content: row.content,
+      summary: row.summary,
+      summarySource: row.summarySource,
+      summaryUpdatedAt: row.summaryUpdatedAt,
+      summaryContentVersion: row.summaryContentVersion,
+      structuredInfo: row.structuredInfo,
+      updatedAt: row.updatedAt,
+      isLocked: row.isLocked,
+    };
+    if (expectedChapterText) {
+      const { count } = await tx.chapter.updateMany({
+        where: { projectId, chapterNo: chapter.chapterNo, ...expectedChapterText },
+        data: update,
+      });
+      if (count !== 1) throw new ChapterEditConflictError('Saved chapter text changed');
+      return;
+    }
     await tx.chapter.upsert({
       where: {
         projectId_chapterNo: { projectId, chapterNo: chapter.chapterNo },
       },
       create: row,
-      update: {
-        title: row.title,
-        content: row.content,
-        summary: row.summary,
-        summarySource: row.summarySource,
-        summaryUpdatedAt: row.summaryUpdatedAt,
-        summaryContentVersion: row.summaryContentVersion,
-        structuredInfo: row.structuredInfo,
-        updatedAt: row.updatedAt,
-        isLocked: row.isLocked,
-      },
+      update,
     });
   }, WORKSPACE_PG_CHAPTER_TX_OPTIONS);
 }

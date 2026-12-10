@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import type { ChapterItem, ChapterStructuredInfo } from '../../services/api';
+import {
+  listChapterDrafts,
+  putChapterDraft,
+  deleteChapterDraft,
+  type ChapterDraftPointer,
+  type ChapterEditSubmission,
+  type ChapterLocalDraft,
+} from '../../services/chapterDraftStorage';
 import { isPersonaKeywordSupplement } from '../../utils/structured-matching';
 import { formatChapterTabTitle } from '../../utils/chapterTabLabel';
 import { chapterLockActionLabel } from '../../utils/chapterLock';
@@ -12,6 +20,7 @@ import {
 } from '../../utils/chapterSummaryForm';
 
 const props = defineProps<{
+  draftScope: string;
   chapters: ChapterItem[];
   loading: boolean;
   selectedChapterNo: number | null;
@@ -33,7 +42,7 @@ const emit = defineEmits<{
   generateRelationEvents: [chapterNo: number];
   writingOptimize: [chapter: ChapterItem];
   sceneWorkbench: [chapter: ChapterItem];
-  save: [payload: { chapterNo: number; title: string; content: string }];
+  save: [payload: ChapterEditSubmission];
   parseStructured: [chapterNo: number];
   delete: [chapterNo: number];
   toggleLock: [chapterNo: number];
@@ -74,6 +83,75 @@ function handleDelete() {
 const editingChapterNo = ref<number | null>(null);
 const editTitle = ref('');
 const editContent = ref('');
+const draft = ref<ChapterLocalDraft | null>(null);
+const drafts = ref<ChapterLocalDraft[]>([]);
+const draftNotice = ref('');
+const restoredFrom = ref<ChapterDraftPointer>();
+let draftRead = 0;
+
+async function refreshDrafts() {
+  const read = ++draftRead;
+  const { selectedChapterNo, draftScope } = props;
+  if (selectedChapterNo === null || !draftScope) return;
+  try {
+    const records = await listChapterDrafts(draftScope, selectedChapterNo);
+    if (read === draftRead) drafts.value = records;
+  } catch {
+    if (read === draftRead) draftNotice.value = '读取本地草稿失败';
+  }
+}
+
+async function discardDraft(item: ChapterLocalDraft) {
+  try {
+    await deleteChapterDraft(item.id, item.changedAt);
+    await refreshDrafts();
+  } catch {
+    draftNotice.value = '丢弃本地草稿失败';
+  }
+}
+
+function draftMatchesChapter(item: ChapterLocalDraft, chapter: ChapterItem) {
+  return item.basisTitle === chapter.title && item.basisContent === chapter.content;
+}
+
+function restoreDraft(item: ChapterLocalDraft) {
+  const chapter = selectedChapter.value;
+  if (!chapter || item.scope !== props.draftScope || chapter.chapterNo !== item.chapterNo) return;
+  startEdit(chapter);
+  restoredFrom.value = { id: item.id, changedAt: item.changedAt };
+  editTitle.value = item.title;
+  editContent.value = item.content;
+  draftNotice.value = '已恢复草稿';
+}
+
+watch(
+  [editTitle, editContent],
+  () => {
+    const current = draft.value;
+    if (!current?.scope || editingChapterNo.value === null) return;
+    const next = {
+      ...current,
+      title: editTitle.value,
+      content: editContent.value,
+      changedAt: Math.max(Date.now(), current.changedAt + 1),
+    };
+    draft.value = next;
+    const source = restoredFrom.value;
+    void putChapterDraft(next)
+      .then(async () => {
+        if (source) await deleteChapterDraft(source.id, source.changedAt);
+        if (draft.value?.id === next.id && draft.value.changedAt === next.changedAt) {
+          draftNotice.value = '已暂存';
+        }
+      })
+      .catch(() => {
+        if (draft.value?.id === next.id && draft.value.changedAt === next.changedAt) {
+          draftNotice.value = '本地草稿暂存失败，可继续编辑并手动保存';
+        }
+      });
+  },
+  { flush: 'sync' }
+);
 const localError = ref('');
 const showMoreActions = ref(false);
 
@@ -88,6 +166,7 @@ let summarySaveToken = 0;
 
 const searchQuery = ref('');
 const jumpToChapterNo = ref('');
+const jumpError = ref('');
 const chapterTabsRef = ref<HTMLElement | null>(null);
 
 const selectedChapter = computed(
@@ -164,17 +243,35 @@ function isBusy(chapterNo: number) {
 }
 
 function startEdit(chapter: ChapterItem) {
+  draft.value = null;
+  restoredFrom.value = undefined;
   editingChapterNo.value = chapter.chapterNo;
   editTitle.value = chapter.title;
   editContent.value = chapter.content;
+  draft.value = {
+    id: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    scope: props.draftScope,
+    chapterNo: chapter.chapterNo,
+    title: chapter.title,
+    content: chapter.content,
+    basisTitle: chapter.title,
+    basisContent: chapter.content,
+    basisContentHash: chapter.contentHash,
+    changedAt: Date.now(),
+  };
+  draftNotice.value = '';
   localError.value = '';
 }
 
 function cancelEdit() {
+  draft.value = null;
+  restoredFrom.value = undefined;
   editingChapterNo.value = null;
   editTitle.value = '';
   editContent.value = '';
   localError.value = '';
+  draftNotice.value = '';
+  void refreshDrafts();
 }
 
 function handleSave(chapterNo: number) {
@@ -191,7 +288,14 @@ function handleSave(chapterNo: number) {
   }
 
   localError.value = '';
-  emit('save', { chapterNo, title, content });
+  if (!draft.value || draft.value.chapterNo !== chapterNo) return;
+  emit('save', {
+    chapterNo,
+    title,
+    content,
+    draft: { ...draft.value },
+    restoredFrom: restoredFrom.value,
+  });
 }
 
 async function startEditSummary() {
@@ -279,16 +383,20 @@ watch(
 );
 
 function handleJumpToChapter() {
-  const chapterNo = parseInt(jumpToChapterNo.value, 10);
-  if (isNaN(chapterNo)) {
-    localError.value = '请输入有效的章节号';
+  const input = jumpToChapterNo.value.trim();
+  const chapterNo = Number(input);
+  if (
+    !/^[0-9]+$/.test(input) ||
+    !Number.isSafeInteger(chapterNo) ||
+    chapterNo < 1 ||
+    !props.chapters.some((chapter) => chapter.chapterNo === chapterNo)
+  ) {
+    jumpError.value = '请输入存在的整数章号';
     return;
   }
-  const maxChapterNo = props.chapters.length;
-  const validChapterNo = Math.max(1, Math.min(chapterNo, maxChapterNo));
+  jumpError.value = '';
   jumpToChapterNo.value = '';
-  localError.value = '';
-  emit('select', validChapterNo);
+  emit('select', chapterNo);
 }
 
 function scrollToSelectedChapter() {
@@ -302,17 +410,17 @@ function scrollToSelectedChapter() {
   });
 }
 
-function clearEditing() {
-  cancelEdit();
+function clearEditing(saved: ChapterDraftPointer) {
+  if (draft.value?.id === saved.id && draft.value.changedAt === saved.changedAt) cancelEdit();
 }
 
 /**
  * 6.1：当前编辑器里相对已保存正文的待提交改动。用于在打开文笔优化 / 智能精修前
  * 要求先保存或返回编辑器，避免用旧正文发起精修并静默丢弃未保存内容。
  */
-const pendingEdit = computed<{ chapterNo: number; title: string; content: string } | null>(() => {
+const pendingEdit = computed<ChapterEditSubmission | null>(() => {
   const chapterNo = editingChapterNo.value;
-  if (chapterNo === null) {
+  if (chapterNo === null || !draft.value) {
     return null;
   }
   const saved = props.chapters.find((chapter) => chapter.chapterNo === chapterNo);
@@ -322,7 +430,13 @@ const pendingEdit = computed<{ chapterNo: number; title: string; content: string
   if (editTitle.value === saved.title && editContent.value === saved.content) {
     return null;
   }
-  return { chapterNo, title: editTitle.value, content: editContent.value };
+  return {
+    chapterNo,
+    title: editTitle.value,
+    content: editContent.value,
+    draft: { ...draft.value },
+    restoredFrom: restoredFrom.value,
+  };
 });
 
 function getPendingEdit() {
@@ -353,15 +467,17 @@ onUnmounted(() => {
 });
 
 watch(
-  () => props.selectedChapterNo,
-  (nextChapterNo, previousChapterNo) => {
-    if (nextChapterNo !== previousChapterNo && editingChapterNo.value !== null) {
+  () => [props.selectedChapterNo, props.draftScope] as const,
+  ([nextChapterNo]) => {
+    drafts.value = [];
+    if (editingChapterNo.value !== null) {
       cancelEdit();
-    }
+    } else void refreshDrafts();
     if (nextChapterNo !== null) {
       scrollToSelectedChapter();
     }
-  }
+  },
+  { immediate: true }
 );
 
 watch(
@@ -398,14 +514,14 @@ defineExpose({ clearEditing, getPendingEdit });
           <div class="jump-box">
             <input
               v-model="jumpToChapterNo"
-              type="number"
+              type="text"
+              inputmode="numeric"
               class="jump-input"
               placeholder="章节号"
-              min="1"
-              :max="props.chapters.length"
               @keydown.enter="handleJumpToChapter"
             />
             <button class="jump-button" @click="handleJumpToChapter">跳转</button>
+            <span v-if="jumpError" role="alert">{{ jumpError }}</span>
           </div>
         </div>
 
@@ -460,6 +576,46 @@ defineExpose({ clearEditing, getPendingEdit });
       </p>
 
       <template v-else-if="selectedChapter">
+        <div
+          v-if="draftNotice || (drafts.length && editingChapterNo === null)"
+          class="chapter-local-drafts"
+        >
+          <p v-if="draftNotice" role="status">{{ draftNotice }}</p>
+          <template v-if="editingChapterNo === null">
+            <div v-for="item in drafts" :key="item.id" class="chapter-local-draft">
+              <p>
+                本地草稿 · {{ item.title }} ·
+                {{ formatTime(new Date(item.changedAt).toISOString()) }}
+              </p>
+              <template v-if="draftMatchesChapter(item, selectedChapter)">
+                <button class="secondary-button" type="button" @click="restoreDraft(item)">
+                  恢复草稿
+                </button>
+              </template>
+              <details v-else>
+                <summary>已保存章节有变化，查看两份正文</summary>
+                <p>已保存 · {{ selectedChapter.title }}</p>
+                <pre>{{ selectedChapter.content }}</pre>
+                <p>本地草稿 · {{ item.title }}</p>
+                <pre>{{ item.content }}</pre>
+                <button class="secondary-button" type="button" @click="restoreDraft(item)">
+                  以当前版本为基准恢复草稿
+                </button>
+              </details>
+              <button class="secondary-button" type="button" @click="discardDraft(item)">
+                丢弃草稿
+              </button>
+            </div>
+          </template>
+        </div>
+        <details
+          v-if="draft && !draftMatchesChapter(draft, selectedChapter)"
+          class="chapter-local-draft"
+        >
+          <summary>查看服务器已保存版本</summary>
+          <p>{{ selectedChapter.title }}</p>
+          <pre>{{ selectedChapter.content }}</pre>
+        </details>
         <header class="detail-toolbar">
           <div class="detail-heading">
             <div v-if="isEditing(selectedChapter.chapterNo)" class="detail-edit-heading">
@@ -1121,6 +1277,24 @@ defineExpose({ clearEditing, getPendingEdit });
 
 .detail-empty {
   margin-top: 0.5rem;
+}
+
+.chapter-local-drafts p {
+  margin: 0 0 0.5rem;
+}
+
+.chapter-local-draft {
+  margin: 0 0 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--aq-border);
+  border-radius: 0.5rem;
+}
+
+.chapter-local-draft pre {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .detail-toolbar {

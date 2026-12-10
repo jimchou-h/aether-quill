@@ -7,7 +7,7 @@
  */
 
 import axios, { AxiosInstance } from 'axios';
-import type { paths, components } from '@aether-quill/shared-types';
+import type { ChapterUpsertRequest, paths, components } from '@aether-quill/shared-types';
 import {
   resolveEffectiveStructuredMatchingText,
   resolveWorkbenchStructuredInfo,
@@ -130,7 +130,7 @@ export interface SseCallbacks {
     citations: CitationItem[],
     consistencyNotes: ConsistencyNote[],
     usedRelationEvents: UsedRelationEventItem[],
-    meta?: { finalText?: string; contentSafety?: ContentSafetyScanResult }
+    meta?: { finalText?: string; completed?: boolean; contentSafety?: ContentSafetyScanResult }
   ) => void;
   onError?: (error: string) => void;
   /** 采纳的讨论来源已有部分失效，提示作者来源变化 */
@@ -521,10 +521,7 @@ export const apiClient = {
     return this.unwrapPayload<KnowledgeItem>(response.data);
   },
 
-  async upsertChapter(
-    projectId: string,
-    payload: { chapterNo: number; title: string; content: string; createOnly?: boolean }
-  ) {
+  async upsertChapter(projectId: string, payload: ChapterUpsertRequest) {
     const response = await http.post(`/api/projects/${projectId}/knowledge/chapters`, payload);
     return this.unwrapPayload<ChapterUpsertResult>(response.data);
   },
@@ -1554,6 +1551,7 @@ export const apiClient = {
             consistencyNotes?: ConsistencyNote[];
             usedRelationEvents?: UsedRelationEventItem[];
             finalText?: string;
+            completed?: boolean;
             contentSafety?: ContentSafetyScanResult;
             taskKey?: string;
             stage?: string;
@@ -1603,6 +1601,7 @@ export const apiClient = {
                 data.usedRelationEvents || [],
                 {
                   finalText: data.finalText,
+                  completed: data.completed,
                   contentSafety: data.contentSafety,
                 }
               );

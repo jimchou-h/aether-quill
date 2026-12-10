@@ -73,6 +73,7 @@ function handleConfirm() {
     :z-index="zIndex"
     title="检索预览"
     :width="800"
+    wrap-class-name="retrieval-preview-modal"
     ok-text="确认并生成"
     cancel-text="取消"
     :confirm-loading="loading"
@@ -121,6 +122,25 @@ function handleConfirm() {
     </template>
   </a-modal>
 </template>
+
+<style>
+.retrieval-preview-modal .ant-modal {
+  top: 1rem;
+  padding-bottom: 1rem;
+}
+
+.retrieval-preview-modal .ant-modal-content {
+  max-height: calc(100dvh - 2rem);
+  display: flex;
+  flex-direction: column;
+}
+
+.retrieval-preview-modal .ant-modal-body {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+</style>
 
 <style scoped>
 .dialog-subtitle {

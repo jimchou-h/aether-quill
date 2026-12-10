@@ -3474,3 +3474,16 @@ export type $defs = Record<string, never>;
 export type operations = Record<string, never>;
 
 export * from './error-codes';
+/** Saved title and body fingerprint captured before manually editing a chapter. */
+export interface ChapterEditBasis {
+  title: string;
+  contentHash: string;
+}
+
+export interface ChapterUpsertRequest {
+  chapterNo: number;
+  title: string;
+  content: string;
+  createOnly?: boolean;
+  expectedEditBasis?: ChapterEditBasis;
+}

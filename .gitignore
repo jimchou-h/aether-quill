@@ -37,6 +37,7 @@ coverage/
 
 # Playwright
 apps/web/test-results/
+apps/web/test-results-pr/
 apps/web/playwright-report/
 apps/web/e2e-artifacts/
 apps/web/blob-report/

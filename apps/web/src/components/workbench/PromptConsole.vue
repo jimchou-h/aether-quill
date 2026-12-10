@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch, withDefaults } from 'vue';
+import { computed, ref, watch, withDefaults } from 'vue';
+import { useAuthStore } from '../../stores/auth';
+import { workbenchForms } from '../../utils/workbenchSession';
 import {
   apiClient,
   type ChapterItem,
@@ -72,6 +74,40 @@ const loadingEvents = ref(false);
 const eventError = ref('');
 const parsingStructured = ref(false);
 const structuredParseError = ref('');
+const auth = useAuthStore();
+const scope = computed(() => JSON.stringify([auth.user?.userId ?? '', props.projectId]));
+let restoring = false;
+let restored = false;
+watch(
+  [
+    chapterNo,
+    goal,
+    pov,
+    mustIncludeText,
+    avoidText,
+    targetWords,
+    unlimitedWords,
+    customCharacter,
+    appearingCharacters,
+    selectedEventIds,
+  ],
+  () => {
+    if (restoring || !auth.user?.userId || !props.projectId) return;
+    workbenchForms.set(scope.value, {
+      chapterNo: chapterNo.value,
+      goal: goal.value,
+      pov: pov.value,
+      mustIncludeText: mustIncludeText.value,
+      avoidText: avoidText.value,
+      targetWords: targetWords.value,
+      unlimitedWords: unlimitedWords.value,
+      customCharacter: customCharacter.value,
+      appearingCharacters: [...appearingCharacters.value],
+      selectedEventIds: [...selectedEventIds.value],
+    });
+  },
+  { flush: 'sync' }
+);
 
 const availableCharacters = computed(() => [...new Set(props.personaNames.filter(Boolean))]);
 
@@ -150,7 +186,6 @@ function parseMultiLine(text: string): string[] {
 function toggleCharacter(name: string) {
   if (appearingCharacters.value.includes(name)) {
     appearingCharacters.value = appearingCharacters.value.filter((item) => item !== name);
-    applyRecommendedEvents();
     return;
   }
   appearingCharacters.value = [...appearingCharacters.value, name];
@@ -180,19 +215,27 @@ function toggleEvent(eventId: string) {
 }
 
 async function loadRelationEvents() {
-  if (!props.projectId) return;
+  if (!props.projectId || !auth.user?.userId) return;
+  const requestedScope = scope.value;
   loadingEvents.value = true;
   eventError.value = '';
   try {
-    relationEvents.value = await apiClient.getRelationEvents(props.projectId);
-    selectedEventIds.value = selectedEventIds.value.filter((eventId) =>
-      relationEvents.value.some((event) => event.id === eventId)
-    );
-    applyRecommendedEvents();
+    const events = await apiClient.getRelationEvents(props.projectId);
+    if (requestedScope !== scope.value) return;
+    relationEvents.value = events;
+    const validIds = new Set(events.map((event) => event.id));
+    const validSelection = selectedEventIds.value.filter((eventId) => validIds.has(eventId));
+    if (validSelection.length !== selectedEventIds.value.length) {
+      selectedEventIds.value = validSelection;
+      eventError.value = '部分已选关系事件无法继续使用';
+    }
+    if (!restored && appearingCharacters.value.length) applyRecommendedEvents();
   } catch (error) {
-    eventError.value = error instanceof Error ? error.message : '加载关系事件失败';
+    if (requestedScope === scope.value) {
+      eventError.value = error instanceof Error ? error.message : '加载关系事件失败';
+    }
   } finally {
-    loadingEvents.value = false;
+    if (requestedScope === scope.value) loadingEvents.value = false;
   }
 }
 
@@ -244,7 +287,7 @@ async function handleParseStructured() {
   }
 }
 
-function resetForm() {
+function resetFields() {
   applySuggestedChapterNo();
   goal.value = '';
   pov.value = '第三人称有限视角';
@@ -257,27 +300,54 @@ function resetForm() {
   selectedEventIds.value = [];
 }
 
-watch(
-  () => [props.projectId, appearingCharacters.value.join('|')] as const,
-  () => {
-    void loadRelationEvents();
-  }
-);
+function resetForm() {
+  restoring = true;
+  resetFields();
+  workbenchForms.delete(scope.value);
+  restored = false;
+  restoring = false;
+}
 
 watch(chapterNo, () => {
   structuredParseError.value = '';
 });
 
 watch(
-  () => props.projectId,
-  () => {
-    applySuggestedChapterNo();
-  }
+  scope,
+  (key) => {
+    restoring = true;
+    resetFields();
+    const saved = workbenchForms.get(key);
+    restored = Boolean(saved);
+    if (saved) {
+      chapterNo.value = saved.chapterNo;
+      goal.value = saved.goal;
+      pov.value = saved.pov;
+      mustIncludeText.value = saved.mustIncludeText;
+      avoidText.value = saved.avoidText;
+      targetWords.value = saved.targetWords;
+      unlimitedWords.value = saved.unlimitedWords;
+      customCharacter.value = saved.customCharacter;
+      appearingCharacters.value = [...saved.appearingCharacters];
+      selectedEventIds.value = [...saved.selectedEventIds];
+    }
+    restoring = false;
+    relationEvents.value = [];
+    loadingEvents.value = false;
+    eventError.value = '';
+    void loadRelationEvents();
+  },
+  { immediate: true, flush: 'sync' }
 );
 
-onMounted(() => {
-  applySuggestedChapterNo();
-  void loadRelationEvents();
+watch(suggestedChapterNo, (next, previous) => {
+  if (!restored && chapterNo.value === previous) {
+    restoring = true;
+    chapterNo.value = next;
+    restoring = false;
+    const saved = workbenchForms.get(scope.value);
+    if (saved?.chapterNo === previous) saved.chapterNo = next;
+  }
 });
 
 defineExpose({ resetForm });

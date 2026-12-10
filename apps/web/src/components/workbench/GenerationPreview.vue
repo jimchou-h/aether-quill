@@ -61,6 +61,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
+  'update:draftText': [value: string];
   accept: [];
   regenerate: [];
   interrupt: [];
@@ -111,7 +112,15 @@ function phaseStatus(phase: GenerationPhase): 'done' | 'active' | 'pending' {
       </ol>
     </div>
 
-    <div v-if="draftText" class="draft-section markdown-pane">
+    <textarea
+      v-if="isDone"
+      class="draft-output draft-editor"
+      aria-label="编辑正文草稿"
+      :value="draftText"
+      :disabled="isAccepting"
+      @input="emit('update:draftText', ($event.target as HTMLTextAreaElement).value)"
+    />
+    <div v-else-if="draftText" class="draft-section markdown-pane">
       <MarkdownContent :source="draftText" :throttle-ms="isStreaming ? 200 : 0" />
     </div>
 
@@ -294,6 +303,11 @@ function phaseStatus(phase: GenerationPhase): 'done' | 'active' | 'pending' {
   min-height: 340px;
   max-height: min(58vh, 640px);
   overflow-y: auto;
+}
+
+.draft-editor {
+  width: 100%;
+  resize: vertical;
 }
 
 .generation-preview--embedded .draft-output {

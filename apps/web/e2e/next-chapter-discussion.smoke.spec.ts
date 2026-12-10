@@ -12,6 +12,60 @@ const ANSWER = [
   '这里可以留一个小悬念。读者知道他在保护某个人，暂时只看见他改了决定。等对方追出门，再决定这件事要不要揭开。',
 ].join('\n\n');
 
+test('讨论大纲采纳后进入指定章节的工作台', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('token', 'adopt-fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'adopt-author', name: '作者' } } })
+  );
+  await page.route(`**/api/projects/${PROJECT_ID}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '采纳测试' },
+          knowledge: { chapters: [], outlineSummary: '' },
+          settings: {},
+          personas: [],
+        },
+      },
+    })
+  );
+  await page.route(`${DISCUSSION_URL}/target`, (route) =>
+    route.fulfill({ json: { code: 0, data: { targetChapterNo: 120 } } })
+  );
+  await page.route(`${DISCUSSION_URL}/persona-cards`, (route) =>
+    route.fulfill({ json: { code: 0, data: { cards: [] } } })
+  );
+  await page.route(`${DISCUSSION_URL}/stream`, (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: {"event":"content","data":"从城门写起。"}\n\ndata: {"event":"end","completed":true}\n\n',
+    })
+  );
+  await page.route(`${DISCUSSION_URL}/outline`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: { outlineText: '周鸣在城门作出决定。', goal: '推进故事', evidenceRefs: [] },
+      },
+    })
+  );
+  await page.route(`${DISCUSSION_URL}/adopt`, (route) =>
+    route.fulfill({ json: { code: 0, data: { outlineId: 'outline-120', evidenceRefs: [] } } })
+  );
+  await page.goto(`/projects/${PROJECT_ID}/workbench`);
+  await page.getByTestId('discussion-open').click();
+  await page.getByTestId('discussion-input').fill('下一章怎么写？');
+  await page.getByTestId('discussion-send').click();
+  await page.getByTestId('discussion-organize').click();
+  await expect(page.getByTestId('discussion-outline-input')).toHaveValue('周鸣在城门作出决定。');
+  await page.getByTestId('discussion-adopt').click();
+  await expect(page.getByRole('dialog', { name: /讨论下一章/ })).toHaveCount(0);
+  await expect(page.getByText('第 120 章大纲已进入工作台，请确认后再生成正文')).toBeVisible();
+  await expect(page.locator('.outline-textarea')).toHaveValue('周鸣在城门作出决定。');
+});
+
 test.use({ viewport: { width: 1280, height: 720 } });
 
 test('等待思考时显示状态，同批回复和结束帧也逐步呈现 Markdown', async ({ page }) => {
