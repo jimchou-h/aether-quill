@@ -2840,6 +2840,7 @@ export type ChapterOptimizeWorkbenchProfile = 'sex' | 'prose';
 export type ChapterOptimizeWorkbenchDraftMode = 'direct' | 'from-plan';
 
 export interface ChapterOptimizeWorkbenchDraftRequest {
+  operationId?: string;
   instruction: string;
   profile: ChapterOptimizeWorkbenchProfile;
   mode?: ChapterOptimizeWorkbenchDraftMode;
@@ -2852,6 +2853,7 @@ export interface ChapterOptimizeWorkbenchDraftRequest {
 }
 
 export interface ChapterOptimizeWorkbenchPlanRequest {
+  operationId?: string;
   instruction: string;
   profile?: ChapterOptimizeWorkbenchProfile;
   startOffset: number;
@@ -2862,6 +2864,7 @@ export interface ChapterOptimizeWorkbenchPlanRequest {
 }
 
 export interface ChapterOptimizeWorkbenchReviewRequest {
+  operationId?: string;
   profile: ChapterOptimizeWorkbenchProfile;
   rangeText: string;
   instruction?: string;
@@ -2869,6 +2872,7 @@ export interface ChapterOptimizeWorkbenchReviewRequest {
 }
 
 export interface ChapterOptimizeWorkbenchFixSpanRequest {
+  operationId?: string;
   spanText: string;
   instruction: string;
   profile: ChapterOptimizeWorkbenchProfile;

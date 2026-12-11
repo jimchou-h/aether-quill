@@ -2723,6 +2723,10 @@ components:
         - baseUpdatedAt
         - sourceText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -2786,6 +2790,10 @@ components:
         - baseUpdatedAt
         - sourceText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -2832,6 +2840,10 @@ components:
         - profile
         - rangeText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -3100,6 +3112,10 @@ components:
         - instruction
         - profile
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         spanText:
           type: string
           minLength: 1

@@ -642,6 +642,7 @@ export class ProjectsController {
       baseUpdatedAt?: string;
       sourceText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -683,7 +684,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '按场创编方案生成失败';
@@ -707,6 +709,7 @@ export class ProjectsController {
       baseUpdatedAt?: string;
       sourceText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
       mode?: string;
       planText?: string;
     },
@@ -763,7 +766,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '按场成稿生成失败';
@@ -784,6 +788,7 @@ export class ProjectsController {
       profile?: string;
       rangeText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest
   ) {
@@ -862,6 +867,7 @@ export class ProjectsController {
       beforeContext?: string;
       afterContext?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -903,7 +909,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '点句修复失败';

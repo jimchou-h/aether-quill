@@ -661,6 +661,17 @@ function guideEvidenceKey(evidence: WritingStyleGuideEvidence): string {
   ].join('|');
 }
 
+function resolveSceneOperationId(value?: string): string {
+  if (value === undefined) return randomUUID();
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+  ) {
+    throw new BadRequestException('operationId 必须是 UUID');
+  }
+  return value.toLowerCase();
+}
+
 @Injectable()
 export class ProjectsService implements OnModuleInit {
   private segmentReviews?: Map<
@@ -5166,6 +5177,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     payload: {
+      operationId?: string;
       instruction?: string;
       profile?: string;
       startOffset?: number;
@@ -5181,7 +5193,8 @@ export class ProjectsService implements OnModuleInit {
       onContent: (text: string) => void;
       onEnd: (event: { traceId: string; planText: string }) => void;
       onError: (message: string) => void;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<void> {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -5189,6 +5202,7 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
+    const operationId = resolveSceneOperationId(payload.operationId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
     const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
@@ -5218,6 +5232,10 @@ export class ProjectsService implements OnModuleInit {
     let reportedError = false;
     const result = await this.streamOrchestratorPlanGeneration({
       projectId,
+      operationId,
+      operationType: 'scene-draft',
+      phase: 'scene-plan',
+      signal,
       userPrompt: buildWorkbenchPlanUserPrompt({
         chapterNo: normalizedChapterNo,
         title: chapter.title,
@@ -5262,6 +5280,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     payload: {
+      operationId?: string;
       instruction?: string;
       profile?: string;
       startOffset?: number;
@@ -5290,7 +5309,8 @@ export class ProjectsService implements OnModuleInit {
       onContent: (text: string) => void;
       onEnd: (event: { traceId: string; finalDraftText?: string }) => void;
       onError: (message: string) => void;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<void> {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -5298,6 +5318,7 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
+    const operationId = resolveSceneOperationId(payload.operationId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
     const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
@@ -5345,6 +5366,7 @@ export class ProjectsService implements OnModuleInit {
     let accumulated = '';
 
     for (let index = 0; index < windows.length; index += 1) {
+      if (signal?.aborted) return;
       const window = windows[index]!;
       const beforeContext =
         index === 0 ? request.beforeContext : accumulated.slice(-WORKBENCH_RANGE_CONTEXT_CHARS);
@@ -5381,6 +5403,10 @@ export class ProjectsService implements OnModuleInit {
           });
       const draftResult = await this.generateOptimizeDraftSegment({
         projectId,
+        operationId,
+        operationType: 'scene-draft',
+        phase: 'scene-draft',
+        signal,
         prompt: userPrompt,
         chapterNo: normalizedChapterNo,
         chapterTitle: chapter.title,
@@ -5427,6 +5453,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     payload: {
+      operationId?: string;
       instruction?: string;
       profile?: string;
       rangeText?: string;
@@ -5440,6 +5467,7 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
+    const operationId = resolveSceneOperationId(payload.operationId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
     const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
@@ -5463,6 +5491,9 @@ export class ProjectsService implements OnModuleInit {
     try {
       const raw = await this.callOrchestratorGeneratePlainText({
         projectId,
+        operationId,
+        operationType: 'scene-draft',
+        phase: 'scene-review',
         prompt: buildWorkbenchReviewUserPrompt({
           chapterNo: normalizedChapterNo,
           title: chapter.title,
@@ -5756,6 +5787,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     payload: {
+      operationId?: string;
       spanText?: string;
       instruction?: string;
       profile?: string;
@@ -5770,7 +5802,8 @@ export class ProjectsService implements OnModuleInit {
       onContent: (text: string) => void;
       onEnd: (event: { traceId: string; finalDraftText?: string }) => void;
       onError: (message: string) => void;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<void> {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -5778,6 +5811,7 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
+    const operationId = resolveSceneOperationId(payload.operationId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
     const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
@@ -5807,6 +5841,10 @@ export class ProjectsService implements OnModuleInit {
       (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160);
     const draftResult = await this.generateOptimizeDraftSegment({
       projectId,
+      operationId,
+      operationType: 'scene-draft',
+      phase: 'scene-fix-span',
+      signal,
       prompt: buildWorkbenchFixSpanUserPrompt(request),
       chapterNo: normalizedChapterNo,
       chapterTitle: chapter.title,
@@ -7893,6 +7931,7 @@ export class ProjectsService implements OnModuleInit {
 
   private async callOrchestratorGeneratePlainText(input: {
     projectId: string;
+    operationType?: string;
     operationId?: string;
     phase?: string;
     prompt: string;
@@ -7913,6 +7952,7 @@ export class ProjectsService implements OnModuleInit {
    */
   private async callOrchestratorGeneratePlainTextDetailed(input: {
     projectId: string;
+    operationType?: string;
     operationId?: string;
     phase?: string;
     prompt: string;
@@ -7935,6 +7975,7 @@ export class ProjectsService implements OnModuleInit {
       {
         projectId: input.projectId,
         operationId: input.operationId,
+        operationType: input.operationType,
         phase: input.phase,
         prompt: input.prompt,
         useSSE: true,
@@ -7964,6 +8005,10 @@ export class ProjectsService implements OnModuleInit {
 
   private async streamOrchestratorPlanGeneration(input: {
     projectId: string;
+    operationType?: string;
+    signal?: AbortSignal;
+    operationId?: string;
+    phase?: string;
     userPrompt: string;
     chapterNo: number;
     planId: string;
@@ -7991,6 +8036,9 @@ export class ProjectsService implements OnModuleInit {
         `${this.getRagOrchestratorUrl()}/api/generate`,
         {
           projectId: input.projectId,
+          operationId: input.operationId,
+          operationType: input.operationType,
+          phase: input.phase,
           prompt: input.userPrompt,
           useSSE: true,
           templateKey: input.templateKey ?? CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
@@ -8010,7 +8058,7 @@ export class ProjectsService implements OnModuleInit {
               : {}),
           },
         },
-        { responseType: 'stream' }
+        { responseType: 'stream', ...(input.signal ? { signal: input.signal } : {}) }
       );
     } catch (error) {
       const message = await resolveUpstreamFailureMessage(error, '调用优化方案生成失败');
@@ -8108,6 +8156,9 @@ export class ProjectsService implements OnModuleInit {
 
   private async generateOptimizeDraftSegment(input: {
     projectId: string;
+    operationType?: string;
+    signal?: AbortSignal;
+    phase?: string;
     operationId?: string;
     onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
     prompt: string;
@@ -8143,7 +8194,8 @@ export class ProjectsService implements OnModuleInit {
         {
           projectId: input.projectId,
           operationId: input.operationId,
-          phase: 'draft',
+          phase: input.phase ?? 'draft',
+          operationType: input.operationType,
           prompt: input.prompt,
           useSSE: true,
           templateKey: input.templateKey ?? CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
@@ -8173,7 +8225,7 @@ export class ProjectsService implements OnModuleInit {
               : {}),
           },
         },
-        { responseType: 'stream', timeout: 0 }
+        { responseType: 'stream', timeout: 0, ...(input.signal ? { signal: input.signal } : {}) }
       );
     } catch (error) {
       return {
