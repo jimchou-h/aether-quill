@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createWriteStream } from 'node:fs';
 import { expect, request, test } from '@playwright/test';
 import {
   createRefinementFixture,
@@ -83,6 +83,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
   });
   const fixture = await createRefinementFixture();
   let apiProcess: ChildProcess | undefined;
+  let api2Ready = false;
   const temp = await mkdtemp(path.join(tmpdir(), 'aq-review-api2-'));
   const second = await request.newContext({
     baseURL: api2,
@@ -144,33 +145,30 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       .click();
     await expect(dialog.locator('textarea').last()).toHaveValue(/作者可核对/);
     const apiRoot = path.resolve(import.meta.dirname, '../../../services/api');
-    const moduleUrl = pathToFileURL(path.join(apiRoot, 'src/app.module.ts')).href;
-    const interceptorUrl = pathToFileURL(
-      path.join(apiRoot, 'src/interceptors/response.interceptor.ts')
-    ).href;
-    const filterUrl = pathToFileURL(
-      path.join(apiRoot, 'src/filters/http-exception.filter.ts')
-    ).href;
     const apiPort = Number(new URL(api2).port);
     if (!Number.isInteger(apiPort) || apiPort < 1 || new URL(api2).hostname !== '127.0.0.1')
       throw new Error('第二 API 必须是隔离本地端口');
-    const bootstrap = `(async()=>{process.chdir(${JSON.stringify(temp)});const {NestFactory}=await import('@nestjs/core');const {AppModule}=await import(${JSON.stringify(moduleUrl)});const {ResponseInterceptor}=await import(${JSON.stringify(interceptorUrl)});const {HttpExceptionFilter}=await import(${JSON.stringify(filterUrl)});const app=await NestFactory.create(AppModule);app.useBodyParser('json',{limit:'25mb'});app.useGlobalInterceptors(new ResponseInterceptor());app.useGlobalFilters(new HttpExceptionFilter());await app.listen(${apiPort},'127.0.0.1');})().catch(e=>{console.error(e);process.exit(1)});`;
-    apiProcess = spawn(process.execPath, ['--import', 'tsx', '--eval', bootstrap], {
+    const bootstrap = `process.chdir(${JSON.stringify(temp)});const {NestFactory}=require('@nestjs/core');const {AppModule}=require('./dist/app.module');const {ResponseInterceptor}=require('./dist/interceptors/response.interceptor');const {HttpExceptionFilter}=require('./dist/filters/http-exception.filter');void (async()=>{const app=await NestFactory.create(AppModule,{logger:['error','warn']});app.enableCors();app.useBodyParser('json',{limit:'25mb'});app.useGlobalInterceptors(new ResponseInterceptor());app.useGlobalFilters(new HttpExceptionFilter());await app.listen(${apiPort},'127.0.0.1');})().catch(e=>{console.error(e);process.exitCode=1});`;
+    const logPath = path.join(temp, 'api2-stderr.log');
+    const log = createWriteStream(logPath);
+    apiProcess = spawn(process.execPath, ['--eval', bootstrap], {
       cwd: apiRoot,
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: {
         ...process.env,
         DATABASE_URL: database,
         RAG_ORCHESTRATOR_URL: `http://127.0.0.1:${port}`,
-        TSX_TSCONFIG_PATH: path.join(apiRoot, 'tsconfig.json'),
       },
     });
+    apiProcess.stderr?.pipe(log);
     await expect
       .poll(
         async () => {
+          if (apiProcess?.exitCode !== null)
+            throw new Error(`隔离 API2 启动失败，日志: ${logPath}`);
           try {
-            return (await second.get('/health')).ok();
+            return (await second.get('/')).ok();
           } catch {
             return false;
           }
@@ -178,6 +176,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
         { timeout: 30000 }
       )
       .toBe(true);
+    api2Ready = true;
     const restored = unwrap<Session>(await (await second.get(endpoint)).json());
     expect(restored.id).toBe(first.id);
     expect(restored.pending).toBe(first.pending);
@@ -240,7 +239,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       apiProcess.kill();
       await new Promise<void>((resolve) => apiProcess!.once('exit', () => resolve()));
     }
-    await rm(temp, { recursive: true, force: true });
+    if (api2Ready) await rm(temp, { recursive: true, force: true });
     await deleteRefinementFixture(fixture);
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
