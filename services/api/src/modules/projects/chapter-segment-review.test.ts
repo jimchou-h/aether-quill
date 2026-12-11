@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Readable } from 'node:stream';
 import axios from 'axios';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileReviewSessionRepository } from './chapter-review-session.repository';
 import { ChapterSegmentReview } from './chapter-segment-review';
 import { ProjectsService } from './projects.service';
 import { ContinuityStateStore } from './direct-rewrite-continuity-state';
+import { hashChapterContent } from './chapter-content-hash.util';
 
 test('逐段改写等待确认后才生成下一段，并使用确认正文', async () => {
   const calls: Array<{ original: string; previousDraft?: string; index: number }> = [];
@@ -282,6 +283,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
     const service = Object.create(ProjectsService.prototype) as ProjectsService;
     Object.assign(service, {
       reviewRepository: new FileReviewSessionRepository(join(dir, 'review.json')),
+      storagePath: join(dir, 'workspace.json'),
       checkAccess: () => undefined,
       getProjectOrThrow: () => ({}),
       ensureProjectState: () => undefined,
@@ -316,11 +318,29 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       applyChapterOptimization: async (
         _project: string,
         _number: number,
-        payload: { draftText: string }
+        payload: { draftText: string },
+        _user: string,
+        hooks: {
+          onPrepared: (prepared: { contentHash: string; updatedAt: string }) => Promise<void>;
+          onCommitted: () => void;
+        }
       ) => {
         applies++;
+        await hooks.onPrepared({
+          contentHash: hashChapterContent(payload.draftText),
+          updatedAt: new Date('2026-01-02').toISOString(),
+        });
         chapter.content = payload.draftText;
         chapter.updatedAt = new Date('2026-01-02');
+        await writeFile(
+          join(dir, 'workspace.json'),
+          JSON.stringify({
+            knowledge: {
+              p: { chapters: [{ ...chapter, updatedAt: chapter.updatedAt.toISOString() }] },
+            },
+          })
+        );
+        hooks.onCommitted();
         return { chapter };
       },
     });
@@ -656,6 +676,196 @@ test('下一段失败后重启保留作者编辑和纠偏，显式恢复才重�
     assert.equal(second.pending, '周衡收好钥匙');
     assert.match(prompts[2]!, /holder=周衡/);
     assert.equal(calls, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('正式正文已落盘后人物同步失败，应用仍可按安全处理后的持久内容恢复', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aq-segment-apply-'));
+  const file = join(dir, 'workspace.json');
+  const repo = new FileReviewSessionRepository<Record<string, unknown>, Record<string, unknown>>(
+    join(dir, 'review.json')
+  );
+  const original = '原章节正文';
+  const updatedAt = new Date('2026-01-01T00:00:00Z');
+  const chapter = {
+    chapterNo: 1,
+    title: '章',
+    content: original,
+    summary: '',
+    updatedAt,
+    isLocked: false,
+  };
+  const session = {
+    id: 's',
+    segments: ['一', '二'],
+    confirmed: ['草稿一', '草稿二'],
+    pending: '',
+    segmentTotal: 2,
+    changes: [],
+    stateKnown: true,
+    inheritedState: '',
+    timelineOptions: [],
+    busy: false,
+    confirmedChanges: [[], []],
+    confirmedUnknown: [false, false],
+  };
+  const now = updatedAt.toISOString();
+  await repo.create({
+    id: 's',
+    projectId: 'p',
+    chapterNo: 1,
+    userId: 'u',
+    revision: 0,
+    status: 'waiting',
+    baseUpdatedAt: now,
+    baseContentHash: hashChapterContent(original),
+    operationId: 'op',
+    snapshot: {},
+    checkpoint: { session },
+    createdAt: now,
+    updatedAt: now,
+  });
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  Object.assign(service, {
+    reviewRepository: repo,
+    storagePath: file,
+    checkAccess: () => undefined,
+    getProjectOrThrow: () => ({}),
+    ensureProjectState: () => undefined,
+    knowledgeStore: new Map([['p', { chapters: [chapter], indexVersion: 0 }]]),
+    settingsStore: new Map([['p', { updatePersonaOnSave: true }]]),
+    runContentSafetyForText: async () => ({ blocked: false, text: '安全处理后的正文' }),
+    bindLegacyPersonaSnapshots: () => false,
+    relinkRelationEventsForProject: () => undefined,
+    persistStateAndAwaitPgSync: async (scope: { type: string; stagedChapter?: typeof chapter }) => {
+      if (scope.type === 'chapter')
+        await writeFile(
+          file,
+          JSON.stringify({
+            knowledge: {
+              p: {
+                chapters: [
+                  {
+                    ...scope.stagedChapter,
+                    updatedAt: scope.stagedChapter!.updatedAt.toISOString(),
+                  },
+                ],
+              },
+            },
+          })
+        );
+    },
+    syncPersonaGraphFromChapter: async () => {
+      throw new Error('人物同步失败');
+    },
+  });
+  try {
+    const result = await service.applySegmentReview('p', 1, 's', 0, 'apply', 'u');
+    assert.equal(result.status, 'applied');
+    assert.equal(result.chapter.content, '安全处理后的正文');
+    assert.ok('postprocessWarning' in result);
+    assert.equal(result.postprocessWarning, '正文已应用，但后处理未完成');
+    const replay = await service.applySegmentReview('p', 1, 's', 0, 'apply', 'u');
+    assert.equal(replay.status, 'applied');
+    assert.equal(replay.chapter.content, '安全处理后的正文');
+    assert.ok('postprocessWarning' in replay);
+    assert.equal(replay.postprocessWarning, '正文已应用，但后处理未完成');
+    chapter.content = original;
+    chapter.updatedAt = updatedAt;
+    const secondSession = { ...session, id: 's2' };
+    await repo.create({
+      id: 's2',
+      projectId: 'p',
+      chapterNo: 1,
+      userId: 'u',
+      revision: 0,
+      status: 'waiting',
+      baseUpdatedAt: now,
+      baseContentHash: hashChapterContent(original),
+      operationId: 'op',
+      snapshot: {},
+      checkpoint: { session: secondSession },
+      createdAt: now,
+      updatedAt: now,
+    });
+    let failApplied = true;
+    Object.assign(service, {
+      reviewRepository: {
+        create: repo.create.bind(repo),
+        get: repo.get.bind(repo),
+        findLatest: repo.findLatest.bind(repo),
+        save: async (...args: Parameters<typeof repo.save>) => {
+          if (args[2].status === 'applied' && failApplied) {
+            failApplied = false;
+            throw new Error('会话写入失败');
+          }
+          return repo.save(...args);
+        },
+      },
+    });
+    await assert.rejects(service.applySegmentReview('p', 1, 's2', 0, 'apply2', 'u'));
+    const durable = await readFile(file, 'utf8');
+    chapter.content = '仅内存变化';
+    await writeFile(
+      file,
+      JSON.stringify({
+        knowledge: {
+          p: { chapters: [{ ...chapter, updatedAt: chapter.updatedAt.toISOString() }] },
+        },
+      })
+    );
+    await assert.rejects(service.applySegmentReview('p', 1, 's2', 0, 'apply2', 'u'));
+    await writeFile(file, durable);
+    const recovered = await service.applySegmentReview('p', 1, 's2', 0, 'apply2', 'u');
+    assert.equal(recovered.status, 'applied');
+    assert.equal(recovered.chapter.content, '安全处理后的正文');
+    chapter.content = original;
+    chapter.updatedAt = updatedAt;
+    await assert.rejects(
+      service.applyChapterOptimization(
+        'p',
+        1,
+        { draftText: '普通改写', expectedChapterUpdatedAt: now },
+        'u'
+      ),
+      /人物同步失败/
+    );
+    chapter.content = original;
+    chapter.updatedAt = updatedAt;
+    await writeFile(
+      file,
+      JSON.stringify({ knowledge: { p: { chapters: [{ ...chapter, updatedAt: now }] } } })
+    );
+    await repo.create({
+      id: 's3',
+      projectId: 'p',
+      chapterNo: 1,
+      userId: 'u',
+      revision: 0,
+      status: 'waiting',
+      baseUpdatedAt: now,
+      baseContentHash: hashChapterContent(original),
+      operationId: 'op',
+      snapshot: {},
+      checkpoint: { session: { ...session, id: 's3' } },
+      createdAt: now,
+      updatedAt: now,
+    });
+    Object.assign(service, {
+      persistStateAndAwaitPgSync: async () => {
+        throw new Error('章节写入失败');
+      },
+    });
+    await assert.rejects(
+      service.applySegmentReview('p', 1, 's3', 0, 'apply3', 'u'),
+      /章节写入失败/
+    );
+    assert.equal(
+      (await repo.get({ id: 's3', projectId: 'p', chapterNo: 1, userId: 'u' }))?.status,
+      'waiting'
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

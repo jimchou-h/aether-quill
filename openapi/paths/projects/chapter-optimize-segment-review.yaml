@@ -69,7 +69,18 @@ post:
                   timeline: { type: string }
   responses:
     '200':
-      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies
+      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies. An applied result may include postprocessWarning when chapter persistence succeeded but a later operation failed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      postprocessWarning: { type: string }
     '400':
       description: Invalid request or chapter does not require segmentation
     '409':

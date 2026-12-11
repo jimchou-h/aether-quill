@@ -716,6 +716,8 @@ interface PersistedSegmentReviewCheckpoint {
   cancelRevision?: number;
   retryId?: string;
   retryRevision?: number;
+  applyPrepared?: { contentHash: string; updatedAt: string };
+  postprocessWarning?: string;
   requestHash?: string;
 }
 
@@ -1325,15 +1327,33 @@ export class ProjectsService implements OnModuleInit {
     const sameAttempt =
       record.checkpoint.attemptId === clientRequestId &&
       record.checkpoint.activeRevision === revision;
-    if (record.status === 'applied' && sameAttempt) return { ...this.reviewView(record), chapter };
-    if (
-      record.status === 'generating' &&
-      sameAttempt &&
-      hashChapterContent(chapter.content) === hashChapterContent(target)
-    ) {
-      const recovered = await repository.save(key, record.revision, { status: 'applied' });
-      if (!recovered) throw new ConflictException('会话已变更');
-      return { ...this.reviewView(recovered), chapter };
+    if (record.status === 'applied' && sameAttempt)
+      return {
+        ...this.reviewView(record),
+        chapter,
+        ...(record.checkpoint.postprocessWarning
+          ? { postprocessWarning: record.checkpoint.postprocessWarning }
+          : {}),
+      };
+    if (record.status === 'generating' && sameAttempt && record.checkpoint.applyPrepared) {
+      const durable = await this.segmentApplyDurableChapter(
+        projectId,
+        normalizedChapterNo,
+        record.checkpoint.applyPrepared
+      );
+      if (durable) {
+        const postprocessWarning = '正文已应用，后处理状态未知，请核对';
+        const recovered = await repository.save(key, record.revision, {
+          status: 'applied',
+          checkpoint: { ...record.checkpoint, postprocessWarning },
+        });
+        if (!recovered) throw new ConflictException('会话已变更');
+        return {
+          ...this.reviewView(recovered),
+          chapter: { ...chapter, ...durable },
+          postprocessWarning,
+        };
+      }
     }
     if (record.status !== 'waiting' || record.revision !== revision)
       throw new ConflictException('会话已变更');
@@ -1352,6 +1372,10 @@ export class ProjectsService implements OnModuleInit {
       },
     });
     if (!claimed) throw new ConflictException('会话已变更');
+    let claimRevision = claimed.revision;
+    let claimCheckpoint = claimed.checkpoint;
+    let committed = false;
+    let preparedApply: { contentHash: string; updatedAt: string } | undefined;
     try {
       await this.applyChapterOptimization(
         projectId,
@@ -1361,18 +1385,95 @@ export class ProjectsService implements OnModuleInit {
           expectedChapterUpdatedAt: record.baseUpdatedAt,
           preserveSummary: true,
         },
-        userId
+        userId,
+        {
+          onPrepared: async (prepared) => {
+            const saved = await repository.save(key, claimRevision, {
+              checkpoint: { ...claimed.checkpoint, applyPrepared: prepared },
+            });
+            if (!saved) throw new ConflictException('会话已变更');
+            claimRevision = saved.revision;
+            claimCheckpoint = saved.checkpoint;
+            preparedApply = prepared;
+          },
+          onCommitted: () => {
+            committed = true;
+          },
+        }
       );
       chapter = this.knowledgeStore
         .get(projectId)!
         .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
     } catch (error) {
-      await repository.save(key, claimed.revision, { status: 'waiting' });
+      let durable: { content: string; updatedAt: Date } | null = null;
+      if (!committed && preparedApply) {
+        durable = await this.segmentApplyDurableChapter(
+          projectId,
+          normalizedChapterNo,
+          preparedApply
+        );
+        if (!durable) {
+          const original = await this.segmentApplyDurableChapter(projectId, normalizedChapterNo, {
+            contentHash: record.baseContentHash,
+            updatedAt: record.baseUpdatedAt,
+          });
+          if (original) await repository.save(key, claimRevision, { status: 'waiting' });
+          throw error;
+        }
+      }
+      if (committed || durable) {
+        const postprocessWarning = '正文已应用，但后处理未完成';
+        const applied = await repository.save(key, claimRevision, {
+          status: 'applied',
+          checkpoint: { ...claimCheckpoint, postprocessWarning },
+        });
+        if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
+        chapter = this.knowledgeStore
+          .get(projectId)!
+          .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+        return {
+          ...this.reviewView(applied),
+          chapter: durable ? { ...chapter, ...durable } : chapter,
+          postprocessWarning,
+        };
+      }
+      await repository.save(key, claimRevision, { status: 'waiting' });
       throw error;
     }
-    const applied = await repository.save(key, claimed.revision, { status: 'applied' });
+    const applied = await repository.save(key, claimRevision, { status: 'applied' });
     if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
     return { ...this.reviewView(applied), chapter };
+  }
+
+  private async segmentApplyDurableChapter(
+    projectId: string,
+    chapterNo: number,
+    prepared: { contentHash: string; updatedAt: string }
+  ): Promise<{ content: string; updatedAt: Date } | null> {
+    if (usePostgresPersistence()) {
+      const chapter = await this.prisma.chapter.findUnique({
+        where: { projectId_chapterNo: { projectId, chapterNo } },
+        select: { content: true, updatedAt: true },
+      });
+      return chapter &&
+        chapter.updatedAt.toISOString() === prepared.updatedAt &&
+        hashChapterContent(chapter.content) === prepared.contentHash
+        ? chapter
+        : null;
+    }
+    try {
+      const persisted = JSON.parse(readFileSync(this.storagePath, 'utf8')) as PersistedProjectState;
+      const chapter = persisted.knowledge[projectId]?.chapters.find(
+        (item) => item.chapterNo === chapterNo
+      );
+      return chapter &&
+        chapter.updatedAt === prepared.updatedAt &&
+        hashChapterContent(chapter.content) === prepared.contentHash
+        ? { content: chapter.content, updatedAt: new Date(chapter.updatedAt) }
+        : null;
+    } catch {
+      return null;
+    }
   }
 
   async rewriteSegmentReview(
@@ -6477,7 +6578,11 @@ export class ProjectsService implements OnModuleInit {
       planId?: string;
       preserveSummary?: boolean;
     },
-    userId?: string
+    userId?: string,
+    segmentApplyHooks?: {
+      onPrepared: (prepared: { contentHash: string; updatedAt: string }) => Promise<void>;
+      onCommitted: () => void;
+    }
   ) {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
@@ -6565,6 +6670,7 @@ export class ProjectsService implements OnModuleInit {
       });
     }
     chapter.updatedAt = now;
+    await segmentApplyHooks?.onPrepared({ contentHash: nextHash, updatedAt: now.toISOString() });
     const expectedChapterText = { title: storedChapter.title, content: storedChapter.content };
     try {
       await this.persistStateAndAwaitPgSync({
@@ -6579,6 +6685,7 @@ export class ProjectsService implements OnModuleInit {
       if (error instanceof ChapterEditConflictError) throw chapterEditConflict(normalizedChapterNo);
       throw error;
     }
+    segmentApplyHooks?.onCommitted();
     Object.assign(storedChapter, chapter);
     knowledge.indexVersion += 1;
 
