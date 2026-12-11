@@ -1,0 +1,41 @@
+get:
+  tags: [Projects]
+  summary: List project text-model usage by author operation
+  description: The total covers the entire snapshot, not only the current page. Missing receipt fields are unknown. A snapshot is bound to a query cutoff.
+  security:
+    - BearerAuth: []
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+    - { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    - { name: cutoff, in: query, schema: { type: string, pattern: '^[0-9]+$' } }
+  responses:
+    '200':
+      description: Project usage snapshot
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                required: [cutoff, capturedSince, total, page, pages, operations]
+                properties:
+                  cutoff: { type: string, pattern: '^[0-9]+$' }
+                  capturedSince: { type: string, format: date-time }
+                  total:
+                    {
+                      type: object,
+                      description: Known input and output totals and receipt coverage,
+                    }
+                  page: { type: integer }
+                  pages: { type: integer }
+                  operations:
+                    type: array
+                    items:
+                      {
+                        type: object,
+                        description: Operation metadata and deduplicated attempts; excludes content,
+                      }
+    '401': { description: Unauthorized }
+    '404': { description: Project not found }
+    '503': { description: Usage unavailable }

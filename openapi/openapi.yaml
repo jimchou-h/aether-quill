@@ -43,6 +43,8 @@ paths:
     $ref: './paths/projects/by-id.yaml'
   /api/projects/{id}/author-operations/{operationId}/usage:
     $ref: './paths/projects/author-operation-usage.yaml'
+  /api/projects/{id}/token-usage:
+    $ref: './paths/projects/project-token-usage.yaml'
   /api/projects/{id}/settings:
     $ref: './paths/projects/project-settings.yaml'
   /api/projects/{id}/workspace:
@@ -651,6 +653,8 @@ components:
                 minimum: 0
         totalTokens:
           type: integer
+          nullable: true
+          description: Known text-model usage; null when unavailable or all requests lack receipts.
           minimum: 0
         generationTotal:
           type: integer

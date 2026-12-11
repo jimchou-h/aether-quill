@@ -41,3 +41,30 @@ test('usage lookup enforces project access and uses a private token', async () =
     axios.get = original;
   }
 });
+
+test('project usage checks access before contacting the orchestrator', async () => {
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  const internal = service as unknown as {
+    findOne: (project: string, user: string) => unknown;
+    getRagOrchestratorUrl: () => string;
+  };
+  internal.findOne = (project) => {
+    if (project !== 'allowed') throw new Error('denied');
+  };
+  internal.getRagOrchestratorUrl = () => 'http://localhost';
+  const original = axios.get;
+  let calls = 0;
+  axios.get = (async (_url: string, config: { headers: Record<string, string> }) => {
+    calls++;
+    assert.match(config.headers['x-aq-usage-signature'], /^[a-f0-9]{64}$/);
+    return { data: { page: 1 } };
+  }) as typeof axios.get;
+  try {
+    await assert.rejects(service.getProjectTokenUsage('other', 'user'), /denied/);
+    assert.equal(calls, 0);
+    assert.deepEqual(await service.getProjectTokenUsage('allowed', 'user'), { page: 1 });
+    assert.equal(calls, 1);
+  } finally {
+    axios.get = original;
+  }
+});

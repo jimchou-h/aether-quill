@@ -19,6 +19,7 @@ export default defineConfig({
     'chapter-draft-recovery.spec.ts',
     'chapter-persona-states.spec.ts',
     'author-operation-usage.spec.ts',
+    'project-token-usage.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,

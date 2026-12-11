@@ -18,7 +18,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { captureChapterHistory } from './chapter-history.util';
 import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
 import { dirname, join, resolve } from 'node:path';
@@ -872,6 +872,25 @@ export class ProjectsService implements OnModuleInit {
 
   private authorOperationToken(projectId: string, operationId: string) {
     return this.authorOperations?.get(JSON.stringify([projectId, operationId]));
+  }
+
+  async getProjectTokenUsage(projectId: string, userId: string, page?: string, cutoff?: string) {
+    this.findOne(projectId, userId);
+    if (page && (!/^\d+$/.test(page) || Number(page) < 1))
+      throw new BadRequestException('无效页码');
+    if (cutoff && !/^\d+$/.test(cutoff)) throw new BadRequestException('无效查询快照');
+    try {
+      const signature = createHmac('sha256', process.env.JWT_SECRET || 'aether-quill-secret-key')
+        .update(`token-usage:${projectId}`)
+        .digest('hex');
+      const response = await axios.get(
+        `${this.getRagOrchestratorUrl()}/api/projects/${encodeURIComponent(projectId)}/token-usage`,
+        { params: { page, cutoff }, headers: { 'x-aq-usage-signature': signature }, timeout: 5000 }
+      );
+      return response.data;
+    } catch {
+      throw new ServiceUnavailableException('暂时无法查询用量明细');
+    }
   }
 
   async getAuthorOperationUsage(projectId: string, operationId: string, userId: string) {
@@ -1741,7 +1760,7 @@ export class ProjectsService implements OnModuleInit {
     let generationTotal = 0;
     let generationCompleted = 0;
     let generationFailed = 0;
-    let totalTokens = 0;
+    let totalTokens: number | null = null;
 
     try {
       const { data } = await axios.get<{
@@ -1755,9 +1774,21 @@ export class ProjectsService implements OnModuleInit {
       generationTotal = data.total ?? 0;
       generationCompleted = data.completed ?? 0;
       generationFailed = data.failed ?? 0;
-      totalTokens = data.totalTokens ?? 0;
     } catch {
       // RAG 编排不可用时仍返回章节字数统计
+    }
+
+    if (userId) {
+      try {
+        const usage = await this.getProjectTokenUsage(projectId, userId);
+        const { input, output, attempts } = usage.total;
+        totalTokens =
+          attempts > 0 && input.tokens === undefined && output.tokens === undefined
+            ? null
+            : (input.tokens ?? 0) + (output.tokens ?? 0);
+      } catch {
+        /* Unknown usage must not be reported as zero. */
+      }
     }
 
     return {

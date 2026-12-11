@@ -83,6 +83,18 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/token-usage')
+  getProjectTokenUsage(
+    @Param('id') id: string,
+    @Query('page') page: string,
+    @Query('cutoff') cutoff: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    if (!req.user?.userId) throw new Error('User not authenticated');
+    return this.projectsService.getProjectTokenUsage(id, req.user.userId, page, cutoff);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Get(':id')
   findOne(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
     const userId = req.user?.userId;

@@ -256,10 +256,39 @@ async function requestAuthorizedSse(
 export interface ProjectWritingStats {
   totalCharCount: number;
   chapterCharCounts: Array<{ chapterNo: number; charCount: number }>;
-  totalTokens: number;
+  totalTokens: number | null;
   generationTotal: number;
   generationCompleted: number;
   generationFailed: number;
+}
+
+export interface ProjectTokenUsage {
+  cutoff: string;
+  capturedSince: string;
+  page: number;
+  pages: number;
+  total: {
+    attempts: number;
+    input: { tokens?: number; covered: number };
+    output: { tokens?: number; covered: number };
+    cache: { tokens?: number; covered: number };
+  };
+  operations: Array<{
+    operationId: string;
+    createdAt: string;
+    history?: { input: number; output: number; count: number };
+    attempts: Array<{
+      attemptId: string;
+      phase: string;
+      model: string;
+      status?: string;
+      chapterNo?: number;
+      segmentNo?: number;
+      operationType?: string;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheTokens?: number };
+    }>;
+    events: Array<{ eventId: string; phase: string; result: string; segmentNo?: number }>;
+  }>;
 }
 
 /**
@@ -501,6 +530,13 @@ export const apiClient = {
   async getProjectStats(projectId: string) {
     const response = await http.get(`/api/projects/${projectId}/stats`);
     return this.unwrapPayload<ProjectWritingStats>(response.data);
+  },
+
+  async getProjectTokenUsage(projectId: string, page = 1, cutoff?: string) {
+    const response = await http.get(`/api/projects/${projectId}/token-usage`, {
+      params: { page, cutoff },
+    });
+    return this.unwrapPayload<ProjectTokenUsage>(response.data);
   },
 
   async updateSettings(projectId: string, payload: components['schemas']['ProjectSettingsUpdate']) {

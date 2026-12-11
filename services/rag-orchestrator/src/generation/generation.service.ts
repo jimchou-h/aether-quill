@@ -45,6 +45,7 @@ import {
 } from './provider-sse-stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import { AuthorOperationUsage, type AuthorAttemptUsage } from './author-operation-usage';
 import { createUtf8StreamDecoder } from './utf8-stream-decoder';
 import { TraceStore, TraceQuery, TraceStats } from './trace-store';
@@ -194,18 +195,41 @@ export class GenerationService {
     phase: 'plot-context';
     result: 'reused';
   }) => void;
-  readonly authorOperationUsage = new AuthorOperationUsage();
+  readonly authorOperationUsage = new AuthorOperationUsage(
+    1000,
+    join(resolve(process.cwd()), 'data', 'author-operation-usage.jsonl')
+  );
   private readonly authorOperationScope = new AsyncLocalStorage<{
     projectId: string;
     operationId: string;
     phase: string;
+    chapterNo?: number;
+    segmentNo?: number;
+    operationType?: string;
   }>();
 
   runWithAuthorOperation<T>(
-    scope: { projectId: string; operationId: string; phase: string },
+    scope: {
+      projectId: string;
+      operationId: string;
+      phase: string;
+      chapterNo?: number;
+      segmentNo?: number;
+      operationType?: string;
+    },
     callback: () => T
   ): T {
     return this.authorOperationScope.run(scope, callback);
+  }
+
+  recordAuthorPhaseEvent(event: {
+    eventId: string;
+    phase: string;
+    result: 'reused';
+    segmentNo?: number;
+  }): void {
+    const scope = this.authorOperationScope.getStore();
+    if (scope) this.authorOperationUsage.recordEvent(scope.projectId, scope.operationId, event);
   }
 
   private recordAuthorAttempt(
@@ -220,6 +244,9 @@ export class GenerationService {
         attemptId,
         model,
         phase: scope.phase,
+        chapterNo: scope.chapterNo,
+        segmentNo: scope.segmentNo,
+        operationType: scope.operationType,
         status,
         usage,
       });
@@ -232,9 +259,39 @@ export class GenerationService {
         attemptId,
         model,
         phase: scope.phase,
+        chapterNo: scope.chapterNo,
+        segmentNo: scope.segmentNo,
+        operationType: scope.operationType,
       });
   }
   private readonly traceStore = new TraceStore();
+  projectUsageSnapshot(projectId: string, cutoff?: string, page?: number) {
+    const traces = this.traceStore.query({ projectId, status: 'completed', limit: 10000 }).data;
+    const seen = new Set<string>();
+    const historical = traces
+      .filter((trace) => {
+        if (
+          seen.has(trace.id) ||
+          !trace.completedAt ||
+          trace.completedAt >= this.authorOperationUsage.capturedSince ||
+          !trace.usage
+        )
+          return false;
+        seen.add(trace.id);
+        const { promptTokens, completionTokens, totalTokens } = trace.usage;
+        return (
+          [promptTokens, completionTokens, totalTokens].every(
+            (value) => Number.isFinite(value) && value >= 0
+          ) && promptTokens + completionTokens === totalTokens
+        );
+      })
+      .map((trace) => ({
+        input: trace.usage!.promptTokens,
+        output: trace.usage!.completionTokens,
+      }));
+    this.authorOperationUsage.seedHistory(projectId, historical);
+    return this.authorOperationUsage.projectSnapshot(projectId, cutoff, page);
+  }
 
   buildSystemMessage(context: GenerationContext): string {
     return buildSystemMessage(context);

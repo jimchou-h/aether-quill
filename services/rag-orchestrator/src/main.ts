@@ -58,6 +58,7 @@ import {
   type ProjectWritingStyleGuide,
 } from '@aether-quill/config';
 import express from 'express';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createCorsMiddleware } from './cors';
 import { resolveFrozenWritingStyleGuide } from './generation/frozen-writing-style-guide';
 import { VectorStore } from './retrieval/vector-store';
@@ -178,7 +179,25 @@ app.use(
       value.length <= 128 &&
       /^[\w:.-]+$/.test(value);
     if (valid(projectId) && valid(operationId) && valid(phase)) {
-      generationService.runWithAuthorOperation({ projectId, operationId, phase }, next);
+      const context = req.body.context ?? {};
+      const chapterNo = Number.isInteger(context.chapterNo)
+        ? context.chapterNo
+        : Number.isInteger(req.body.chapterNo)
+          ? req.body.chapterNo
+          : undefined;
+      const segmentNo =
+        Number.isInteger(context.segmentIndex) && context.segmentTotal > 1
+          ? context.segmentIndex + 1
+          : undefined;
+      const operationType = ['scene-draft', 'new-chapter'].includes(req.body.operationType)
+        ? req.body.operationType
+        : phase === 'summary' || phase === 'identity-relations'
+          ? '批量摘要'
+          : '章节改稿';
+      generationService.runWithAuthorOperation(
+        { projectId, operationId, phase, chapterNo, segmentNo, operationType },
+        next
+      );
     } else {
       next();
     }
@@ -1792,6 +1811,27 @@ app.get('/api/projects/:projectId/generation-stats', (req, res) => {
   const projectId = req.params.projectId;
   const stats = generationService.getStats(projectId);
   res.json(stats);
+});
+
+app.get('/api/projects/:projectId/token-usage', (req, res) => {
+  const expected = createHmac('sha256', process.env.JWT_SECRET || 'aether-quill-secret-key')
+    .update(`token-usage:${req.params.projectId}`)
+    .digest();
+  const signature = req.header('x-aq-usage-signature') ?? '';
+  if (
+    !/^[0-9a-f]{64}$/.test(signature) ||
+    !timingSafeEqual(expected, Buffer.from(signature, 'hex'))
+  )
+    return res.status(401).json(null);
+  const cutoff = typeof req.query.cutoff === 'string' ? req.query.cutoff : undefined;
+  if (cutoff && !/^\d+$/.test(cutoff)) return res.status(400).json({ error: 'invalid cutoff' });
+  const page = Number(req.query.page ?? 1);
+  if (!Number.isInteger(page) || page < 1) return res.status(400).json({ error: 'invalid page' });
+  try {
+    return res.json(generationService.projectUsageSnapshot(req.params.projectId, cutoff, page));
+  } catch {
+    return res.status(503).json({ error: 'usage unavailable' });
+  }
 });
 
 const WRITE_CHAPTER_DRAFT_SYSTEM_PROMPT = [
