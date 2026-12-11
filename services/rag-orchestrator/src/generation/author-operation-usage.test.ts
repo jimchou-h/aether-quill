@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AuthorOperationUsage } from './author-operation-usage';
+import { GenerationService } from './generation.service';
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -149,4 +150,28 @@ test('historical baseline is frozen, deduplicated, and included in total', () =>
   assert.equal(result.total.output.tokens, 2);
   assert.equal(result.total.attempts, 1);
   assert.equal(result.operations.find((op) => op.history)?.history?.count, 1);
+});
+
+test('generation service only persists usage when explicitly configured', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-service-usage-'));
+  const path = join(dir, 'usage.jsonl');
+  try {
+    const transient = new GenerationService();
+    transient.authorOperationUsage.record('p', 'transient', {
+      attemptId: 'a',
+      phase: 'draft',
+      model: 'm',
+    });
+    const persisted = new GenerationService(path);
+    persisted.authorOperationUsage.record('p', 'durable', {
+      attemptId: 'a',
+      phase: 'draft',
+      model: 'm',
+    });
+    const restarted = new GenerationService(path);
+    assert.equal(restarted.authorOperationUsage.lookup('p', 'durable')?.attempts, 1);
+    assert.equal(restarted.authorOperationUsage.lookup('p', 'transient'), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

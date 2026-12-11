@@ -45,7 +45,6 @@ import {
 } from './provider-sse-stream';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
 import { AuthorOperationUsage, type AuthorAttemptUsage } from './author-operation-usage';
 import { createUtf8StreamDecoder } from './utf8-stream-decoder';
 import { TraceStore, TraceQuery, TraceStats } from './trace-store';
@@ -195,10 +194,11 @@ export class GenerationService {
     phase: 'plot-context';
     result: 'reused';
   }) => void;
-  readonly authorOperationUsage = new AuthorOperationUsage(
-    1000,
-    join(resolve(process.cwd()), 'data', 'author-operation-usage.jsonl')
-  );
+  readonly authorOperationUsage: AuthorOperationUsage;
+
+  constructor(usageJournalPath?: string) {
+    this.authorOperationUsage = new AuthorOperationUsage(1000, usageJournalPath);
+  }
   private readonly authorOperationScope = new AsyncLocalStorage<{
     projectId: string;
     operationId: string;

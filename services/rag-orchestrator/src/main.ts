@@ -59,6 +59,7 @@ import {
 } from '@aether-quill/config';
 import express from 'express';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import { createCorsMiddleware } from './cors';
 import { resolveFrozenWritingStyleGuide } from './generation/frozen-writing-style-guide';
 import { VectorStore } from './retrieval/vector-store';
@@ -156,7 +157,9 @@ const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:3000';
 
 const vectorStore = new VectorStore();
 const reranker = new Reranker();
-const generationService = new GenerationService();
+const generationService = new GenerationService(
+  join(resolve(process.cwd()), 'data', 'author-operation-usage.jsonl')
+);
 const consistencyChecker = new ConsistencyChecker();
 
 app.get('/api/projects/:projectId/author-operation-usage', (req, res) => {

@@ -191,3 +191,6 @@ scp aq-images.tar.gz root@<服务器IP>:/opt/
 - [ ] MinIO 控制台 / Qdrant / Redis / PG 端口未对公网映射（本 compose 默认不映射）
 - [ ] `.env` 不在 git、不在镜像层
 - [ ] 定期备份 PG
+## 项目 Token 明细持久化
+
+编排器把计量元数据追加到工作目录下的 data/author-operation-usage.jsonl，生产 compose 使用 rag_data 卷。当前仅支持单个编排器实例访问该日志；不得让多个实例并发写入同一卷。备份时应同时保存该卷。若覆盖默认镜像用户，请确保该目录可由运行用户读写；日志故障时生成仍可继续，但用量查询会显示不可用。历史范围受旧 trace 的保留数量与可信字段限制。
