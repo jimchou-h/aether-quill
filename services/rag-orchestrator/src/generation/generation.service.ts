@@ -14,6 +14,8 @@
  */
 
 import axios from 'axios';
+import { createPlotContextRedisCache } from './plot-context-redis';
+import { isCompletePlotContext } from './plot-context-validation';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildChapterSummaryPromptRules,
@@ -183,6 +185,15 @@ const CHAPTER_SUMMARY_FIELD_LABELS: Record<keyof typeof CHAPTER_SUMMARY_FIELD_LI
 };
 
 export class GenerationService {
+  private readonly plotContextCache = createPlotContextRedisCache(process.env.REDIS_URL).cache;
+  /** Integration seam for the author-operation ledger; does not record provider usage. */
+  onPlotContextReused?: (event: {
+    projectId: string;
+    operationId: string;
+    eventId: string;
+    phase: 'plot-context';
+    result: 'reused';
+  }) => void;
   readonly authorOperationUsage = new AuthorOperationUsage();
   private readonly authorOperationScope = new AsyncLocalStorage<{
     projectId: string;
@@ -385,6 +396,49 @@ export class GenerationService {
     let fullContent = '';
     const callOptions = this.resolveCallOptionsForTrace(trace);
     let stats: ProviderStreamStats = { sawReasoning: false, finishReason: null, sawDone: false };
+    const chapterNo = trace.context?.chapterNo;
+    const segmentTotal = trace.context?.segmentTotal;
+    const cacheable =
+      trace.context?.templateKey === 'chapter.optimize.plot-context' &&
+      typeof chapterNo === 'number' &&
+      typeof segmentTotal === 'number';
+    const provider = cacheable ? this.resolveProviderConfig(callOptions.provider) : null;
+    const cacheInput =
+      cacheable && provider
+        ? {
+            projectId: trace.projectId,
+            chapterNo,
+            messages,
+            model: callOptions.model ?? provider.model,
+            temperature: callOptions.temperature ?? provider.temperature,
+            maxTokens: callOptions.maxTokens ?? provider.maxTokens,
+            provider: provider.providerUrl,
+            generationOptions: this.buildProviderRequestBody(messages, provider, callOptions, true),
+          }
+        : null;
+    const validatePlot = (text: string) => isCompletePlotContext(text, Number(segmentTotal));
+    if (cacheInput && !signal?.aborted) {
+      const cached = await this.plotContextCache.read(cacheInput, validatePlot);
+      if (cached && !signal?.aborted) {
+        const scope = this.authorOperationScope.getStore();
+        if (scope)
+          this.onPlotContextReused?.({
+            projectId: scope.projectId,
+            operationId: scope.operationId,
+            eventId: trace.id,
+            phase: 'plot-context',
+            result: 'reused',
+          });
+        this.updateTrace(trace.id, {
+          status: 'completed',
+          result: cached,
+          completedAt: new Date().toISOString(),
+          finishReason: 'stop',
+        });
+        yield cached;
+        return;
+      }
+    }
 
     try {
       if (options?.discussionOutline) {
@@ -480,6 +534,9 @@ export class GenerationService {
         // 把供应商结束原因落到 trace，供调用方区分「正常收束」与「被截断／提前断流」
         finishReason: stats.finishReason,
       });
+      if (cacheInput && stats.finishReason === 'stop' && stats.sawDone && !signal?.aborted) {
+        await this.plotContextCache.write(cacheInput, fullContent, validatePlot, signal);
+      }
       logGenerationResponse(trace, fullContent);
     } catch (error) {
       if (signal?.aborted || isProviderAbortError(error)) {

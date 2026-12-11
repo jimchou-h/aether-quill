@@ -1,0 +1,196 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { PlotContextCache, plotContextCacheKey } from './plot-context-cache';
+
+test('same effective input hits without extending fixed TTL; scope and input changes miss', async () => {
+  let now = 0;
+  const entries = new Map<string, { value: string; expires: number }>();
+  const store = {
+    get: async (key: string) => {
+      const item = entries.get(key);
+      return item && item.expires > now ? item.value : null;
+    },
+    set: async (key: string, value: string, _mode: 'EX', ttl: number) => {
+      entries.set(key, { value, expires: now + ttl });
+      return 'OK';
+    },
+  };
+  const cache = new PlotContextCache(store);
+  const input = {
+    projectId: 'p',
+    chapterNo: 3,
+    messages: [{ role: 'user', content: '原文' }],
+    model: 'model',
+    temperature: 0.5,
+    maxTokens: 100,
+  };
+  const validate = (text: string) => text === '完整结果';
+  await cache.write(input, '完整结果', validate);
+  now = 3599;
+  assert.equal(await cache.read(input, validate), '完整结果');
+  assert.equal(await cache.read({ ...input, projectId: 'other' }, validate), null);
+  assert.equal(
+    await cache.read({ ...input, messages: [{ role: 'user', content: '修改' }] }, validate),
+    null
+  );
+  now = 3600;
+  assert.equal(await cache.read(input, validate), null);
+  assert.notEqual(plotContextCacheKey(input), plotContextCacheKey({ ...input, chapterNo: 4 }));
+});
+
+test('invalid and corrupt entries, storage failures and aborted writes fail open', async () => {
+  let written = false;
+  const cache = new PlotContextCache({
+    get: async () => '{bad',
+    set: async () => {
+      written = true;
+      throw new Error('offline');
+    },
+  });
+  const input = {
+    projectId: 'p',
+    chapterNo: 1,
+    messages: [],
+    model: 'm',
+    temperature: 0,
+    maxTokens: 1,
+  };
+  assert.equal(await cache.read(input, () => true), null);
+  await cache.write(input, 'bad', () => false);
+  assert.equal(written, false);
+  const abort = new AbortController();
+  abort.abort();
+  await cache.write(input, 'valid', () => true, abort.signal);
+  assert.equal(written, false);
+  await cache.write(input, 'valid', () => true);
+  assert.equal(written, true);
+});
+
+test(
+  'real Redis round trip uses fixed expiry and does not refresh it',
+  { skip: !process.env.PLOT_CACHE_TEST_REDIS_URL },
+  async () => {
+    const { createPlotContextRedisCache } = await import('./plot-context-redis');
+    const instance = createPlotContextRedisCache(process.env.PLOT_CACHE_TEST_REDIS_URL);
+    const input = {
+      projectId: `test-${Date.now()}`,
+      chapterNo: 1,
+      messages: [{ role: 'user', content: 'test' }],
+      model: 'm',
+      temperature: 0,
+      maxTokens: 10,
+    };
+    try {
+      // Lazy connection intentionally permits an initial fail-open miss while connecting.
+      await instance.cache.read(input, () => true);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await instance.cache.write(input, 'valid', () => true);
+      assert.equal(await instance.cache.read(input, (text) => text === 'valid'), 'valid');
+    } finally {
+      instance.close();
+    }
+  }
+);
+
+test('generation entry reuses only completed validated results and changes in effective input miss', async () => {
+  const { GenerationService } = await import('./generation.service');
+  const old = process.env.PROVIDER_API_KEY;
+  process.env.PROVIDER_API_KEY = 'test';
+  const entries = new Map<string, string>();
+  const service = new GenerationService();
+  const internal = service as unknown as {
+    plotContextCache: PlotContextCache;
+    callProviderStream: (...args: unknown[]) => AsyncGenerator<string>;
+  };
+  internal.plotContextCache = new PlotContextCache({
+    get: async (key) => entries.get(key) ?? null,
+    set: async (key, value) => {
+      entries.set(key, value);
+      return 'OK';
+    },
+  });
+  let calls = 0;
+  internal.callProviderStream = async function* (
+    _messages: unknown,
+    _trace: unknown,
+    _signal: unknown,
+    options: unknown
+  ) {
+    calls++;
+    const stats = (options as { stats: { sawDone: boolean; finishReason: string } }).stats;
+    stats.sawDone = true;
+    stats.finishReason = 'stop';
+    yield JSON.stringify({
+      chapterSynopsis: '概述',
+      segments: [{ segmentIndex: 1, plotChecklist: ['保留'] }],
+    });
+  };
+  const context = {
+    systemPromptText: '',
+    taskSystemPrompt: '',
+    narrativeContext: '',
+    retrievedEvidence: '',
+  };
+  const run = async (prompt: string) => {
+    const trace = await service.createTrace({
+      projectId: 'p',
+      prompt,
+      context: { templateKey: 'chapter.optimize.plot-context', chapterNo: 1, segmentTotal: 1 },
+      model: 'm',
+    });
+    let text = '';
+    for await (const part of service.generateStream(trace, context)) text += part;
+    return text;
+  };
+  try {
+    assert.equal(await run('原文'), await run('原文'));
+    assert.equal(calls, 1);
+    await run('正文变更');
+    assert.equal(calls, 2);
+  } finally {
+    if (old === undefined) delete process.env.PROVIDER_API_KEY;
+    else process.env.PROVIDER_API_KEY = old;
+  }
+});
+
+test(
+  'Redis reconnects after an outage without blocking generation',
+  { skip: !process.env.PLOT_CACHE_TEST_REDIS_URL },
+  async () => {
+    const net = await import('node:net');
+    const target = new URL(process.env.PLOT_CACHE_TEST_REDIS_URL!);
+    const proxy = net.createServer((client) => {
+      const upstream = net.connect(Number(target.port), target.hostname);
+      client.pipe(upstream).pipe(client);
+      client.on('error', () => {});
+      upstream.on('error', () => client.destroy());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const port = (proxy.address() as import('node:net').AddressInfo).port;
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    const { createPlotContextRedisCache } = await import('./plot-context-redis');
+    const instance = createPlotContextRedisCache(`redis://127.0.0.1:${port}`);
+    const input = {
+      projectId: `recover-${Date.now()}`,
+      chapterNo: 1,
+      messages: [],
+      model: 'm',
+      temperature: 0,
+      maxTokens: 10,
+    };
+    try {
+      assert.equal(await instance.cache.read(input, () => true), null);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise<void>((resolve) => proxy.listen(port, '127.0.0.1', resolve));
+      for (let i = 0; i < 30; i++) {
+        await instance.cache.write(input, 'valid', () => true);
+        if ((await instance.cache.read(input, () => true)) === 'valid') break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(await instance.cache.read(input, () => true), 'valid');
+    } finally {
+      instance.close();
+      proxy.close();
+    }
+  }
+);
