@@ -95,6 +95,17 @@ const rewriteMode = shallowRef<WritingOptimizeRewriteMode>('from-plan');
 const directExecution = shallowRef<'continuous' | 'review'>('continuous');
 const segmentReview = shallowRef<SegmentReviewSession | null>(null);
 const pendingSegmentText = shallowRef('');
+const segmentTimelineOptions = computed(() => {
+  const options = segmentReview.value?.timelineOptions;
+  if (!Array.isArray(options)) return [];
+  return options.filter(
+    (option) =>
+      typeof option.id === 'string' &&
+      option.id.trim() &&
+      typeof option.label === 'string' &&
+      option.label.trim()
+  );
+});
 let segmentRead = 0;
 let segmentRequest: { signature: string; id: string } | null = null;
 function requestId(payload: object) {
@@ -2206,6 +2217,27 @@ async function applyDraft() {
                 <option value="object_state">物品状态</option>
                 <option value="unfinished_action">未完成动作</option>
               </select>
+              <label v-if="segmentTimelineOptions.length">
+                时间线
+                <select
+                  v-model="change.timeline"
+                  aria-label="状态时间线"
+                  :disabled="
+                    isBusy ||
+                    segmentReview.status === 'generating' ||
+                    segmentReview.status === 'failed'
+                  "
+                >
+                  <option value="" disabled>请选择时间线</option>
+                  <option
+                    v-for="option in segmentTimelineOptions"
+                    :key="option.id"
+                    :value="option.id"
+                  >
+                    {{ option.label }}
+                  </option>
+                </select>
+              </label>
               <input
                 v-model="change.evidence"
                 aria-label="状态依据"
@@ -2235,7 +2267,13 @@ async function applyDraft() {
                 isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
               "
               @click="
-                pendingChanges.push({ subject: '', field: 'holder', value: '', evidence: '' })
+                pendingChanges.push({
+                  subject: '',
+                  field: 'holder',
+                  value: '',
+                  evidence: '',
+                  ...(segmentTimelineOptions.length ? { timeline: '' } : {}),
+                })
               "
             >
               补充状态
@@ -2488,6 +2526,8 @@ async function applyDraft() {
                   (change) =>
                     !change.subject.trim() ||
                     !change.value.trim() ||
+                    (segmentTimelineOptions.length > 0 &&
+                      !segmentTimelineOptions.some((option) => option.id === change.timeline)) ||
                     !change.evidence.trim() ||
                     !pendingSegmentText.includes(change.evidence)
                 )

@@ -455,6 +455,7 @@ export interface SegmentReviewSession {
   changes: SegmentReviewChange[];
   stateKnown: boolean;
   inheritedState: string;
+  timelineOptions?: Array<{ id: string; label: string }>;
 }
 export interface SegmentReviewRequest {
   action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply' | 'retry';

@@ -23,6 +23,7 @@ export default defineConfig({
     'project-token-usage.spec.ts',
     'chapter-segment-review.spec.ts',
     'chapter-segment-review-resume.spec.ts',
+    'chapter-segment-review-timeline.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,
