@@ -1,0 +1,75 @@
+put:
+  tags:
+    - Projects
+  summary: Run post-save actions for a chapter (SSE)
+  description: |
+    章节保存后按作者勾选的动作依次执行人物状态、结构化信息与关系事件更新。
+    每个动作发送一条 `progress` 事件，`status` 取值：
+    `started`（开始）、`completed`（完成）、`failed`（失败）、`skipped`（无需更新）。
+    全部动作结束后发送 `done` 事件，`completed` 表示是否所有动作都成功；
+    人物状态提取失败会在 `progress` 中标记 `failed`，并让 `done.completed` 为 false。
+    人物快照与章节状态在报告 `completed` 前已同步到持久化层。
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: chapterNo
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required:
+            - actions
+          properties:
+            expectedContentHash:
+              type: string
+              description: 保存时返回的正文哈希；版本不一致时发送 error 事件。
+            actions:
+              type: array
+              minItems: 1
+              items:
+                type: string
+                enum:
+                  - persona
+                  - relationEvents
+                  - structuredInfo
+  responses:
+    '200':
+      description: |
+        Event stream (`text/event-stream`). Frame payloads:
+        - `{ "event": "progress", "action": "persona", "status": "started|completed|failed|skipped" }`
+        - `{ "event": "done", "completed": true }`
+        - `{ "event": "error", "message": "..." }`
+      content:
+        text/event-stream:
+          schema:
+            type: string
+    '400':
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Project or chapter not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

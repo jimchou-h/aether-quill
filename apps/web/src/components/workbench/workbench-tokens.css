@@ -1,0 +1,25 @@
+/* 写作工作台设计令牌（引用全局令牌，保持局部别名兼容） */
+.wb-root {
+  --wb-bg: var(--aq-bg);
+  --wb-surface: var(--aq-surface);
+  --wb-surface-muted: var(--aq-surface-muted);
+  --wb-border: var(--aq-border);
+  --wb-border-strong: var(--aq-border-strong);
+  --wb-text: var(--aq-text);
+  --wb-text-secondary: var(--aq-text-secondary);
+  --wb-text-muted: var(--aq-text-muted);
+  --wb-primary: var(--aq-primary);
+  --wb-primary-hover: var(--aq-primary-hover);
+  --wb-primary-soft: var(--aq-primary-soft);
+  --wb-success: var(--aq-success);
+  --wb-success-soft: var(--aq-success-soft);
+  --wb-warning: var(--aq-warning);
+  --wb-warning-soft: var(--aq-warning-soft);
+  --wb-danger: var(--aq-danger);
+  --wb-danger-soft: var(--aq-danger-soft);
+  --wb-radius: var(--aq-radius);
+  --wb-radius-sm: var(--aq-radius-sm);
+  --wb-shadow: var(--aq-shadow);
+  --wb-primary-muted: var(--aq-primary-muted);
+  --wb-font: var(--aq-font);
+}

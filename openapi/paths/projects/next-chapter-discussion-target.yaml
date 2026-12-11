@@ -1,0 +1,38 @@
+get:
+  tags:
+    - Projects
+  summary: Resolve the next chapter discussion target
+  description: |
+    Returns the target chapter derived from the project's saved chapters (maximum saved chapter
+    number plus one, or 1 for an empty project). Unsaved workbench material does not move the
+    target. Unverified callers receive the standard forbidden error.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    '200':
+      description: Target chapter and current planning/memory settings
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionTarget'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

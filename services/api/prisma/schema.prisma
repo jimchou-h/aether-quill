@@ -1,0 +1,346 @@
+// AQ-121: PostgreSQL persistence (see scripts/migrate-json-to-pg.ts)
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                          String          @id @map("id")
+  email                       String          @unique
+  password                    String          @map("password")
+  name                        String          @map("name")
+  createdAt                   DateTime        @map("created_at")
+  updatedAt                   DateTime        @map("updated_at")
+  generationPreferencesJson   Json?           @map("generation_preferences_json")
+  members                     ProjectMember[]
+  sessions                    Session[]
+
+  @@map("users")
+}
+
+model ProjectMember {
+  id        String   @id @default(cuid()) @map("id")
+  userId    String   @map("user_id")
+  projectId String   @map("project_id")
+  role      String   @map("role")
+  createdAt DateTime @map("created_at")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, projectId], map: "project_members_user_project_uidx")
+  @@map("project_members")
+}
+
+model Project {
+  id                      String    @id @map("id")
+  name                    String    @map("name")
+  description             String    @default("") @map("description")
+  createdAt               DateTime  @map("created_at")
+  updatedAt               DateTime  @map("updated_at")
+  outlineSummary          String    @default("") @map("outline_summary") @db.Text
+  indexVersion            Int       @default(0) @map("index_version")
+  lastIndexedAt           DateTime? @map("last_indexed_at")
+  workbenchStructuredJson Json?     @map("workbench_structured_json")
+  identityRelationsJson   Json?     @default("[]") @map("identity_relations_json")
+
+  members          ProjectMember[]
+  settings         ProjectSettings?
+  personas         Persona[]
+  chapters         Chapter[]
+  indexJobs        IndexJob[]
+  summaryJobs      SummaryJob[]
+  relationEvents   RelationEvent[]
+  eventCards       EventCard[]
+  promptTemplates  PromptTemplate[]
+
+  @@map("projects")
+}
+
+model ProjectSettings {
+  projectId                   String   @id @map("project_id")
+  systemPromptText            String   @map("system_prompt_text") @db.Text
+  activePersonaId             String?  @map("active_persona_id")
+  chapterSummaryPromptCount   Int      @default(3) @map("chapter_summary_prompt_count")
+  chapterSummaryMemoryCount   Int      @default(3) @map("chapter_summary_memory_count")
+  generationTemperature       Float    @default(0.7) @map("generation_temperature")
+  settingsExtensions          Json?    @map("settings_extensions")
+  updatedAt                   DateTime @map("updated_at")
+  project                     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("project_settings")
+}
+
+model Persona {
+  id                    String   @id @map("id")
+  projectId             String   @map("project_id")
+  name                  String   @map("name")
+  profile               String   @map("profile") @db.Text
+  state                 String   @default("") @map("state")
+  tone                  String?  @map("tone")
+  constraints           Json?    @map("constraints")
+  status                String   @map("status")
+  relationEventIds      Json     @default("[]") @map("relation_event_ids")
+  appearedChapterNos    Json     @default("[]") @map("appeared_chapter_nos")
+  lastAppearedChapterNo Int?     @map("last_appeared_chapter_no")
+  chapterStates         Json?    @map("chapter_states")
+  createdAt             DateTime @map("created_at")
+  updatedAt             DateTime @map("updated_at")
+  project               Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId], map: "personas_project_id_idx")
+  @@map("personas")
+}
+
+model Chapter {
+  id               String    @id @default(cuid()) @map("id")
+  chapterHistoryId String?   @unique @map("chapter_history_id")
+  savedVersions    Json?     @map("saved_versions")
+  projectId        String    @map("project_id")
+  chapterNo        Int       @map("chapter_no")
+  title            String    @map("title")
+  content          String    @map("content") @db.Text
+  summary          String    @default("") @map("summary") @db.Text
+  summarySource    String?   @map("summary_source")
+  summaryUpdatedAt DateTime? @map("summary_updated_at")
+  summaryContentVersion String? @map("summary_content_version")
+  summaryInputFingerprint String? @map("summary_input_fingerprint")
+  summaryIndexPending Boolean @default(false) @map("summary_index_pending")
+  summaryIdentityPending Boolean @default(false) @map("summary_identity_pending")
+  structuredInfo   Json?     @map("structured_info")
+  isLocked         Boolean   @default(false) @map("is_locked")
+  updatedAt        DateTime  @map("updated_at")
+  project          Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, chapterNo], map: "chapters_project_chapter_uidx")
+  @@map("chapters")
+}
+
+model IndexJob {
+  id                 String    @id @map("id")
+  projectId          String    @map("project_id")
+  mode               String    @map("mode")
+  status             String    @map("status")
+  totalChapters      Int       @map("total_chapters")
+  processedChapters  Int       @map("processed_chapters")
+  createdAt          DateTime  @map("created_at")
+  completedAt        DateTime? @map("completed_at")
+  errorMessage       String?   @map("error_message") @db.Text
+  project            Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId], map: "index_jobs_project_id_idx")
+  @@map("index_jobs")
+}
+
+model SummaryJob {
+  id                 String    @id @map("id")
+  projectId          String    @map("project_id")
+  scope              String    @map("scope")
+  chapterNo          Int?      @map("chapter_no")
+  status             String    @map("status")
+  totalChapters      Int       @map("total_chapters")
+  processedChapters  Int     @map("processed_chapters")
+  chapterNosJson     Json      @map("chapter_nos_json")
+  summariesJson      Json      @map("summaries_json")
+  operationUsage     Json?     @map("operation_usage")
+  createdAt          DateTime  @map("created_at")
+  completedAt        DateTime? @map("completed_at")
+  errorMessage       String?   @map("error_message") @db.Text
+  project            Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId], map: "summary_jobs_project_id_idx")
+  @@map("summary_jobs")
+}
+
+model RelationEvent {
+  id                    String    @id @map("id")
+  projectId             String    @map("project_id")
+  protagonist           String    @map("protagonist")
+  counterparty          String    @map("counterparty")
+  actors                Json      @map("actors")
+  summary               String    @map("summary") @db.Text
+  evidenceSnippet       String?   @map("evidence_snippet") @db.Text
+  chapterNo             Int?      @map("chapter_no")
+  protagonistPersonaId  String?   @map("protagonist_persona_id")
+  counterpartyPersonaId String?   @map("counterparty_persona_id")
+  createdAt             DateTime  @map("created_at")
+  updatedAt             DateTime  @map("updated_at")
+  deletedAt             DateTime? @map("deleted_at")
+  project               Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId], map: "relation_events_project_id_idx")
+  @@map("relation_events")
+}
+
+model EventCard {
+  id         String    @id @map("id")
+  projectId  String    @map("project_id")
+  chapterNo  Int       @map("chapter_no")
+  beat       String    @map("beat") @db.Text
+  entities   Json      @map("entities")
+  kind       String    @map("kind")
+  status     String    @map("status")
+  evidence   String    @default("") @map("evidence") @db.Text
+  source     String    @map("source")
+  createdAt  DateTime  @map("created_at")
+  updatedAt  DateTime  @map("updated_at")
+  deletedAt  DateTime? @map("deleted_at")
+  project    Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId], map: "event_cards_project_id_idx")
+  @@index([projectId, chapterNo], map: "event_cards_project_chapter_idx")
+  @@map("event_cards")
+}
+
+model Document {
+  id          String             @id @map("id")
+  projectId   String             @map("project_id")
+  title       String             @map("title")
+  content     String             @map("content") @db.Text
+  docType     String             @default("other") @map("doc_type")
+  personaId   String?            @map("persona_id")
+  indexStatus String             @map("index_status")
+  version     Int                @map("version")
+  indexAttemptId String?         @map("index_attempt_id")
+  indexAttemptVersion Int?       @map("index_attempt_version")
+  publishedIndexAttemptId String? @map("published_index_attempt_id")
+  publishedIndexVersion Int? @map("published_index_version")
+  versionedIndexing Boolean @default(false) @map("versioned_indexing")
+  createdAt   DateTime           @map("created_at")
+  updatedAt   DateTime           @map("updated_at")
+  versions    DocumentVersion[]
+  chunks      DocChunk[]
+
+  @@index([projectId], map: "documents_project_id_idx")
+  @@index([personaId], map: "documents_persona_id_idx")
+  @@map("documents")
+}
+
+model DocumentVersion {
+  id         String   @id @default(cuid()) @map("id")
+  documentId String   @map("document_id")
+  version    Int      @map("version")
+  title      String   @map("title")
+  content    String   @map("content") @db.Text
+  createdAt  DateTime @map("created_at")
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, version], map: "document_versions_doc_ver_uidx")
+  @@map("document_versions")
+}
+
+model DocChunk {
+  id         String   @id @map("id")
+  documentId String   @map("document_id")
+  content    String   @map("content") @db.Text
+  metadata   Json     @map("metadata")
+  createdAt  DateTime @map("created_at")
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId], map: "doc_chunks_document_id_idx")
+  @@map("doc_chunks")
+}
+
+model PromptTemplate {
+  id          String   @map("id")
+  projectId   String   @map("project_id")
+  name        String   @map("name")
+  category    String   @map("category")
+  content     String   @map("content") @db.Text
+  version     Int      @map("version")
+  isPublished Boolean  @map("is_published")
+  createdAt   DateTime @map("created_at")
+  updatedAt   DateTime @map("updated_at")
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  versions    PromptTemplateVersion[]
+
+  @@id([projectId, id])
+  @@map("prompt_templates")
+}
+
+model PromptTemplateVersion {
+  id           String         @id @default(cuid()) @map("id")
+  templateId   String         @map("template_id")
+  projectId    String         @map("project_id")
+  version      Int            @map("version")
+  content      String         @map("content") @db.Text
+  isPublished  Boolean        @map("is_published")
+  createdAt    DateTime       @map("created_at")
+  template     PromptTemplate @relation(fields: [projectId, templateId], references: [projectId, id], onDelete: Cascade)
+
+  @@unique([projectId, templateId, version], map: "prompt_template_versions_uidx")
+  @@map("prompt_template_versions")
+}
+
+model Draft {
+  id        String   @id @default(cuid()) @map("id")
+  projectId String   @map("project_id")
+  chapterNo Int?     @map("chapter_no")
+  title     String?  @map("title")
+  content   String   @map("content") @db.Text
+  metadata  Json?    @map("metadata")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("drafts")
+}
+
+model GenerationTrace {
+  id          String    @id @map("id")
+  projectId   String?   @map("project_id")
+  prompt      String?   @map("prompt") @db.Text
+  context     Json?     @map("context")
+  status      String?   @map("status")
+  result      String?   @map("result") @db.Text
+  createdAt   DateTime  @map("created_at")
+  completedAt DateTime? @map("completed_at")
+
+  @@map("generation_traces")
+}
+
+model Session {
+  id        String    @id @default(cuid()) @map("id")
+  userId    String    @map("user_id")
+  token     String    @unique @map("token")
+  expiresAt DateTime  @map("expires_at")
+  createdAt DateTime  @map("created_at")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId], map: "sessions_user_id_idx")
+  @@map("sessions")
+}
+
+// AQ-380: 章节精修编排 run。独立于 workspace/章节业务 JSON，避免逐 token 重写大对象。
+// 单活动 run 由迁移中的部分唯一索引（status in queued/running）保证。
+model ChapterRefinementRun {
+  id              String    @id @map("id")
+  projectId       String    @map("project_id")
+  chapterNo       Int       @map("chapter_no")
+  creatorId       String    @map("creator_id")
+  clientRequestId String    @map("client_request_id")
+  payloadHash     String    @map("payload_hash")
+  status          String    @map("status")
+  phase           String    @map("phase")
+  revision        Int       @map("revision")
+  attemptId       String?   @map("attempt_id")
+  pauseReason     String?   @map("pause_reason")
+  resumable       Boolean   @default(false) @map("resumable")
+  baseUpdatedAt   DateTime  @map("base_updated_at")
+  baseHash        String    @map("base_hash")
+  rewritePolicy   String    @map("rewrite_policy")
+  snapshotJson    Json      @map("snapshot_json")
+  checkpointJson  Json      @map("checkpoint_json")
+  tombstone       Boolean   @default(false) @map("tombstone")
+  createdAt       DateTime  @map("created_at")
+  updatedAt       DateTime  @map("updated_at")
+  expiresAt       DateTime  @map("expires_at")
+
+  @@unique([creatorId, clientRequestId], map: "chapter_refinement_runs_creator_client_uidx")
+  @@index([projectId, chapterNo, creatorId], map: "chapter_refinement_runs_proj_chap_creator_idx")
+  @@index([status], map: "chapter_refinement_runs_status_idx")
+  @@index([expiresAt], map: "chapter_refinement_runs_expires_at_idx")
+  @@map("chapter_refinement_runs")
+}

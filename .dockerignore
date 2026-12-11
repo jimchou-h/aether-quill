@@ -1,0 +1,22 @@
+# Docker 构建上下文裁剪（AQ-397 生产镜像从仓库根构建）
+**/node_modules
+**/dist
+.git
+.github
+.worktrees
+.workbuddy
+.docs
+openspec
+docs
+blog
+coverage
+**/playwright-report
+**/test-results
+**/*.log
+services/api/data
+data
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example

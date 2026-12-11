@@ -1,0 +1,58 @@
+post:
+  tags:
+    - Projects
+  summary: Extract writing style guide suggestions from saved chapters
+  description: |
+    以作者选定的 1-3 章已保存正文为输入，结合当前指南生成可核实的增补、替换、合并或补充证据建议。
+    模型引用无法在章节原文中定位时不会作为可确认建议返回；截断或上游失败返回 1347，指南保持不变。
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/WritingStyleGuideExtractRequest'
+  responses:
+    '200':
+      description: Extraction suggestions
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/WritingStyleGuideExtractResult'
+    '400':
+      description: Invalid chapters or extraction budget exceeded (1346)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Project not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '502':
+      description: Extraction incomplete (1347)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

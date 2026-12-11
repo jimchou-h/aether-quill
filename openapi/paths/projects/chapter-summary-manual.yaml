@@ -1,0 +1,70 @@
+put:
+  tags:
+    - Projects
+  summary: Save an author-edited chapter summary
+  description: |
+    Saves the three-line summary with `summarySource=manual` and a new summary version. The
+    chapter body is not touched. When `expectedVersion` is supplied and differs from the current
+    summary fingerprint, the request is rejected with the standard conflict code (1307) and the
+    author's input plus the stored summary are left unchanged. A successful save triggers the
+    chapter-summary index refresh; indexing failure is reported separately and can be retried.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: chapterNo
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/UpdateChapterSummaryRequest'
+  responses:
+    '200':
+      description: Saved manual summary
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: '../../openapi.yaml#/components/schemas/UpdateChapterSummaryResult'
+    '400':
+      description: Summary does not follow the fixed three-line template
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Chapter not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '409':
+      description: Summary version conflict
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

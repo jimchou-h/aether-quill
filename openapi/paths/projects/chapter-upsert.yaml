@@ -1,0 +1,81 @@
+post:
+  tags:
+    - Projects
+  summary: Create or update a chapter
+  description: |
+    Saves chapter title and body. When `createOnly=true`, an existing chapter with the same number
+    causes a standard 409 conflict (code 1307); the saved chapter and the caller's unsaved draft
+    are both preserved. This is used when saving a draft that originated from a discussion whose
+    target chapter must still be new.
+    `expectedEditBasis` guards a manual edit with the saved title and SHA-256 body hash observed
+    when editing began. A missing or changed chapter causes a 409 conflict (code 1307).
+    Changes to summaries and other derived metadata do not change this basis.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required:
+            - chapterNo
+            - title
+            - content
+          properties:
+            chapterNo:
+              type: integer
+              minimum: 1
+            title:
+              type: string
+            content:
+              type: string
+            createOnly:
+              type: boolean
+              description: Reject instead of overwriting when the chapter already exists.
+            writeSource:
+              type: string
+              enum: [accepted-draft]
+              description: Marks a chapter saved by accepting a generated draft.
+            expectedEditBasis:
+              type: object
+              required: [title, contentHash]
+              properties:
+                title:
+                  type: string
+                contentHash:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+  responses:
+    '200':
+      description: Saved chapter
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  chapterNo:
+                    type: integer
+                  contentChanged:
+                    type: boolean
+    '400':
+      description: Invalid chapter number or edit basis
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '409':
+      description: Chapter already exists or manual-edit basis changed (code 1307)
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

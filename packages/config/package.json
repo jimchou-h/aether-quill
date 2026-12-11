@@ -1,0 +1,20 @@
+{
+  "name": "@aether-quill/config",
+  "version": "1.0.0",
+  "private": true,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "lint": "eslint src --ext .ts,.tsx",
+    "typecheck": "tsc --noEmit",
+    "test": "node ../../scripts/run-tests.mjs",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {},
+    "devDependencies": {
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0"
+  }
+}

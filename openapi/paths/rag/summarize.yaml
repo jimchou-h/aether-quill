@@ -1,0 +1,65 @@
+post:
+  tags:
+    - RAG
+  summary: Summarize one chapter into the fixed three-line template
+  description: |
+    Utility LLM task used by project chapter-summary jobs. Each field has its own hard limit;
+    `retryFields` asks for one targeted pass that only shortens the listed fields while keeping
+    the other fields unchanged. An empty `summary` means generation failed or output touched the
+    token limit, so the caller must preserve the existing summary or fall back.
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required:
+            - chapterNo
+            - content
+          properties:
+            chapterNo:
+              type: integer
+              minimum: 1
+            title:
+              type: string
+            content:
+              type: string
+            originalSummary:
+              type: string
+              description: Previous three-line output when retryFields is present.
+            retryFields:
+              type: array
+              description: Fields that exceeded their limit on the first pass.
+              items:
+                type: string
+                enum: [plot, characters, openThreads]
+  responses:
+    '200':
+      description: Normalized three-line summary, or empty when generation failed.
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - summary
+            properties:
+              summary:
+                type: string
+    '400':
+      description: Invalid chapter number or empty content.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message:
+                type: string
+    '502':
+      description: LLM call failed.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message:
+                type: string

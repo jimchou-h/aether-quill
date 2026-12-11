@@ -1,0 +1,61 @@
+post:
+  tags:
+    - Projects
+  summary: Adopt a discussion outline into the workbench
+  description: |
+    Re-checks that the target is still the next unsaved chapter, then records the outline and its
+    verified evidence references as workbench pending state. It does not create the chapter,
+    confirm the outline, write the project outline summary, or overwrite existing unsaved content
+    without the client's explicit confirmation. A stale target returns the standard conflict code
+    (1307) and leaves the saved chapter and the draft untouched.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/AdoptDiscussionOutlineRequest'
+  responses:
+    '200':
+      description: Adopted workbench outline
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: object
+                properties:
+                  targetChapterNo:
+                    type: integer
+                  outlineId:
+                    type: string
+                  evidenceRefs:
+                    type: array
+                    items:
+                      $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionEvidenceRef'
+    '400':
+      description: Invalid or stale target chapter
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

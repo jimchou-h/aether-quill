@@ -1,0 +1,4251 @@
+openapi: 3.0.3
+info:
+  title: Aether Quill API
+  description: RAG 小说写作系统 API
+  version: 1.0.0
+  contact:
+    name: Aether Quill Team
+
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+  - url: https://api.aether-quill.com
+    description: Production server
+
+tags:
+  - name: Auth
+    description: Authentication and user management
+  - name: Projects
+    description: Project management
+  - name: Documents
+    description: Document and knowledge base management
+  - name: Generation
+    description: Content generation and drafts
+  - name: PromptConfig
+    description: Prompt configuration and templates
+  - name: Consistency
+    description: Consistency checking for generated content
+  - name: Retrieval
+    description: Knowledge retrieval preview (title-match + vector hybrid merge diagnostics)
+  - name: Observability
+    description: Service observability, metrics, and tracing
+
+paths:
+  /api/auth/login:
+    $ref: './paths/auth/login.yaml'
+  /api/auth/me:
+    $ref: './paths/auth/me.yaml'
+  /api/auth/generation-preferences:
+    $ref: './paths/auth/generation-preferences.yaml'
+  /api/projects:
+    $ref: './paths/projects/index.yaml'
+  /api/projects/{id}:
+    $ref: './paths/projects/by-id.yaml'
+  /api/projects/{id}/author-operations/{operationId}/usage:
+    $ref: './paths/projects/author-operation-usage.yaml'
+  /api/projects/{id}/settings:
+    $ref: './paths/projects/project-settings.yaml'
+  /api/projects/{id}/workspace:
+    $ref: './paths/projects/workspace.yaml'
+  /api/projects/{id}/stats:
+    $ref: './paths/projects/project-stats.yaml'
+  /api/projects/{id}/documents:
+    $ref: './paths/projects/documents.yaml'
+  /api/documents/{id}:
+    $ref: './paths/documents/by-id.yaml'
+  /api/documents/{id}/reindex:
+    $ref: './paths/documents/reindex.yaml'
+  /api/documents/{id}/chunks:
+    $ref: './paths/documents/chunks.yaml'
+  /api/documents/batch-get:
+    $ref: './paths/documents/batch-get.yaml'
+  /api/projects/{id}/prompt-config:
+    $ref: './paths/projects/prompt-config.yaml'
+  /api/projects/{id}/prompt-config/publish:
+    $ref: './paths/projects/prompt-config-publish.yaml'
+  /api/projects/{id}/prompt-config/rollback:
+    $ref: './paths/projects/prompt-config-rollback.yaml'
+  /api/projects/{id}/task-prompts:
+    $ref: './paths/projects/task-prompts.yaml'
+  /api/projects/{id}/task-prompts/{templateKey}:
+    $ref: './paths/projects/task-prompt-by-key.yaml'
+  /api/projects/{id}/task-prompts/{templateKey}/publish:
+    $ref: './paths/projects/task-prompt-publish.yaml'
+  /api/projects/{id}/task-prompts/{templateKey}/rollback:
+    $ref: './paths/projects/task-prompt-rollback.yaml'
+  /api/projects/{id}/editor-chat/stream:
+    $ref: './paths/projects/editor-chat-stream.yaml'
+  /api/projects/{id}/next-chapter-discussion/target:
+    $ref: './paths/projects/next-chapter-discussion-target.yaml'
+  /api/projects/{id}/next-chapter-discussion/persona-cards:
+    $ref: './paths/projects/next-chapter-discussion-persona-cards.yaml'
+  /api/projects/{id}/next-chapter-discussion/stream:
+    $ref: './paths/projects/next-chapter-discussion-stream.yaml'
+  /api/projects/{id}/next-chapter-discussion/outline:
+    $ref: './paths/projects/next-chapter-discussion-outline.yaml'
+  /api/projects/{id}/next-chapter-discussion/adopt:
+    $ref: './paths/projects/next-chapter-discussion-adopt.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/summary:
+    $ref: './paths/projects/chapter-summary-manual.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions:
+    $ref: './paths/projects/chapter-versions.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions/{versionId}:
+    $ref: './paths/projects/chapter-version.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/versions/{versionId}/restore:
+    $ref: './paths/projects/chapter-version-restore.yaml'
+  /api/projects/{id}/discussion/generate-draft/stream:
+    $ref: './paths/projects/discussion-draft-stream.yaml'
+  /api/projects/{id}/knowledge/chapters:
+    $ref: './paths/projects/chapter-upsert.yaml'
+  /api/projects/{id}/personas:
+    $ref: './paths/projects/personas.yaml'
+  /api/projects/{id}/personas/{personaId}:
+    $ref: './paths/projects/persona-by-id.yaml'
+  /api/projects/{id}/personas/{personaId}/publish:
+    $ref: './paths/projects/persona-publish.yaml'
+  /api/projects/{id}/relation-events:
+    $ref: './paths/projects/relation-events.yaml'
+  /api/projects/{id}/relation-events/{eventId}:
+    $ref: './paths/projects/relation-event-by-id.yaml'
+  /api/projects/{id}/event-cards:
+    $ref: './paths/projects/event-cards.yaml'
+  /api/projects/{id}/event-cards/{cardId}:
+    $ref: './paths/projects/event-card-by-id.yaml'
+  /api/projects/{id}/writing-style-samples:
+    $ref: './paths/projects/writing-style-samples.yaml'
+  /api/projects/{id}/writing-style-guide:
+    $ref: './paths/projects/writing-style-guide.yaml'
+  /api/projects/{id}/writing-style-guide/extract:
+    $ref: './paths/projects/writing-style-guide-extract.yaml'
+  /api/projects/{id}/writing-style-samples/{sampleId}:
+    $ref: './paths/projects/writing-style-sample-by-id.yaml'
+  /api/projects/{id}/write/outline:
+    $ref: './paths/projects/write-outline.yaml'
+  /api/projects/{id}/write-context-readiness:
+    $ref: './paths/projects/write-context-readiness.yaml'
+  /api/generate/draft:
+    $ref: './paths/drafts/generate-draft.yaml'
+  /api/summarize:
+    $ref: './paths/rag/summarize.yaml'
+  /api/projects/{id}/knowledge/chapters/summarize:
+    $ref: './paths/projects/chapter-summarize-batch.yaml'
+  /api/projects/{id}/knowledge/chapters/rebuild-summary-memory:
+    $ref: './paths/projects/chapter-rebuild-summary-memory.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/summarize:
+    $ref: './paths/projects/chapter-summarize-by-no.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/relation-events/generate:
+    $ref: './paths/projects/chapter-relation-events-generate.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/event-cards/generate:
+    $ref: './paths/projects/chapter-event-cards-generate.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/structured-info/parse:
+    $ref: './paths/projects/chapter-structured-info-parse.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/after-save:
+    $ref: './paths/projects/chapter-after-save.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/lock:
+    $ref: './paths/projects/chapter-lock-by-no.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/plan:
+    $ref: './paths/projects/chapter-optimize-plan.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/draft:
+    $ref: './paths/projects/chapter-optimize-draft.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/review:
+    $ref: './paths/projects/chapter-optimize-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/continuity-review:
+    $ref: './paths/projects/chapter-optimize-continuity-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/workbench/plan:
+    $ref: './paths/projects/chapter-optimize-workbench-plan.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/workbench/draft:
+    $ref: './paths/projects/chapter-optimize-workbench-draft.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/workbench/review:
+    $ref: './paths/projects/chapter-optimize-workbench-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/workbench/fix-span:
+    $ref: './paths/projects/chapter-optimize-workbench-fix-span.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/ai-review:
+    $ref: './paths/projects/chapter-optimize-ai-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/ai-review/fix:
+    $ref: './paths/projects/chapter-optimize-ai-review-fix.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/apply:
+    $ref: './paths/projects/chapter-optimize-apply.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop:
+    $ref: './paths/projects/chapter-optimize-auto-loop.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop/session:
+    $ref: './paths/projects/chapter-optimize-auto-loop-session.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop/prompt-lab/calls/{callId}:
+    $ref: './paths/projects/chapter-optimize-auto-loop-prompt-lab-call.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop/prompt-lab/replay:
+    $ref: './paths/projects/chapter-optimize-auto-loop-prompt-lab-replay.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/auto-loop/prompt-lab/advise:
+    $ref: './paths/projects/chapter-optimize-auto-loop-prompt-lab-advise.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs:
+    $ref: './paths/projects/chapter-refinement-runs.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs/{runId}:
+    $ref: './paths/projects/chapter-refinement-run-by-id.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs/{runId}/events:
+    $ref: './paths/projects/chapter-refinement-run-events.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs/{runId}/cancel:
+    $ref: './paths/projects/chapter-refinement-run-cancel.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs/{runId}/resume:
+    $ref: './paths/projects/chapter-refinement-run-resume.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/refinement/runs/{runId}/discard:
+    $ref: './paths/projects/chapter-refinement-run-discard.yaml'
+  /api/projects/{id}/knowledge/chapters/import/preview:
+    $ref: './paths/projects/chapter-import-preview.yaml'
+  /api/projects/{id}/knowledge/chapters/import/confirm:
+    $ref: './paths/projects/chapter-import-confirm.yaml'
+  /api/projects/{id}/knowledge/chapters/export:
+    $ref: './paths/projects/chapters-export.yaml'
+  /api/projects/{id}/knowledge/summarize/{jobId}:
+    $ref: './paths/projects/chapter-summarize-job.yaml'
+  /api/preview-retrieval:
+    $ref: './paths/rag/preview-retrieval.yaml'
+  /api/consistency/check:
+    $ref: './paths/consistency/check.yaml'
+  /api/observability/metrics:
+    $ref: './paths/observability/metrics.yaml'
+  /api/observability/traces/{traceId}:
+    $ref: './paths/observability/trace-detail.yaml'
+  /api/observability/logs:
+    get:
+      tags:
+        - Observability
+      summary: Get recent logs
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+      responses:
+        '200':
+          description: Recent logs
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ApiResponse:
+      type: object
+      description: Unified API response envelope
+      required:
+        - code
+        - msg
+        - data
+      properties:
+        code:
+          type: integer
+          description: Response code. 0 for success, non-zero for errors
+          example: 0
+        msg:
+          type: string
+          description: Response message
+          example: success
+        data:
+          description: Response data. Null for errors
+    ErrorResponse:
+      type: object
+      description: Error response envelope
+      required:
+        - code
+        - msg
+        - data
+      properties:
+        code:
+          type: integer
+          description: Error code (non-zero)
+          example: 1001
+        msg:
+          type: string
+          description: Error message
+          example: Invalid token
+        data:
+          type: object
+          nullable: true
+          description: Always null for error responses
+          example: null
+    GenerationTier:
+      type: string
+      enum: [writing, utility]
+      description: 生成任务分级；writing=产出直接进正文，utility=结构化/扫描/摘要等工具任务
+    User:
+      type: object
+      required:
+        - id
+        - email
+        - name
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    LlmChatProviderId:
+      type: string
+      enum: [deepseek, siliconflow]
+      description: 聊天补全厂商（密钥仍来自环境变量）
+    UserGenerationTierPreferences:
+      type: object
+      required:
+        - provider
+        - model
+        - temperature
+      properties:
+        provider:
+          $ref: '#/components/schemas/LlmChatProviderId'
+        model:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: null 表示使用该档位环境默认模型
+        temperature:
+          type: number
+          format: float
+          nullable: true
+          minimum: 0
+          maximum: 2
+          description: |
+            writing：null 表示 env 写作温度；utility：应为 0–2 数值（默认 0.7）
+    UserGenerationPreferences:
+      type: object
+      required:
+        - writing
+        - utility
+      properties:
+        writing:
+          $ref: '#/components/schemas/UserGenerationTierPreferences'
+        utility:
+          $ref: '#/components/schemas/UserGenerationTierPreferences'
+    UserGenerationPreferencesUpdate:
+      type: object
+      properties:
+        writing:
+          $ref: '#/components/schemas/UserGenerationTierPreferences'
+        utility:
+          $ref: '#/components/schemas/UserGenerationTierPreferences'
+    Project:
+      type: object
+      required:
+        - id
+        - name
+        - userId
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        userId:
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DocType:
+      type: string
+      enum: [persona_card, world_setting, reference, lore, other]
+      default: other
+      description: 文档类型。persona_card 角色卡走整文注入，其他类型走段落级检索裁剪
+
+    Document:
+      type: object
+      required:
+        - id
+        - projectId
+        - title
+        - indexStatus
+      properties:
+        id:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        title:
+          type: string
+        content:
+          type: string
+        docType:
+          $ref: '#/components/schemas/DocType'
+        personaId:
+          type: string
+          nullable: true
+          description: |
+            关联人物 ID（仅 persona_card 有意义）。空表示孤儿卡；
+            须属于同一 project。存量可用标题预匹配脚本补全。
+        indexStatus:
+          type: string
+          enum: [pending, indexing, completed, failed, stale]
+          description: |
+            索引生命周期：pending 待索引；indexing 进行中；completed 已索引；
+            failed 失败；stale 正文已变更待重新索引（保存后自动排队）。
+        publishedIndexVersion:
+          type: integer
+          nullable: true
+          description: 当前已发布索引对应的文档版本；历史版本未知时为 null，不随重建或失败改变。
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    DocumentBatchItem:
+      type: object
+      required:
+        - id
+        - title
+        - content
+        - type
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        content:
+          type: string
+        type:
+          type: string
+          description: Inferred document type (persona_card, world_doc, outline_doc, document)
+    RetrievalFullDocument:
+      type: object
+      required:
+        - documentId
+        - title
+        - content
+        - docType
+        - matchedSections
+        - reason
+        - docScore
+        - hitChunkIds
+      properties:
+        documentId:
+          type: string
+        title:
+          type: string
+        content:
+          type: string
+        docType:
+          type: string
+        matchedSections:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+        docScore:
+          type: number
+        hitChunkIds:
+          type: array
+          items:
+            type: string
+        evidenceSource:
+          type: string
+          enum:
+            [
+              title_match,
+              paragraph_crop_by_title,
+              full_document_by_title,
+              vector,
+              vector_full_document,
+            ]
+          description: 证据来源通道（标题匹配 / 段落裁剪 / 向量）
+        dualHit:
+          type: boolean
+          description: 标题匹配与向量通道均命中同一 documentId
+    KnowledgeRetrievalEvidence:
+      type: object
+      properties:
+        chunks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chunk'
+        fullDocuments:
+          type: array
+          items:
+            $ref: '#/components/schemas/RetrievalFullDocument'
+        evidenceText:
+          type: string
+    RetrievalModeParam:
+      type: string
+      enum: [auto, structured_only, vector_only, hybrid]
+      default: auto
+      description: |
+        AQ-360 请求侧检索策略：
+        - `auto`（默认）：有章节锚定时，标题匹配（A）保留全部命中，向量检索（B）按剩余配额补足；
+          无 `structuredMatchingText` 时自动退化为纯向量检索，不再返回空证据。
+        - `structured_only`：仅执行标题匹配（A），不调用向量检索，用于离线回归对比。
+        - `vector_only`：跳过标题匹配，仅执行向量检索（B）。
+        - `hybrid`：强制同时执行 A、B 两路径并合并（章节缺锚定时自动退化为 vector_only）。
+    RetrievalMode:
+      type: string
+      enum: [structured, vector, hybrid, skipped]
+      description: |
+        本次实际生效的检索模式（`mergeTitleAndVectorEvidence` 输出）：
+        structured 仅标题匹配命中；vector 仅向量补充命中；hybrid 两路径均有命中；
+        skipped 两路径均未命中任何文档。
+    PreviewRetrievalRequest:
+      type: object
+      required:
+        - projectId
+        - projectCtx
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        prompt:
+          type: string
+        chapterNo:
+          type: integer
+          minimum: 1
+        useStructuredKb:
+          type: boolean
+          default: true
+          description: 显式关闭后等价于 retrievalMode=vector_only
+        retrievalMode:
+          $ref: '#/components/schemas/RetrievalModeParam'
+        projectCtx:
+          type: object
+          description: 项目上下文快照（大纲摘要、人物设定、章节列表、知识库文档等），字段与 rag-orchestrator 内存上下文一致
+        extraContext:
+          type: object
+    PreviewRetrievalItem:
+      type: object
+      required:
+        - id
+        - pool
+        - title
+        - preview
+        - selected
+      properties:
+        id:
+          type: string
+          description: documentId 或伪 id（如 `prior_tail:3`、`recent:5`、`memory:7`）
+        pool:
+          type: string
+          enum:
+            [
+              prior_chapter_tail,
+              persona_snapshots,
+              persona_card,
+              other_docs,
+              recent_chapters,
+              memory_chapters,
+            ]
+        title:
+          type: string
+        preview:
+          type: string
+        score:
+          type: number
+        selected:
+          type: boolean
+          description: 是否在 token 预算内被实际注入
+        meta:
+          type: object
+          description: |
+            附加诊断信息，知识库类文档（persona_card/other_docs）额外含
+            `evidenceSource`（见 `RetrievalFullDocument.evidenceSource`）与 `dualHit`（boolean）
+    PreviewRetrievalResult:
+      type: object
+      required:
+        - items
+        - tokenBudget
+        - tokenUsed
+        - query
+        - retrievalMode
+        - titleMatchedDocumentIds
+        - vectorDocumentIds
+        - mergedDocumentIds
+        - dualHitDocumentIds
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreviewRetrievalItem'
+        tokenBudget:
+          type: integer
+        tokenUsed:
+          type: integer
+        query:
+          type: string
+        retrievalMode:
+          $ref: '#/components/schemas/RetrievalMode'
+        titleMatchedDocumentIds:
+          type: array
+          items:
+            type: string
+          description: A 路径（标题匹配）命中的文档 id
+        vectorDocumentIds:
+          type: array
+          items:
+            type: string
+          description: B 路径（向量检索）命中的文档 id
+        mergedDocumentIds:
+          type: array
+          items:
+            type: string
+          description: A、B 合并去重后最终参与证据拼装的文档 id（冲突时 A 优先）
+        dualHitDocumentIds:
+          type: array
+          items:
+            type: string
+          description: 同一 documentId 被 A、B 两路径同时命中
+    Chunk:
+      type: object
+      required:
+        - id
+        - documentId
+        - content
+      properties:
+        id:
+          type: string
+          format: uuid
+        documentId:
+          type: string
+          format: uuid
+        content:
+          type: string
+        metadata:
+          type: object
+    ProjectWritingStats:
+      type: object
+      required:
+        - totalCharCount
+        - chapterCharCounts
+        - totalTokens
+        - generationTotal
+        - generationCompleted
+        - generationFailed
+      properties:
+        totalCharCount:
+          type: integer
+          minimum: 0
+        chapterCharCounts:
+          type: array
+          items:
+            type: object
+            required:
+              - chapterNo
+              - charCount
+            properties:
+              chapterNo:
+                type: integer
+                minimum: 1
+              charCount:
+                type: integer
+                minimum: 0
+        totalTokens:
+          type: integer
+          minimum: 0
+        generationTotal:
+          type: integer
+          minimum: 0
+        generationCompleted:
+          type: integer
+          minimum: 0
+        generationFailed:
+          type: integer
+          minimum: 0
+    GenerationTrace:
+      type: object
+      required:
+        - id
+        - projectId
+        - prompt
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        prompt:
+          type: string
+        status:
+          type: string
+          enum: [pending, generating, completed, failed]
+        traceId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+        context:
+          type: object
+          description: |
+            自由格式上下文，记录本次生成实际使用的检索与生成参数（rag-orchestrator 侧写入，字段随任务类型有增减）。
+            AQ-359/360 混合检索相关字段：
+            - `retrieval_mode`（string）：本次实际生效的检索模式，取值 `structured`/`vector`/`hybrid`/`skipped`，
+              对应 `mergeTitleAndVectorEvidence` 的输出（章节锚定场景不再只有纯标题匹配一种路径）。
+            - `title_matched_document_ids`（string[]）：A 路径（`structuredMatchingText` 标题匹配）命中的文档 id。
+            - `vector_document_ids`（string[]）：B 路径（Qdrant 向量检索补充）命中的文档 id。
+            - `evidence_document_ids`（string[]）：经 token 预算裁剪后实际写入 `retrievedEvidence` 的文档 id
+              （A ∪ B 合并去重后的子集，冲突时 A 优先）。
+            - `dual_hit_document_ids`（string[]）：同一 documentId 被 A、B 两路径同时命中。
+            - `retrieval_skipped_no_structured`（boolean）：章节缺少 `structuredMatchingText` 且向量补充也未命中任何文档。
+            其余常见字段：`retrieval_query`、`retrieved_chunk_ids`、`full_documents`
+            （`RetrievalFullDocument[]`，含 `evidenceSource`/`dualHit`）、`generation_tier`、`generation_temperature`。
+    ChapterSummary:
+      type: object
+      required:
+        - chapterNo
+        - summary
+        - summarySource
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        summary:
+          type: string
+        summarySource:
+          type: string
+          enum: [llm, fallback]
+    ChapterSummaryJob:
+      type: object
+      required:
+        - id
+        - projectId
+        - scope
+        - chapterNo
+        - status
+        - totalChapters
+        - processedChapters
+        - chapterNos
+        - summaries
+        - createdAt
+        - completedAt
+        - errorMessage
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        scope:
+          type: string
+          enum: [single, batch]
+        chapterNo:
+          type: integer
+          nullable: true
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        totalChapters:
+          type: integer
+        processedChapters:
+          type: integer
+        chapterNos:
+          type: array
+          items:
+            type: integer
+        summaries:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterSummary'
+        operationUsage:
+          type: object
+          required: [attempts, input, output, cache]
+          properties:
+            attempts:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+            input:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            output:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            cache:
+              $ref: '#/components/schemas/AuthorUsageCount'
+            phases:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+            models:
+              type: object
+              additionalProperties:
+                type: integer
+                minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        errorMessage:
+          type: string
+          nullable: true
+    AuthorUsageCount:
+      type: object
+      required: [covered]
+      properties:
+        tokens:
+          type: integer
+          minimum: 0
+        covered:
+          type: integer
+          minimum: 0
+    ChapterSummaryMemoryRebuildResult:
+      type: object
+      required:
+        - source
+        - total
+        - indexed
+        - failed
+        - skipped
+        - chapters
+      properties:
+        source:
+          type: string
+          enum: [existing, content_fallback]
+        total:
+          type: integer
+        indexed:
+          type: integer
+        failed:
+          type: integer
+        skipped:
+          type: integer
+        chapters:
+          type: array
+          items:
+            type: object
+            required:
+              - chapterNo
+              - status
+            properties:
+              chapterNo:
+                type: integer
+              status:
+                type: string
+                enum: [indexed, skipped, failed]
+              summaryChars:
+                type: integer
+              summarySource:
+                type: string
+                enum: [llm, fallback]
+              error:
+                type: string
+    ChapterRelationEventGenerateResult:
+      type: object
+      required:
+        - chapterNo
+        - removedCount
+        - createdCount
+        - skippedCount
+        - events
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        removedCount:
+          type: integer
+          minimum: 0
+          description: 重新生成前软删除的该章既有关系事件条数
+        createdCount:
+          type: integer
+          minimum: 0
+        skippedCount:
+          type: integer
+          minimum: 0
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelationEvent'
+    ProjectSettings:
+      type: object
+      required:
+        - systemPromptText
+        - activePersonaId
+        - chapterSummaryPromptCount
+        - chapterSummaryMemoryCount
+        - priorChapterTailChars
+        - contextExcerptMaxChars
+        - outlineMaxChars
+        - personaProfileMaxChars
+        - relationMemoMaxChars
+        - generationTemperature
+        - updatePersonaOnSave
+        - generateRelationEventsOnSave
+        - parseStructuredInfoOnSave
+        - chapterOptimizeSegmentCharSize
+        - contentSafetyScanEnabled
+        - contentSafetyCustomRules
+        - chapterReviewRules
+        - chapterReviewRulesVersion
+        - writingStyleGuide
+        - updatedAt
+      properties:
+        systemPromptText:
+          type: string
+          description: 项目级系统提示词（与 Prompt 配置可并存，生成链路以本字段为准）
+        activePersonaId:
+          type: string
+          nullable: true
+          description: 当前启用的已发布人物卡 ID
+        chapterSummaryPromptCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+          default: 3
+          description: 叙事上下文中注入的「当前章之前」章节摘要条数；0 表示不注入
+        chapterSummaryMemoryCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+          default: 3
+          description: 语义记忆池：向量检索历史章节摘要条数；0 表示不注入
+        priorChapterTailChars:
+          type: integer
+          minimum: 0
+          maximum: 2000
+          default: 800
+          description: 写第 N 章时注入第 N-1 章正文末尾字符数；0 表示关闭前章衔接段
+        contextExcerptMaxChars:
+          type: integer
+          minimum: 200
+          maximum: 800
+          default: 400
+          description: 前序章节无摘要时，降级 excerpt 最大长度（取正文尾部）
+        outlineMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+          default: 4000
+          description: |
+            叙事上下文【大纲总结】最大字符；0 表示不注入。
+            超预算时按本章匹配文本做检索式区段注入，否则头部截断。
+        personaProfileMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+          default: 2000
+          description: |
+            出场人物静态设定卡（或回退简介）每块最大字符；0 表示不注入静态卡正文。
+        relationMemoMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+          default: 2000
+          description: 关系备忘（身份关系 + 已选关系事件）合计最大字符；0 表示不注入
+        generationTemperature:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 2
+          default: 0.7
+          description: 工具级采样温度（大纲、验收、摘要等）；未配置写作温度时亦作全局回退，与 PROVIDER_TEMPERATURE_UTILITY / PROVIDER_TEMPERATURE 对齐
+        generationWritingModel:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: 项目级写作模型覆盖；null 表示使用环境变量 PROVIDER_MODEL_WRITING 或回退 PROVIDER_MODEL
+        generationUtilityModel:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: 项目级工具模型覆盖；null 表示使用环境变量 PROVIDER_MODEL_UTILITY 或回退 PROVIDER_MODEL
+        writingGenerationTemperature:
+          type: number
+          format: float
+          nullable: true
+          minimum: 0
+          maximum: 2
+          description: 写作级采样温度覆盖；null 表示使用环境变量 PROVIDER_TEMPERATURE_WRITING（默认约 0.9）
+        updatePersonaOnSave:
+          type: boolean
+          default: true
+          description: 保存章节时自动更新人物出场状态
+        generateRelationEventsOnSave:
+          type: boolean
+          default: true
+          description: 保存章节时自动生成关系事件
+        eventCardMemoryEnabled:
+          type: boolean
+          default: false
+          description: |
+            是否向续写/文笔优化注入【跨章记忆】事件卡。默认 false，关闭时改写行为与现网一致。
+        generateEventCardsOnSave:
+          type: boolean
+          default: false
+          description: 保存章节或应用文笔优化后自动抽取事件卡
+        parseStructuredInfoOnSave:
+          type: boolean
+          default: true
+          description: 保存章节时自动解析结构化信息（matchingText，供检索标题匹配）
+        chapterOptimizeSegmentCharSize:
+          type: integer
+          minimum: 0
+          maximum: 20000
+          default: 3000
+          description: 章节优化方案阶段按字数切分诊断时每段目标字数；0 表示不按字数分段（始终整章方案）
+        contentSafetyScanEnabled:
+          type: boolean
+          default: true
+          description: 是否对 AI 生成/改写后的用户可见正文执行内容安全硬规则扫描
+        contentSafetyCustomRules:
+          type: array
+          description: 项目自定义禁用词（与系统默认规则合并扫描）
+          items:
+            $ref: '#/components/schemas/ProjectContentSafetyRule'
+        chapterReviewRules:
+          type: array
+          maxItems: 50
+          description: 项目 AI 验收规则；仅启用的规则参与成稿验收
+          items:
+            $ref: '#/components/schemas/ProjectChapterReviewRule'
+        chapterReviewRulesVersion:
+          type: string
+          description: 启用规则稳定哈希；规则变更后旧验收/修复清单据此失效
+          example: 'r1:0123456789abcdef'
+        writingStyleGuide:
+          $ref: '#/components/schemas/ProjectWritingStyleGuide'
+        updatedAt:
+          type: string
+          format: date-time
+    ProjectSettingsUpdate:
+      type: object
+      properties:
+        systemPromptText:
+          type: string
+        activePersonaId:
+          type: string
+          nullable: true
+        chapterSummaryPromptCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+        chapterSummaryMemoryCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+        priorChapterTailChars:
+          type: integer
+          minimum: 0
+          maximum: 2000
+        contextExcerptMaxChars:
+          type: integer
+          minimum: 200
+          maximum: 800
+        outlineMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+        personaProfileMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+        relationMemoMaxChars:
+          type: integer
+          minimum: 0
+          maximum: 8000
+        generationTemperature:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 2
+          description: 工具级采样温度
+        generationWritingModel:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: 写作模型覆盖；传 null 清除
+        generationUtilityModel:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: 工具模型覆盖；传 null 清除
+        writingGenerationTemperature:
+          type: number
+          format: float
+          nullable: true
+          minimum: 0
+          maximum: 2
+          description: 写作级温度覆盖；传 null 清除
+        updatePersonaOnSave:
+          type: boolean
+          description: 保存章节时自动更新人物出场状态
+        generateRelationEventsOnSave:
+          type: boolean
+          description: 保存章节时自动生成关系事件
+        eventCardMemoryEnabled:
+          type: boolean
+          description: 是否向续写/文笔优化注入【跨章记忆】事件卡
+        generateEventCardsOnSave:
+          type: boolean
+          description: 保存章节或应用文笔优化后自动抽取事件卡
+        parseStructuredInfoOnSave:
+          type: boolean
+          description: 保存章节时自动解析结构化信息（matchingText）
+        chapterOptimizeSegmentCharSize:
+          type: integer
+          minimum: 0
+          maximum: 20000
+          description: 章节优化方案分段字数；0 表示不按字数分段
+        contentSafetyScanEnabled:
+          type: boolean
+          description: 是否启用内容安全硬规则扫描
+        contentSafetyCustomRules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectContentSafetyRule'
+        chapterReviewRules:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/ProjectChapterReviewRule'
+        chapterReviewRulesAppend:
+          allOf:
+            - $ref: '#/components/schemas/ProjectChapterReviewRule'
+          description: 服务端原子追加一条验收规则；同 id 已存在时不重复添加，不能与 chapterReviewRules 同时传
+    ProjectContentSafetyRule:
+      type: object
+      required:
+        - id
+        - pattern
+        - severity
+        - enabled
+      properties:
+        id:
+          type: string
+          description: 规则 UUID，项目内唯一
+        pattern:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: 禁用词或短语（关键词匹配）
+        severity:
+          $ref: '#/components/schemas/ContentSafetySeverity'
+        enabled:
+          type: boolean
+          default: true
+          description: 是否参与扫描
+    ContentSafetySeverity:
+      type: string
+      enum: [low, medium, high]
+    ProjectChapterReviewRule:
+      type: object
+      required:
+        - id
+        - text
+        - enabled
+      properties:
+        id:
+          type: string
+          maxLength: 64
+          description: 规则 ID，项目内唯一
+        text:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 自然语言验收规则正文
+        example:
+          type: string
+          maxLength: 1000
+          description: 可选正反例，帮助模型区分该改与不该改
+        enabled:
+          type: boolean
+          default: true
+          description: 是否参与验收；停用规则不进入模型调用
+    ContentSafetyAction:
+      type: string
+      enum: [mark, replace, rewrite_sentence, block]
+    ContentSafetyHit:
+      type: object
+      required:
+        - ruleId
+        - severity
+        - startOffset
+        - endOffset
+        - matchedText
+        - normalizedMatchedText
+        - action
+      properties:
+        ruleId:
+          type: string
+        severity:
+          $ref: '#/components/schemas/ContentSafetySeverity'
+        startOffset:
+          type: integer
+          minimum: 0
+        endOffset:
+          type: integer
+          minimum: 0
+        matchedText:
+          type: string
+        normalizedMatchedText:
+          type: string
+        action:
+          $ref: '#/components/schemas/ContentSafetyAction'
+    ContentSafetyScanResult:
+      type: object
+      required:
+        - hits
+        - blocked
+        - scanEnabled
+        - rewriteAttempts
+      properties:
+        hits:
+          type: array
+          items:
+            $ref: '#/components/schemas/ContentSafetyHit'
+        blocked:
+          type: boolean
+        blockReason:
+          type: string
+        scanEnabled:
+          type: boolean
+        rewriteAttempts:
+          type: integer
+          minimum: 0
+        finalText:
+          type: string
+          description: 扫描/改写后的最终正文（若与流式输出不同则返回）
+    AiTaskProgressEvent:
+      type: object
+      required:
+        - traceId
+        - taskKey
+        - stage
+        - message
+      properties:
+        traceId:
+          type: string
+        taskKey:
+          type: string
+        stage:
+          type: string
+          description: |
+            任务阶段。常见值：`start`、`progress`、`done`、`error`、`cancelled`。
+            客户端通过 `AbortSignal` 中断 fetch/SSE 时，前端应将进度面板置为 `cancelled`（服务端连接关闭后停止写流）。
+          enum:
+            - start
+            - progress
+            - done
+            - error
+            - cancelled
+        message:
+          type: string
+        currentStep:
+          type: integer
+          minimum: 0
+        totalSteps:
+          type: integer
+          minimum: 0
+        percent:
+          type: number
+          minimum: 0
+          maximum: 100
+    SseStreamAbortSemantics:
+      type: object
+      description: |
+        所有 `text/event-stream` 响应遵循统一中断语义：
+        - 客户端使用 `fetch` + `AbortController` 断开连接即视为取消任务；
+        - 服务端在 `req`/`res` `close` 后不再 `write` SSE 事件；
+        - 已创建的 session（分步精修、合规检验等）保留，用户可重试同一 phase/module；
+        - 取消不等同于 `error` 事件，前端展示「已中断」态。
+      properties:
+        clientAbort:
+          type: string
+          enum:
+            - fetch_abort_signal
+        serverBehavior:
+          type: string
+          enum:
+            - stop_writing_on_disconnect
+    WriteContextReadiness:
+      type: object
+      required:
+        - chapterNo
+        - priorChapterExists
+        - priorChaptersMissingSummary
+        - recommendedActions
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        priorChapterExists:
+          type: boolean
+          description: 是否存在第 N-1 章正文
+        priorChaptersMissingSummary:
+          type: array
+          items:
+            type: integer
+          description: 章号 < N 且缺少摘要的章节列表（升序）
+        priorChapterMissingPersonaStates:
+          type: array
+          items:
+            type: string
+          description: 上一章明确出场且缺少基于当前正文的章末状态的已建档人物名单
+        recommendedActions:
+          type: array
+          items:
+            type: string
+            enum:
+              - batch_summarize
+          description: 建议操作（非强制）
+    Persona:
+      type: object
+      required:
+        - id
+        - name
+        - profile
+        - state
+        - status
+        - relationEventIds
+        - appearedChapterNos
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        profile:
+          type: string
+          description: Merged persona profile, tone, and constraints text
+        state:
+          type: string
+          description: Current narrative state for the persona
+        status:
+          type: string
+          enum: [draft, published]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        relationEventIds:
+          type: array
+          items:
+            type: string
+          description: Relation events linked to this persona (auto-maintained)
+        appearedChapterNos:
+          type: array
+          items:
+            type: integer
+          description: Chapter numbers where this persona appears in body text
+        lastAppearedChapterNo:
+          type: integer
+          nullable: true
+          description: Latest chapter number where this persona appeared
+        chapterStates:
+          type: array
+          description: 按章结构化快照（着装 + 瞬时状态）
+          items:
+            $ref: '#/components/schemas/PersonaChapterStateRecord'
+    PersonaSnapshot:
+      type: object
+      properties:
+        clothing:
+          type: string
+          description: 着装
+        appearance:
+          type: string
+          description: 外貌特征
+        status:
+          type: string
+          description: 瞬时状态（情绪、伤势等）
+        location:
+          type: string
+          description: 位置
+        possessions:
+          type: string
+          description: 关键持有物
+    PersonaChapterStateRecord:
+      type: object
+      required:
+        - chapterNo
+        - appeared
+        - snapshot
+        - summaryLine
+        - updatedAt
+      properties:
+        chapterNo:
+          type: integer
+        appeared:
+          type: boolean
+        snapshot:
+          $ref: '#/components/schemas/PersonaSnapshot'
+        summaryLine:
+          type: string
+          description: 一行摘要（含着装与状态）
+        sourceContentHash:
+          type: string
+          description: 提取快照时的章节正文哈希，旧快照可缺省
+        updatedAt:
+          type: string
+          format: date-time
+    PromptConfig:
+      type: object
+      required:
+        - id
+        - projectId
+        - systemPromptText
+      properties:
+        id:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        systemPromptText:
+          type: string
+          description: System prompt text for generation
+        version:
+          type: integer
+        isPublished:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    TaskPromptListItem:
+      type: object
+      required:
+        - templateKey
+        - name
+        - defaultText
+        - draftText
+        - publishedText
+        - version
+        - hasCustomDraft
+        - hasCustomPublished
+      properties:
+        templateKey:
+          type: string
+        name:
+          type: string
+        defaultText:
+          type: string
+        draftText:
+          type: string
+        publishedText:
+          type: string
+        version:
+          type: integer
+        hasCustomDraft:
+          type: boolean
+        hasCustomPublished:
+          type: boolean
+        updatedAt:
+          type: string
+          format: date-time
+    TaskPromptDetail:
+      allOf:
+        - $ref: '#/components/schemas/TaskPromptListItem'
+    TaskPromptPublishResult:
+      type: object
+      required:
+        - templateKey
+        - version
+        - publishedAt
+      properties:
+        templateKey:
+          type: string
+        version:
+          type: integer
+        publishedAt:
+          type: string
+          format: date-time
+    TaskPromptRollbackResult:
+      type: object
+      required:
+        - templateKey
+        - version
+        - rolledBackAt
+      properties:
+        templateKey:
+          type: string
+        version:
+          type: integer
+        rolledBackAt:
+          type: string
+          format: date-time
+    RelationEvent:
+      type: object
+      required:
+        - id
+        - projectId
+        - protagonist
+        - counterparty
+        - actors
+        - summary
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        protagonist:
+          type: string
+        counterparty:
+          type: string
+        actors:
+          type: array
+          items:
+            type: string
+        summary:
+          type: string
+        evidenceSnippet:
+          type: string
+        chapterNo:
+          type: integer
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+        protagonistPersonaId:
+          type: string
+          nullable: true
+          description: Linked persona id for protagonist
+        counterpartyPersonaId:
+          type: string
+          nullable: true
+          description: Linked persona id for counterparty
+    RelationEventInput:
+      type: object
+      required:
+        - counterparty
+        - summary
+      properties:
+        protagonist:
+          type: string
+        counterparty:
+          type: string
+        actors:
+          type: array
+          items:
+            type: string
+        summary:
+          type: string
+        evidenceSnippet:
+          type: string
+        chapterNo:
+          type: integer
+          nullable: true
+    EventCard:
+      type: object
+      required:
+        - id
+        - projectId
+        - chapterNo
+        - beat
+        - entities
+        - kind
+        - status
+        - evidence
+        - source
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        chapterNo:
+          type: integer
+        beat:
+          type: string
+          maxLength: 80
+        entities:
+          type: array
+          items:
+            type: string
+        kind:
+          type: string
+          enum: [foreshadow, relation, ability, promise, object, other]
+        status:
+          type: string
+          enum: [open, paid, fact]
+        evidence:
+          type: string
+        source:
+          type: string
+          enum: [auto, user_edit]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        deletedAt:
+          type: string
+          format: date-time
+          nullable: true
+    EventCardUpdateInput:
+      type: object
+      properties:
+        beat:
+          type: string
+          maxLength: 80
+        entities:
+          type: array
+          items:
+            type: string
+        kind:
+          type: string
+          enum: [foreshadow, relation, ability, promise, object, other]
+        status:
+          type: string
+          enum: [open, paid, fact]
+        evidence:
+          type: string
+    WritingStyleSampleSceneType:
+      type: string
+      enum: [dialogue, action, intimate, atmosphere]
+      description: |
+        场景类型：dialogue=对白戏，action=动作戏，intimate=亲密戏，atmosphere=心理氛围
+    WritingStyleSample:
+      type: object
+      required:
+        - id
+        - text
+        - sceneType
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        text:
+          type: string
+          minLength: 50
+          maxLength: 800
+          description: 建议 200~500 字的文风正样本
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        sourceChapterNo:
+          type: integer
+          minimum: 1
+          description: 来源章节号（可选）
+        label:
+          type: string
+          maxLength: 80
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    WritingStyleSampleInput:
+      type: object
+      required:
+        - text
+        - sceneType
+      properties:
+        text:
+          type: string
+          minLength: 50
+          maxLength: 800
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        sourceChapterNo:
+          type: integer
+          minimum: 1
+          nullable: true
+        label:
+          type: string
+          maxLength: 80
+    WritingStyleSamplePatch:
+      type: object
+      properties:
+        text:
+          type: string
+          minLength: 50
+          maxLength: 800
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        sourceChapterNo:
+          type: integer
+          minimum: 1
+          nullable: true
+        label:
+          type: string
+          maxLength: 80
+    WritingStyleGuideScope:
+      type: string
+      enum: [book, scene, pov, character]
+      description: book=全书；scene=指定场景；pov=指定叙述视角；character=指定角色
+    WritingStyleGuideEvidence:
+      type: object
+      required:
+        - chapterNo
+        - chapterTitle
+        - chapterUpdatedAt
+        - contentHash
+        - quote
+        - startOffset
+        - endOffset
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        chapterTitle:
+          type: string
+        chapterUpdatedAt:
+          type: string
+          format: date-time
+        contentHash:
+          type: string
+        quote:
+          type: string
+          minLength: 1
+          maxLength: 300
+          description: 来源章节中逐字连续的原文片段
+        startOffset:
+          type: integer
+          minimum: 0
+        endOffset:
+          type: integer
+          minimum: 1
+        observation:
+          type: string
+          maxLength: 500
+    WritingStyleGuideEntry:
+      type: object
+      required:
+        - id
+        - text
+        - scope
+        - source
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: 可执行的写法要求
+        scope:
+          $ref: '#/components/schemas/WritingStyleGuideScope'
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        pov:
+          type: string
+          maxLength: 40
+        characterId:
+          type: string
+          maxLength: 64
+        characterName:
+          type: string
+          maxLength: 40
+        exception:
+          type: string
+          maxLength: 500
+        source:
+          type: string
+          enum: [extracted, manual]
+        evidence:
+          $ref: '#/components/schemas/WritingStyleGuideEvidence'
+        additionalEvidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEvidence'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    ProjectWritingStyleGuide:
+      type: object
+      required:
+        - version
+        - entries
+        - updatedAt
+      properties:
+        version:
+          type: integer
+          minimum: 0
+          description: 每次保存递增；0 表示尚未保存过
+        entries:
+          type: array
+          description: 已保存的完整指南；历史指南可能超过 20 条，读取时不得截断，作者需在界面整理后再保存
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEntry'
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+    WritingStyleGuideUpdate:
+      type: object
+      required:
+        - baseVersion
+        - entries
+      properties:
+        baseVersion:
+          type: integer
+          minimum: 0
+          description: 客户端读取到的指南版本；与服务端不一致时返回 1348
+        entries:
+          type: array
+          maxItems: 20
+          description: 作者确认后的完整指南列表；未提交的条目视为删除
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideEntry'
+    WritingStyleGuideExtractRequest:
+      type: object
+      required:
+        - chapterNos
+      properties:
+        chapterNos:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            type: integer
+            minimum: 1
+          description: 本项目已保存正文的章节号；合计不得超过 60000 字
+        chapterVersions:
+          type: array
+          maxItems: 3
+          items:
+            type: object
+            required:
+              - chapterNo
+            properties:
+              chapterNo:
+                type: integer
+                minimum: 1
+              contentHash:
+                type: string
+              updatedAt:
+                type: string
+                format: date-time
+          description: 可选：请求方看到的选择版本；与当前保存版本不一致时返回 1346
+    WritingStyleGuideSuggestion:
+      type: object
+      required:
+        - suggestionId
+        - action
+        - text
+        - scope
+        - reason
+        - confidence
+        - evidence
+      properties:
+        suggestionId:
+          type: string
+        action:
+          type: string
+          enum: [add, replace, merge, evidence]
+        baseEntryId:
+          type: string
+          description: 替换、合并和补证据所对应的现有条目 id
+        text:
+          type: string
+        scope:
+          $ref: '#/components/schemas/WritingStyleGuideScope'
+        sceneType:
+          $ref: '#/components/schemas/WritingStyleSampleSceneType'
+        pov:
+          type: string
+        characterId:
+          type: string
+        characterName:
+          type: string
+        exception:
+          type: string
+        reason:
+          type: string
+        confidence:
+          type: string
+          enum: [high, low]
+        evidence:
+          $ref: '#/components/schemas/WritingStyleGuideEvidence'
+    WritingStyleGuideExtractResult:
+      type: object
+      required:
+        - traceId
+        - guideVersion
+        - chapters
+        - suggestions
+        - unverified
+      properties:
+        traceId:
+          type: string
+        guideVersion:
+          type: integer
+          minimum: 0
+        chapters:
+          type: array
+          items:
+            type: object
+            required: [chapterNo, title, updatedAt, contentHash]
+            properties:
+              chapterNo:
+                type: integer
+              title:
+                type: string
+              updatedAt:
+                type: string
+                format: date-time
+              contentHash:
+                type: string
+        suggestions:
+          type: array
+          items:
+            $ref: '#/components/schemas/WritingStyleGuideSuggestion'
+        unverified:
+          type: array
+          items:
+            type: object
+            required: [quote, reason]
+            properties:
+              chapterNo:
+                type: integer
+                nullable: true
+              quote:
+                type: string
+              reason:
+                type: string
+    PersonaIdentityRelation:
+      type: object
+      required:
+        - id
+        - projectId
+        - fromPersonaId
+        - toPersonaId
+        - relation
+        - source
+        - chapterNo
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        fromPersonaId:
+          type: string
+          description: 关系主体人物 ID（from 是 to 的 relation）
+        toPersonaId:
+          type: string
+          description: 关系客体人物 ID
+        relation:
+          type: string
+          description: 身份称谓，如「师父」表示 from 是 to 的师父
+        source:
+          type: string
+          enum: [llm, manual]
+        chapterNo:
+          type: integer
+          nullable: true
+          description: 最近确认该关系的章节号
+        evidenceSnippet:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    WorkspaceChapterStructuredInfo:
+      type: object
+      required:
+        - matchingText
+      properties:
+        matchingText:
+          type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        personaKeywordSupplements:
+          type: array
+          items:
+            type: string
+        narrativeSummary:
+          type: string
+        parseSource:
+          type: string
+          enum: [workbench, chapter]
+        parsedAt:
+          type: string
+        lastError:
+          type: string
+    WorkspaceChapter:
+      type: object
+      required:
+        - chapterNo
+        - title
+        - content
+        - summary
+        - updatedAt
+        - isLocked
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+        content:
+          type: string
+        contentHash:
+          type: string
+        summary:
+          type: string
+        summarySource:
+          type: string
+          enum: [llm, fallback]
+        summaryUpdatedAt:
+          type: string
+          format: date-time
+        summaryStale:
+          type: boolean
+          description: 摘要是否早于当前正文
+        structuredInfo:
+          $ref: '#/components/schemas/WorkspaceChapterStructuredInfo'
+        updatedAt:
+          type: string
+          format: date-time
+        isLocked:
+          type: boolean
+          default: false
+          description: 作者锁定标记；纯标识，不限制编辑、保存、删除或 AI 优化
+    ProjectKnowledgeSnapshot:
+      type: object
+      required:
+        - outlineSummary
+        - chapters
+        - indexVersion
+        - lastIndexedAt
+      properties:
+        outlineSummary:
+          type: string
+        chapters:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkspaceChapter'
+        workbenchStructuredByChapter:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/WorkspaceChapterStructuredInfo'
+          description: 工作台预写章节的结构化匹配（键为章号字符串）
+        indexVersion:
+          type: integer
+        lastIndexedAt:
+          type: string
+          format: date-time
+          nullable: true
+    IndexJob:
+      type: object
+      required:
+        - id
+        - projectId
+        - mode
+        - status
+        - totalChapters
+        - processedChapters
+        - createdAt
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        mode:
+          type: string
+          enum: [full, incremental]
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        totalChapters:
+          type: integer
+        processedChapters:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+        errorMessage:
+          type: string
+          nullable: true
+    ProjectWorkspaceSnapshot:
+      type: object
+      required:
+        - project
+        - settings
+        - personas
+        - knowledge
+        - identityRelations
+        - latestIndexJob
+        - latestSummaryJob
+      properties:
+        project:
+          $ref: '#/components/schemas/Project'
+        settings:
+          $ref: '#/components/schemas/ProjectSettings'
+        personas:
+          type: array
+          items:
+            $ref: '#/components/schemas/Persona'
+        knowledge:
+          $ref: '#/components/schemas/ProjectKnowledgeSnapshot'
+        identityRelations:
+          type: array
+          items:
+            $ref: '#/components/schemas/PersonaIdentityRelation'
+          description: 项目级稳定身份关系（LLM 摘要抽取或后续手动维护）
+        latestIndexJob:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/IndexJob'
+        latestSummaryJob:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ChapterSummaryJob'
+    UsedRelationEvent:
+      type: object
+      required:
+        - id
+        - protagonist
+        - counterparty
+        - summary
+      properties:
+        id:
+          type: string
+        protagonist:
+          type: string
+        counterparty:
+          type: string
+        summary:
+          type: string
+        evidenceSnippet:
+          type: string
+        chapterNo:
+          type: integer
+          nullable: true
+    WriteChapterTaskFields:
+      type: object
+      required:
+        - chapterNo
+        - goal
+        - pov
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        goal:
+          type: string
+        pov:
+          type: string
+        mustInclude:
+          type: array
+          items:
+            type: string
+        avoid:
+          type: array
+          items:
+            type: string
+        targetWords:
+          type: integer
+          minimum: 1
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        selectedEventIds:
+          type: array
+          items:
+            type: string
+    WriteChapterOutlineRequest:
+      allOf:
+        - $ref: '#/components/schemas/WriteChapterTaskFields'
+        - type: object
+          properties:
+            selectedEvidenceIds:
+              type: array
+              items:
+                type: string
+    WriteChapterOutlineBasis:
+      type: object
+      properties:
+        usedPersonaId:
+          type: string
+          nullable: true
+        outlineUsed:
+          type: boolean
+        recentChapterCount:
+          type: integer
+        usedRelationEvents:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsedRelationEvent'
+    EvidenceSelectionReceipt:
+      type: object
+      properties:
+        includedIds:
+          type: array
+          items: { type: string }
+        unavailableIds:
+          type: array
+          items: { type: string }
+        unknownIds:
+          type: array
+          items: { type: string }
+    WriteChapterOutlineResult:
+      type: object
+      required:
+        - traceId
+        - outlineId
+        - outlineText
+        - basis
+      properties:
+        evidenceSelection:
+          $ref: '#/components/schemas/EvidenceSelectionReceipt'
+        traceId:
+          type: string
+        outlineId:
+          type: string
+        outlineText:
+          type: string
+        basis:
+          $ref: '#/components/schemas/WriteChapterOutlineBasis'
+    WriteChapterConfirmedOutline:
+      type: object
+      properties:
+        outlineId:
+          type: string
+          description: 大纲阶段生成的 outlineId，用于 trace 关联
+        outlineTraceId:
+          type: string
+          description: 大纲生成 traceId，正文 trace 将记录此字段
+        confirmedOutlineText:
+          type: string
+          description: 用户确认后的章节大纲全文（正文生成必填）
+      required:
+        - confirmedOutlineText
+    WriteChapterRequest:
+      allOf:
+        - $ref: '#/components/schemas/WriteChapterTaskFields'
+        - $ref: '#/components/schemas/WriteChapterConfirmedOutline'
+    GenerateWorkbenchDraftRequest:
+      type: object
+      required:
+        - projectId
+        - task
+        - confirmedOutlineText
+      properties:
+        projectId:
+          type: string
+        task:
+          $ref: '#/components/schemas/WriteChapterTaskFields'
+        confirmedOutlineText:
+          type: string
+          description: 已确认的章节大纲全文
+        outlineId:
+          type: string
+        outlineTraceId:
+          type: string
+        citations:
+          type: array
+          items:
+            type: object
+            properties:
+              sourceType:
+                type: string
+              sourceId:
+                type: string
+              snippet:
+                type: string
+        discussionSources:
+          type: array
+          maxItems: 12
+          description: |
+            Verified evidence references handed over from the next-chapter discussion. The server
+            re-validates chapter number, summary fingerprint and outline relevance before use.
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+        temperature:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 2
+    WriteChapterResult:
+      type: object
+      required:
+        - draftText
+        - reasoningBrief
+        - citations
+        - consistencyNotes
+        - context
+        - autoUpdates
+      properties:
+        draftText:
+          type: string
+        reasoningBrief:
+          type: string
+        citations:
+          type: array
+          items:
+            type: object
+            properties:
+              sourceType:
+                type: string
+              sourceId:
+                type: string
+              snippet:
+                type: string
+        consistencyNotes:
+          type: array
+          items:
+            type: object
+            properties:
+              level:
+                type: string
+                enum: [info, warning, block]
+              message:
+                type: string
+        usedRelationEvents:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsedRelationEvent'
+        context:
+          type: object
+          properties:
+            projectId:
+              type: string
+            chapterNo:
+              type: integer
+            usedPersonaId:
+              type: string
+              nullable: true
+            outlineUsed:
+              type: boolean
+            recentChapterCount:
+              type: integer
+            targetWords:
+              type: integer
+              nullable: true
+        autoUpdates:
+          type: object
+          properties:
+            chapterUpdated:
+              type: boolean
+            outlineUpdated:
+              type: boolean
+            personaUpdated:
+              type: boolean
+            updateLine:
+              type: string
+    ChapterStructuredInfo:
+      type: object
+      required:
+        - matchingText
+      properties:
+        matchingText:
+          type: string
+          description: 用于与知识库文档标题做匹配的拼接文本
+        keywords:
+          type: array
+          items:
+            type: string
+        narrativeSummary:
+          type: string
+          description: 供作者快速核对解析是否贴合意图
+        parseSource:
+          type: string
+          enum: [workbench, chapter]
+        parsedAt:
+          type: string
+          format: date-time
+        lastError:
+          type: string
+    StructuredInfoParseRequest:
+      type: object
+      required:
+        - mode
+      properties:
+        mode:
+          type: string
+          enum: [workbench, chapter]
+        goal:
+          type: string
+        pov:
+          type: string
+        mustInclude:
+          type: array
+          items:
+            type: string
+        avoid:
+          type: array
+          items:
+            type: string
+      description: |
+        `workbench` 模式需提供本章目标相关字段（可与表单一致）；`chapter` 模式使用服务端已保存的章节正文。
+    StructuredInfoParseResult:
+      type: object
+      required:
+        - chapter
+        - structuredInfo
+      properties:
+        chapter:
+          type: object
+          required:
+            - chapterNo
+            - title
+            - content
+            - summary
+            - updatedAt
+          properties:
+            chapterNo:
+              type: integer
+            title:
+              type: string
+            content:
+              type: string
+            summary:
+              type: string
+            summarySource:
+              type: string
+              enum: [llm, fallback]
+            summaryUpdatedAt:
+              type: string
+              format: date-time
+            structuredInfo:
+              $ref: '#/components/schemas/ChapterStructuredInfo'
+            updatedAt:
+              type: string
+              format: date-time
+        structuredInfo:
+          $ref: '#/components/schemas/ChapterStructuredInfo'
+    ChapterOptimizationBasis:
+      type: object
+      required:
+        - usedPersonaId
+        - outlineUsed
+        - chapterSummaryCount
+        - usedRelationEvents
+      properties:
+        usedPersonaId:
+          type: string
+          nullable: true
+        outlineUsed:
+          type: boolean
+        chapterSummaryCount:
+          type: integer
+          minimum: 0
+        usedRelationEvents:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsedRelationEvent'
+    ChapterOptimizationPlanRequest:
+      type: object
+      required:
+        - instruction
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: User-provided optimization request for the chapter.
+        currentPlanText:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: 当前可编辑优化方案；与 revisionFeedback 同时提供时，AI 基于该版本调整方案。
+        revisionFeedback:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: 本轮方案修改意见；与 currentPlanText 同时提供，支持重复多轮调整。
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        selectedEventIds:
+          type: array
+          items:
+            type: string
+        existingSegmentDiagnoses:
+          type: array
+          items:
+            type: string
+          description: |
+            Partial per-segment diagnoses from a prior failed run. Used with
+            resumeFromSegmentIndex to retry only the failed segment onward.
+        resumeFromSegmentIndex:
+          type: integer
+          minimum: 1
+          description: |
+            1-based segment index to resume from after a partial failure (must match
+            existingSegmentDiagnoses length + 1).
+    ChapterOptimizationPlanResult:
+      type: object
+      required:
+        - planText
+        - planId
+        - traceId
+        - basis
+      properties:
+        planText:
+          type: string
+          description: Optimization plan text returned by the model.
+        planId:
+          type: string
+          description: Stable identifier for the plan, used to correlate the draft step trace.
+        traceId:
+          type: string
+        basis:
+          $ref: '#/components/schemas/ChapterOptimizationBasis'
+        optimizationMode:
+          type: string
+          enum: [single, segmented]
+          description: Whether the plan was generated as a whole chapter or via segmented diagnosis.
+        segmentTotal:
+          type: integer
+          minimum: 1
+          description: Number of segments used for long-chapter optimization.
+        strategyLabel:
+          type: string
+          description: Human-readable strategy label (e.g. 整章优化 / 2 段优化).
+        segmentDiagnoses:
+          type: array
+          items:
+            type: string
+          description: |
+            Per-segment diagnosis texts for long chapters. Omitted for single-segment optimization.
+            Pass back to the draft step for segment-local prompts.
+    ChapterOptimizationStrategy:
+      type: object
+      required:
+        - optimizationMode
+        - segmentTotal
+        - strategyLabel
+        - inputChapterChars
+      properties:
+        optimizationMode:
+          type: string
+          enum: [single, segmented]
+        segmentTotal:
+          type: integer
+          minimum: 0
+        strategyLabel:
+          type: string
+        inputChapterChars:
+          type: integer
+          minimum: 0
+    ChapterOptimizationStageEvent:
+      type: object
+      required:
+        - stage
+      properties:
+        stage:
+          type: string
+          enum:
+            - syncing_context
+            - retrieving
+            - preparing_plot_context
+            - waiting_llm
+            - segment_diagnosis
+            - plan_synthesis
+            - draft_segment
+            - merge_validation
+            - content_safety_scan
+            - content_safety_rewrite
+            - frozen_review
+        segmentIndex:
+          type: integer
+          minimum: 1
+        segmentTotal:
+          type: integer
+          minimum: 1
+        retryCount:
+          type: integer
+          minimum: 0
+          description: Present when auto-retrying a failed segment.
+    ChapterOptimizationDraftRequest:
+      type: object
+      required:
+        - instruction
+      properties:
+        rewriteMode:
+          type: string
+          enum: [from-plan, direct]
+          default: from-plan
+          description: |
+            `from-plan` (default): `planText` is required and injected as `<optimization-plan>`.
+            `direct`: skip plan generation; `planText` may be omitted; `instruction` is the rewrite brief.
+        planText:
+          type: string
+          minLength: 1
+          description: |
+            Confirmed plan text from the previous step. Required when `rewriteMode` is `from-plan`
+            or omitted. Ignored when `rewriteMode` is `direct`.
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        planId:
+          type: string
+          description: Optional plan id from the plan step, for trace correlation.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        selectedEventIds:
+          type: array
+          items:
+            type: string
+        segmentDiagnoses:
+          type: array
+          items:
+            type: string
+          description: |
+            Optional per-segment diagnosis from the plan step. When provided for long chapters,
+            each segment draft prompt includes the matching local diagnosis.
+        sourceText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: |
+            Previous-pass optimized draft used as `<chapter-original>` for a follow-up from-plan
+            rewrite. Ignored when `rewriteMode` is `direct`. Length/reduction validation still
+            compares the result to the stored chapter body, not this field.
+        reviewGaps:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: |
+            Frozen-review gap list injected as 【冻结合同未落实缺口】 on a from-plan refine pass.
+            Ignored when `rewriteMode` is `direct`.
+    ChapterOptimizationReviewRequest:
+      type: object
+      required:
+        - instruction
+        - planText
+        - draftText
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        planText:
+          type: string
+          minLength: 1
+          description: Frozen plan from the current from-plan run.
+        draftText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: First-pass optimized draft to review against the frozen contract.
+        planId:
+          type: string
+          description: Optional plan id from the plan step, for trace correlation.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        selectedEventIds:
+          type: array
+          items:
+            type: string
+    ChapterOptimizationContinuityReviewRequest:
+      type: object
+      required:
+        - planText
+        - draftText
+      properties:
+        planText:
+          type: string
+          minLength: 1
+          description: Confirmed optimize plan used as the continuity contract.
+        draftText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: Optimized draft to check for continuity defects.
+        planId:
+          type: string
+          description: Optional plan id from the plan step, for trace correlation.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        selectedEventIds:
+          type: array
+          items:
+            type: string
+    ChapterOptimizeWorkbenchProfile:
+      type: string
+      enum: [sex, prose]
+      description: |
+        `sex`: sensory thickening within the drawn range (warehouse default is non-erotic).
+        `prose`: everyday prose polish; MUST NOT inject sensory-thickening, action close-ups, or vocab-swap checks.
+    ChapterOptimizeWorkbenchDraftRequest:
+      type: object
+      required:
+        - instruction
+        - profile
+        - startOffset
+        - endOffset
+        - baseUpdatedAt
+        - sourceText
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        profile:
+          $ref: '#/components/schemas/ChapterOptimizeWorkbenchProfile'
+        mode:
+          type: string
+          enum: [direct, from-plan]
+          default: direct
+          description: |
+            Draft strategy. `direct` (default) preserves the existing behaviour: the range draft is
+            generated straight from `instruction` using the tier template. `from-plan` generates the
+            range draft from an author-confirmed scene plan, so `planText` is required and the scene
+            draft template is used. This is additive: omitting `mode` MUST keep the legacy `direct`
+            behaviour byte-for-byte, and it is unrelated to `/optimize/draft` `rewriteMode`.
+        planText:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: |
+            Author-confirmed scene plan (the editable output of `/optimize/workbench/plan`).
+            Required when `mode` is `from-plan`; ignored otherwise.
+        startOffset:
+          type: integer
+          minimum: 0
+          description: Inclusive UTF-16 code unit offset into `sourceText` (same as JavaScript String).
+        endOffset:
+          type: integer
+          minimum: 1
+          description: |
+            Exclusive UTF-16 code unit offset into `sourceText`. MUST be greater than `startOffset`.
+            The sliced range MUST be non-empty.
+        baseUpdatedAt:
+          type: string
+          format: date-time
+          description: |
+            ISO timestamp of the chapter when the workbench session opened. Round-tripped to apply;
+            draft generation does not overwrite the stored chapter.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        sourceText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: |
+            Frozen full-chapter snapshot taken when the workbench opened. The server slices
+            `[startOffset, endOffset)` as the rewrite target, and also attaches up to 2000
+            UTF-16 units immediately before and after as read-only stitch context. Those
+            neighbors MUST NOT be rewritten or emitted. A long sliced range MAY be rewritten
+            as sequential continuation windows of the same scene; the client still receives
+            one concatenated range draft.
+    ChapterOptimizeWorkbenchPlanRequest:
+      type: object
+      required:
+        - instruction
+        - startOffset
+        - endOffset
+        - baseUpdatedAt
+        - sourceText
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: Author requirement for how the drawn scene should change.
+        profile:
+          $ref: '#/components/schemas/ChapterOptimizeWorkbenchProfile'
+          description: |
+            Optional and accepted for parity with the workbench session. The scene plan is generated
+            by a fixed dedicated template, independent of sensory/prose tiers.
+        startOffset:
+          type: integer
+          minimum: 0
+          description: Inclusive UTF-16 code unit offset into `sourceText` (same as JavaScript String).
+        endOffset:
+          type: integer
+          minimum: 1
+          description: |
+            Exclusive UTF-16 code unit offset into `sourceText`. MUST be greater than `startOffset`.
+            The sliced range MUST be non-empty and MUST fit a single window (~5200 UTF-16 units);
+            an oversized range is rejected with 400 instead of being split.
+        baseUpdatedAt:
+          type: string
+          format: date-time
+          description: |
+            ISO timestamp of the chapter when the workbench session opened. Round-tripped to apply;
+            plan generation does not overwrite the stored chapter.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+        sourceText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: |
+            Frozen full-chapter snapshot taken when the workbench opened. The server slices
+            `[startOffset, endOffset)` as the plan target, and also attaches up to 2000
+            UTF-16 units immediately before and after as read-only stitch context. Those
+            neighbors MUST NOT be planned for rewriting.
+    ChapterOptimizeWorkbenchReviewRequest:
+      type: object
+      required:
+        - profile
+        - rangeText
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: Original user instruction, injected as review context when provided.
+        profile:
+          $ref: '#/components/schemas/ChapterOptimizeWorkbenchProfile'
+        rangeText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: Current range draft to review (not the full chapter).
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+    ChapterOptimizeWorkbenchReviewItem:
+      type: object
+      required:
+        - id
+        - kind
+        - severity
+        - anchorQuote
+        - issue
+        - instruction
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [pose, vocab, regression]
+        severity:
+          type: string
+          enum: [high, medium, low]
+        anchorQuote:
+          type: string
+          minLength: 1
+          description: Continuous excerpt from the current range draft used to locate the span.
+        issue:
+          type: string
+        instruction:
+          type: string
+          description: |
+            Concrete rewrite instruction. MUST NOT be additive thickening
+            (加深 / 写细 / 补接吻 / 更色).
+    ChapterOptimizeWorkbenchReviewResult:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterOptimizeWorkbenchReviewItem'
+          description: Empty list is a successful review with nothing to fix.
+        traceId:
+          type: string
+    ChapterAiReviewRequest:
+      type: object
+      required:
+        - draftText
+      properties:
+        draftText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: 当前完整工作稿（UTF-16 字符）；服务端不会改写它，只用于验收与定位
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+    ChapterAiReviewFinding:
+      type: object
+      required:
+        - findingId
+        - ruleId
+        - ruleText
+        - ruleSignature
+        - paragraph
+        - quote
+        - startOffset
+        - endOffset
+        - reason
+        - instruction
+        - confidence
+        - beforeContext
+        - afterContext
+      properties:
+        findingId:
+          type: string
+          description: 本轮内稳定的发现编号（f1、f2 ...）
+        ruleId:
+          type: string
+        ruleText:
+          type: string
+          description: 命中规则正文快照
+        ruleSignature:
+          type: string
+          description: 规则身份签名；正文或示例变化即视为新规则
+        paragraph:
+          type: integer
+          minimum: 0
+        quote:
+          type: string
+          description: 工作稿中逐字连续的原文片段
+        startOffset:
+          type: integer
+          minimum: 0
+          description: quote 在工作稿中的 UTF-16 起始偏移
+        endOffset:
+          type: integer
+          minimum: 0
+          description: quote 在工作稿中的 UTF-16 结束偏移（不含）
+        reason:
+          type: string
+        instruction:
+          type: string
+          description: 建议的定点修改方式
+        confidence:
+          type: string
+          enum: [high]
+        beforeContext:
+          type: string
+          description: quote 前邻文快照，用于偏移变化后重新匹配
+        afterContext:
+          type: string
+          description: quote 后邻文快照，用于偏移变化后重新匹配
+    ChapterAiReviewUnverifiedItem:
+      type: object
+      required:
+        - ruleId
+        - ruleText
+        - quote
+        - reason
+      properties:
+        ruleId:
+          type: string
+        ruleText:
+          type: string
+        quote:
+          type: string
+        paragraph:
+          type: integer
+          nullable: true
+        reason:
+          type: string
+          description: 暂不作为可修复项的原因（无法唯一定位或判断存疑）
+    ChapterAiReviewResult:
+      type: object
+      required:
+        - traceId
+        - rulesVersion
+        - findings
+        - unverified
+      properties:
+        traceId:
+          type: string
+        rulesVersion:
+          type: string
+          description: 本轮启用规则集合的稳定版本；修复前若不一致说明规则已变化
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewFinding'
+          description: 可唯一定位、可执行修复的发现；空列表是正常结束
+        unverified:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewUnverifiedItem'
+          description: 可定位但判断存疑，或无法唯一定位的引用；不可直接勾选修复
+    ChapterAiReviewFixSelection:
+      type: object
+      required:
+        - findingId
+        - ruleId
+        - quote
+        - startOffset
+        - endOffset
+      properties:
+        findingId:
+          type: string
+          description: 本轮验收结果中的发现编号
+        ruleId:
+          type: string
+        quote:
+          type: string
+          description: 必须与当前工作稿 [startOffset, endOffset) 逐字一致
+        startOffset:
+          type: integer
+          minimum: 0
+        endOffset:
+          type: integer
+          minimum: 0
+        reason:
+          type: string
+        instruction:
+          type: string
+    ChapterAiReviewFixRequest:
+      type: object
+      required:
+        - draftText
+        - rulesVersion
+        - items
+      properties:
+        draftText:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: 修复所依据的当前完整工作稿；服务端只校验与替换，不会保存章节
+        rulesVersion:
+          type: string
+          description: 验收返回的规则版本；与当前启用规则不一致时拒绝修复
+        items:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewFixSelection'
+          description: 所选发现；范围必须互不重叠
+    ChapterAiReviewFixApplied:
+      type: object
+      required:
+        - findingId
+        - startOffset
+        - endOffset
+        - replacement
+      properties:
+        findingId:
+          type: string
+        startOffset:
+          type: integer
+          minimum: 0
+          description: 修复前工作稿中的 UTF-16 起始偏移
+        endOffset:
+          type: integer
+          minimum: 0
+          description: 修复前工作稿中的 UTF-16 结束偏移（不含）
+        replacement:
+          type: string
+          description: 用于替换该范围的文字；空字符串表示删除
+    ChapterAiReviewFixResult:
+      type: object
+      required:
+        - traceId
+        - rulesVersion
+        - draftText
+        - applied
+      properties:
+        traceId:
+          type: string
+        rulesVersion:
+          type: string
+          description: 本轮修复核对的启用规则版本
+        draftText:
+          type: string
+          description: 只替换所选范围后的完整工作稿；所选范围外逐字保留
+        applied:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAiReviewFixApplied'
+          description: 按修复前偏移升序排列的实际替换记录
+    ChapterOptimizeWorkbenchFixSpanRequest:
+      type: object
+      required:
+        - spanText
+        - instruction
+        - profile
+      properties:
+        spanText:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: Selected span (or uniquely located anchorQuote) to rewrite.
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        profile:
+          $ref: '#/components/schemas/ChapterOptimizeWorkbenchProfile'
+        beforeContext:
+          type: string
+          maxLength: 2000
+          description: Read-only preceding context (~400 characters). MUST NOT be rewritten.
+        afterContext:
+          type: string
+          maxLength: 2000
+          description: Read-only following context (~400 characters). MUST NOT be rewritten.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+    ChapterOptimizationApplyRequest:
+      type: object
+      required:
+        - draftText
+        - expectedChapterUpdatedAt
+      properties:
+        draftText:
+          type: string
+          minLength: 1
+          description: Optimized chapter content to overwrite the existing chapter.
+        expectedChapterUpdatedAt:
+          type: string
+          format: date-time
+          description: |
+            ISO timestamp of the chapter at the time the optimization session started, used as an
+            optimistic concurrency token. Returns 1307 if it does not match the latest chapter.
+        planId:
+          type: string
+          description: Optional plan id, recorded into the trace for auditability.
+        preserveSummary:
+          type: boolean
+          default: true
+          description: |
+            When true (default), keep existing summary, summarySource, and summaryUpdatedAt
+            when overwriting chapter content. When false, fall back to a content-derived
+            fallback summary (same behavior as manual chapter content save).
+    ChapterOptimizationApplyResult:
+      type: object
+      required:
+        - chapter
+      properties:
+        chapter:
+          $ref: '#/components/schemas/ChapterItem'
+    ChapterAutoLoopRequest:
+      type: object
+      required:
+        - instruction
+      properties:
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: |
+            The optimization brief. Restated to the model on every round as the invariant
+            north star, so later rounds cannot drift away from the original ask.
+        roundBudget:
+          type: integer
+          minimum: 1
+          maximum: 5
+          default: 2
+          description: |
+            Hard upper bound on rounds. Always enforced even when a round still reports `high`
+            severity items, because the diagnosing model and the rewriting model are the same
+            and its self-assessed severity is not fully trustworthy.
+        appearingCharacters:
+          type: array
+          items:
+            type: string
+          description: |
+            Persona names whose character cards (profile, state, and linked 角色卡 documents)
+            are injected into diagnose and rewrite prompts. If omitted or empty, the server
+            injects cards for names appearing in the chapter; if none match, all published personas.
+        resume:
+          type: boolean
+          default: false
+          description: |
+            Continue from the saved session checkpoint instead of starting from the stored
+            chapter. Use after `plan_parse_failed` or a mid-round abort so completed rounds
+            and already-applied segments are kept. When no resumable session exists the
+            request MUST be rejected rather than silently starting over.
+    ChapterAutoLoopItem:
+      type: object
+      required:
+        - id
+        - paragraphIndex
+        - anchorQuote
+        - severity
+        - instruction
+        - status
+      properties:
+        id:
+          type: string
+        paragraphIndex:
+          type: integer
+          minimum: 1
+          description: Paragraph number as claimed by the model, copied from the `[n]` markers.
+        anchorQuote:
+          type: string
+          description: |
+            Verbatim excerpt from the target paragraph, used to cross-check `paragraphIndex`.
+            When the two disagree the quote is fuzzy-matched to rescue the location.
+        severity:
+          type: string
+          enum: [high, medium, low]
+        issue:
+          type: string
+        instruction:
+          type: string
+        status:
+          type: string
+          enum:
+            - pending
+            - applied
+            - relocated
+            - deleted
+            - skipped_unlocatable
+            - deferred
+            - rolled_back
+            - failed
+          description: |
+            `relocated` means the index was wrong but the quote rescued the location and the
+            rewrite landed. `deleted` means the paragraph slot was dropped so neighbors join,
+            without calling the rewrite model. `skipped_unlocatable` means the item was surfaced
+            but deliberately not applied. `deferred` means the per-round paragraph cap pushed it
+            to a later round. `rolled_back` means the segment gate rejected the rewrite and the
+            original paragraph was restored.
+        resolvedParagraphIndex:
+          type: integer
+          minimum: 1
+          description: Paragraph actually rewritten, after index/quote reconciliation.
+        note:
+          type: string
+          description: Human-readable reason for a downgrade or rollback.
+        promptLabCallId:
+          type: string
+          description: Rewrite snapshot id for the prompt lab, when this item was rewritten.
+    ChapterAutoLoopRound:
+      type: object
+      required:
+        - roundIndex
+        - draft
+        - items
+        - converged
+        - rolledBack
+      properties:
+        roundIndex:
+          type: integer
+          minimum: 1
+        draft:
+          type: string
+          description: |
+            Draft after this round. Every round output is a complete, applyable chapter, which is
+            what makes "stop here and take this one" free. On a whole-round rollback this is the
+            previous round's draft.
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAutoLoopItem'
+        appliedCount:
+          type: integer
+        rolledBackCount:
+          type: integer
+        unlocatableCount:
+          type: integer
+        deferredCount:
+          type: integer
+        discardedCount:
+          type: integer
+          description: Items dropped because their JSON structure was invalid.
+        converged:
+          type: boolean
+          description: This round produced no `high` severity item.
+        rolledBack:
+          type: boolean
+          description: |
+            Chapter-level gate rejected this round. The gate baseline is always the stored
+            chapter, never the previous round, so per-round growth cannot accumulate unnoticed.
+        rollbackReason:
+          type: string
+        windowIndex:
+          type: integer
+          minimum: 1
+          description: Character window this round belongs to (1-based). Omit or 1 for a single-window run.
+        windowTotal:
+          type: integer
+          minimum: 1
+          description: Total character windows in this run. Omit or 1 for a single-window run.
+        promptLabCallId:
+          type: string
+          description: Diagnose snapshot id for the prompt lab.
+    ChapterAutoLoopSession:
+      type: object
+      required:
+        - projectId
+        - chapterNo
+        - instruction
+        - roundBudget
+        - baseUpdatedAt
+        - rounds
+        - finalDraft
+        - stoppedReason
+      properties:
+        projectId:
+          type: string
+        chapterNo:
+          type: integer
+          minimum: 1
+        instruction:
+          type: string
+        roundBudget:
+          type: integer
+          minimum: 1
+          maximum: 5
+        baseUpdatedAt:
+          type: string
+          format: date-time
+          description: |
+            Chapter `updatedAt` captured when the loop started; pass it to `optimize/apply` as
+            `expectedChapterUpdatedAt`. A concurrent edit surfaces as error code 1307 and the
+            draft is preserved for manual diff rather than silently overwriting.
+        storedContent:
+          type: string
+        rounds:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAutoLoopRound'
+        finalDraft:
+          type: string
+        stoppedReason:
+          type: string
+          enum:
+            - converged
+            - budget
+            - aborted
+            - round_rolled_back
+            - plan_parse_failed
+        errorMessage:
+          type: string
+        resumable:
+          type: boolean
+          description: |
+            True when the caller can POST the same endpoint with `resume: true` to continue
+            from the failure point (retry that round's diagnosis, or finish remaining
+            segment rewrites) instead of starting over from the stored chapter.
+        resumeStage:
+          type: string
+          enum:
+            - diagnose
+            - rewrite
+          description: Where the next resume request will pick up.
+        resumeRoundIndex:
+          type: integer
+          minimum: 1
+        resumeSegmentIndex:
+          type: integer
+          minimum: 1
+          description: Next segment to rewrite when `resumeStage` is `rewrite` (1-based).
+        resumeSegmentTotal:
+          type: integer
+          minimum: 1
+        resumeWindowIndex:
+          type: integer
+          minimum: 1
+          description: Current character window (1-based) when the chapter was split by segment char size.
+        resumeWindowTotal:
+          type: integer
+          minimum: 1
+          description: Total character windows for this run. Omitted when the chapter is a single window.
+        inProgressItems:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterAutoLoopItem'
+          description: Live items of the unfinished round, if rewrite was interrupted mid-round.
+        promptLabCalls:
+          type: array
+          items:
+            $ref: '#/components/schemas/AutoLoopPromptLabCall'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    AutoLoopPromptLabCall:
+      type: object
+      required:
+        - id
+        - kind
+        - templateKey
+        - roundIndex
+        - userPrompt
+        - taskPromptText
+        - output
+        - frozenRetrievedEvidence
+        - createdAt
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [diagnose, rewrite]
+        templateKey:
+          type: string
+        roundIndex:
+          type: integer
+        windowIndex:
+          type: integer
+        windowTotal:
+          type: integer
+        paragraphIndex:
+          type: integer
+        userPrompt:
+          type: string
+        taskPromptText:
+          type: string
+        output:
+          type: string
+        frozenRetrievedEvidence:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    ChapterItem:
+      type: object
+      required:
+        - chapterNo
+        - title
+        - content
+        - summary
+        - updatedAt
+        - isLocked
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+        content:
+          type: string
+        summary:
+          type: string
+        contentHash:
+          type: string
+          description: 已保存正文的内容哈希；存在时可用于检测选择后正文是否变化
+        summarySource:
+          type: string
+          enum: [llm, fallback]
+        summaryUpdatedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        isLocked:
+          type: boolean
+          default: false
+          description: 作者锁定标记；纯标识，不限制编辑、保存、删除或 AI 优化
+    ChapterLockPatch:
+      type: object
+      required:
+        - isLocked
+      properties:
+        isLocked:
+          type: boolean
+          description: 目标锁定状态；重复提交相同值保持幂等
+    ChapterImportPreviewItem:
+      type: object
+      required:
+        - chapterNo
+        - title
+        - contentLength
+        - contentPreview
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+          description: 自动识别的章节序号（从 1 开始递增）
+        title:
+          type: string
+          description: 章节标题（从原文识别，未识别到则用默认标题）
+        contentLength:
+          type: integer
+          minimum: 0
+          description: 该章节内容的字符数
+        contentPreview:
+          type: string
+          description: 章节内容前 200 字符预览
+    ChapterImportPreviewResult:
+      type: object
+      required:
+        - totalChars
+        - detectedCount
+        - chapters
+      properties:
+        totalChars:
+          type: integer
+          description: 原文总字符数
+        detectedCount:
+          type: integer
+          minimum: 0
+          description: 识别到的章节总数
+        chapters:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterImportPreviewItem'
+    ChapterImportItem:
+      type: object
+      required:
+        - chapterNo
+        - title
+        - content
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          minLength: 1
+        content:
+          type: string
+          minLength: 1
+    ChapterImportResult:
+      type: object
+      required:
+        - importedCount
+        - chapters
+        - personaBootstrap
+      properties:
+        importedCount:
+          type: integer
+          minimum: 0
+          description: 实际导入的章节数
+        chapters:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterItem'
+        personaBootstrap:
+          $ref: '#/components/schemas/ChapterImportPersonaBootstrap'
+    ChapterImportPersonaBootstrap:
+      type: object
+      required:
+        - createdPersonaCount
+        - createdRelationEventCount
+        - suspectedNameConflicts
+        - createdPersonas
+      properties:
+        createdPersonaCount:
+          type: integer
+          minimum: 0
+        createdRelationEventCount:
+          type: integer
+          minimum: 0
+        suspectedNameConflicts:
+          type: array
+          items:
+            type: string
+        createdPersonas:
+          type: array
+          items:
+            type: object
+            required:
+              - id
+              - name
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+    RefinementStatus:
+      type: string
+      description: |
+        Run lifecycle status. Independent from `phase`: reading/planning are phases, not statuses.
+      enum:
+        - queued
+        - running
+        - paused
+        - ready
+        - ready_with_issues
+        - failed
+        - discarded
+        - expired
+    RefinementPhase:
+      type: string
+      enum:
+        - reading
+        - planning
+        - rewriting
+        - repairing
+        - verifying
+        - finished
+    RefinementPauseReason:
+      type: string
+      enum:
+        - user_cancelled
+        - budget_exhausted
+        - upstream_failure
+        - process_restart
+        - context_budget
+        - invalid_model_output
+        - boundary_conflict
+        - permission_revoked
+        - source_changed
+        - persistence_failed
+    ChapterRefinementRewritePolicy:
+      type: string
+      enum:
+        - preserve-plot
+        - scene-rewrite
+    ChapterRefinementStorageMode:
+      type: string
+      description: Whether this run is persisted in PostgreSQL or only in API process memory.
+      enum:
+        - postgres
+        - memory
+    ChapterRefinementCreateRequest:
+      type: object
+      required:
+        - clientRequestId
+        - expectedChapterUpdatedAt
+        - instruction
+      properties:
+        clientRequestId:
+          type: string
+          minLength: 1
+          description: |
+            Idempotency key. The same key with the same payload returns the existing run; the same
+            key with a different payload returns 409. Generate a new key for an explicit new run and
+            keep the old key when retrying a network request.
+        expectedChapterUpdatedAt:
+          type: string
+          format: date-time
+          description: |
+            Optimistic concurrency token. Must match the saved chapter `updatedAt`; a mismatch
+            returns the existing chapter version-conflict semantics.
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: The refinement brief, trimmed and non-empty.
+        rewritePolicy:
+          $ref: '#/components/schemas/ChapterRefinementRewritePolicy'
+        diagnosisTargetChars:
+          type: integer
+          minimum: 2000
+          maximum: 5000
+          description: |
+            Optional explicit diagnosis window target. `0` is rejected. When omitted, the project
+            segmentation setting is normalized into 2000..5000, and a project value of `0` resolves
+            to the automatic target 3000.
+    ChapterRefinementCancelRequest:
+      type: object
+      properties:
+        expectedAttemptId:
+          type: string
+          nullable: true
+          description: |
+            The attemptId the caller observed. Only a matching in-flight attempt is cancelled.
+            Omitting it cancels whatever attempt is currently active. A run already advanced to a
+            different attempt returns 409.
+    ChapterRefinementResumeRequest:
+      type: object
+      required:
+        - expectedRunRevision
+      properties:
+        expectedRunRevision:
+          type: integer
+          minimum: 1
+          description: Compare-and-set token; the resume only applies when it matches the stored revision.
+    ChapterRefinementDiscardRequest:
+      type: object
+      required:
+        - expectedRunRevision
+      properties:
+        expectedRunRevision:
+          type: integer
+          minimum: 1
+          description: Compare-and-set token; an already discarded run is returned idempotently.
+    EditorChatStreamRequest:
+      type: object
+      required:
+        - question
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 20000
+          description: |
+            The author's editing question, trimmed and non-empty. An explicit 「第 N 章」 mention
+            (Arabic or Chinese numerals) overrides the session anchor for this turn.
+        history:
+          type: array
+          maxItems: 24
+          description: |
+            Bounded recent conversation from the caller's local session. The server clamps item
+            count and per-message length before composing the model input; history is data, not
+            higher-priority instructions.
+          items:
+            type: object
+            required:
+              - role
+              - content
+            properties:
+              role:
+                type: string
+                enum:
+                  - user
+                  - assistant
+              content:
+                type: string
+                maxLength: 8000
+        currentChapterNo:
+          type: integer
+          minimum: 1
+          description: |
+            The session's current chapter anchor used when the question has no explicit chapter
+            mention. Omitting it (with an unanchored question) yields a guidance answer.
+    NextChapterDiscussionTarget:
+      type: object
+      required:
+        - targetChapterNo
+      properties:
+        targetChapterNo:
+          type: integer
+          minimum: 1
+          description: Maximum saved chapter number plus one; 1 when the project has no saved chapters.
+        outlineSummary:
+          type: string
+        memoryCount:
+          type: integer
+          minimum: 0
+          maximum: 10
+    NextChapterDiscussionHistoryMessage:
+      type: object
+      required:
+        - role
+        - content
+      properties:
+        role:
+          type: string
+          enum:
+            - user
+            - assistant
+        content:
+          type: string
+          maxLength: 8000
+        incomplete:
+          type: boolean
+          description: Marks a stream that ended before completion; it is not a finished answer.
+    NextChapterDiscussionRequest:
+      type: object
+      required:
+        - question
+        - targetChapterNo
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 20000
+        targetChapterNo:
+          type: integer
+          minimum: 1
+        history:
+          type: array
+          maxItems: 40
+          description: |
+            有序的讨论记录。`question` 已承载本轮作者发言，`history` 不重复携带该条消息。
+            整理大纲时，可在 `history` 中保留对本轮发言的助手回复。入模时优先保留最近的消息，
+            单条最多使用 4000 字符，合计最多使用 32000 字符。
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionHistoryMessage'
+        selectedDirection:
+          type: string
+          maxLength: 2000
+        referenceChapterNos:
+          type: array
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+          description: 本次作者手动勾选的参考章号。省略时兼容旧请求，默认选择已存在的上一章；空数组明确表示不带入章节材料。
+        personaCardIds:
+          type: array
+          maxItems: 12
+          uniqueItems: true
+          items:
+            type: string
+          description: |
+            作者手动勾选的角色卡（项目知识库中 docType=persona_card 的文档）标识。省略与空数组
+            等效：本轮不带入任何角色卡。服务端按标识去重并从当前项目读取最新内容；同一人物的
+            多张不同卡片各自独立带入，不按人物或标题合并。标题行、区块头与分隔符都计入预算。
+    NextChapterDiscussionChapterReport:
+      type: object
+      required: [chapterNo, status]
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          description: 仅可读取的本项目章节返回标题。
+        status:
+          type: string
+          enum: [included, partial, excluded]
+        reason:
+          type: string
+          enum: [budget, unavailable, excerpt]
+        summaryStatus:
+          type: string
+          enum: [included, partial, missing, stale, budget]
+          description: 章节摘要实际带入情况；缺省表示旧回执或无可用章节。
+        chars:
+          type: integer
+          minimum: 0
+    NextChapterDiscussionPersonaCardReport:
+      type: object
+      required:
+        - cardId
+        - status
+      properties:
+        cardId:
+          type: string
+        title:
+          type: string
+          description: 仅本项目可读的卡片返回名称；已删除或无权访问的卡片不返回名称与内容。
+        status:
+          type: string
+          enum:
+            - included
+            - partial
+            - excluded
+          description: included=完整带入，partial=按预算节选，excluded=未带入。
+        reason:
+          type: string
+          enum:
+            - budget
+            - unavailable
+          description: 未带入原因；budget=超出本轮角色卡预算，unavailable=已删除或不可读。
+        chars:
+          type: integer
+          minimum: 0
+          description: 实际进入最终模型请求的该卡片区块字符数（含标题行）。
+    NextChapterDiscussionEvidenceRef:
+      type: object
+      required:
+        - chapterNo
+        - field
+        - kind
+        - fingerprint
+        - hits
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        field:
+          type: string
+          enum:
+            - openThreads
+            - characters
+        kind:
+          type: string
+          enum:
+            - open_thread
+            - character
+        fingerprint:
+          type: string
+          description: sha256 prefix of the source chapter summary at adoption time.
+        contentVersion:
+          type: string
+          description: Chapter content hash at adoption time; stale when the body changed even if the summary did not.
+        semantic:
+          type: boolean
+          description: True when the reference came from per-entry vector recall.
+        outlineDigest:
+          type: string
+          description: Digest of the outline at adoption; semantic references become stale as soon as the outline is edited.
+        hits:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+    NextChapterDiscussionOutlineResult:
+      type: object
+      required:
+        - outlineText
+        - goal
+        - evidenceRefs
+        - completed
+      properties:
+        outlineText:
+          type: string
+          description: 模型返回的完整大纲或明确标记的片段，服务端不对文本另做字符截断。
+        goal:
+          type: string
+          description: |
+            本章目标：与当前话题相关的已选方向，否则为本轮问题。采纳大纲时必须原样使用，
+            不得回退到面板里可能已过期的旧方向。
+        traceId:
+          type: string
+        completed:
+          type: boolean
+          description: 大纲是否完整生成；false 时 outlineText 为已生成的部分草案，可重试重新整理
+        evidenceRefs:
+          type: array
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+        personaCards:
+          type: array
+          maxItems: 12
+          description: 本次整理实际带入最终模型请求的角色卡报告；缺省表示无法确认是否入模。
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionPersonaCardReport'
+        referenceChapters:
+          type: array
+          description: 最终模型请求实际带入的参考章报告；缺省表示无法确认，空数组表示确认空选。
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionChapterReport'
+    AdoptDiscussionOutlineRequest:
+      type: object
+      required:
+        - targetChapterNo
+        - outlineText
+      properties:
+        targetChapterNo:
+          type: integer
+          minimum: 1
+        outlineText:
+          type: string
+          minLength: 1
+        goal:
+          type: string
+          maxLength: 500
+        evidenceRefs:
+          type: array
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/NextChapterDiscussionEvidenceRef'
+        overwrite:
+          type: boolean
+          description: Author confirmed replacing existing unsaved workbench content.
+    UpdateChapterSummaryRequest:
+      type: object
+      required:
+        - expectedVersion
+      properties:
+        summary:
+          type: string
+          description: Three-line template with 情节 / 人物 / 未收线 labels. Optional when the three structured fields are supplied.
+        plot:
+          type: string
+          description: 情节 field; supply together with characters and openThreads.
+        characters:
+          type: string
+          description: 人物 field; supply together with plot and openThreads.
+        openThreads:
+          type: string
+          description: 未收线 field; supply together with plot and characters.
+        expectedVersion:
+          type: string
+          description: Fingerprint of the summary shown to the author; conflict when it has changed.
+        expectedChapterUpdatedAt:
+          type: string
+          description: Chapter version shown to the author; conflict when the body changed meanwhile.
+    UpdateChapterSummaryResult:
+      type: object
+      required:
+        - chapterNo
+        - summary
+        - summarySource
+        - summaryVersion
+      properties:
+        chapterNo:
+          type: integer
+        summary:
+          type: string
+        summarySource:
+          type: string
+          enum:
+            - manual
+        summaryVersion:
+          type: string
+        reindexStarted:
+          type: boolean
+    RefinementResolvedPolicy:
+      type: object
+      required:
+        - diagnosisTargetChars
+        - rewriteTargetChars
+        - rewriteMaxChars
+        - maxRepairPasses
+        - maxCallsPerAttempt
+        - maxActiveMsPerAttempt
+      properties:
+        diagnosisTargetChars:
+          type: integer
+        normalizationReason:
+          type: string
+        rewriteTargetChars:
+          type: integer
+        rewriteMaxChars:
+          type: integer
+        maxRepairPasses:
+          type: integer
+        maxCallsPerAttempt:
+          type: integer
+        maxActiveMsPerAttempt:
+          type: integer
+    RefinementProgress:
+      type: object
+      required:
+        - unitIndex
+        - unitTotal
+        - message
+      properties:
+        unitIndex:
+          type: integer
+          minimum: 0
+        unitTotal:
+          type: integer
+          minimum: 0
+        sceneId:
+          type: string
+        message:
+          type: string
+    RefinementUsage:
+      type: object
+      required:
+        - callCount
+        - activeElapsedMs
+        - tokenAccounting
+      properties:
+        callCount:
+          type: integer
+          minimum: 0
+        activeElapsedMs:
+          type: integer
+          minimum: 0
+        inputTokens:
+          type: integer
+        outputTokens:
+          type: integer
+        tokenAccounting:
+          type: string
+          enum: [actual, estimated, mixed, unavailable]
+    RefinementTemplateVersionRef:
+      description: |
+        Frozen prompt template identity captured at run creation. Exposed for run traceability so an
+        operator can map a run back to the exact template versions it ran against.
+      type: object
+      required:
+        - key
+        - version
+        - hash
+      properties:
+        key:
+          type: string
+        version:
+          type: integer
+        hash:
+          type: string
+    RefinementRunSummary:
+      type: object
+      required:
+        - runId
+        - projectId
+        - chapterNo
+        - status
+        - phase
+        - revision
+        - baseUpdatedAt
+        - baseHash
+        - rewritePolicy
+        - createdAt
+        - updatedAt
+        - expiresAt
+        - resumable
+        - storageMode
+        - progress
+        - resolvedPolicy
+        - usage
+      properties:
+        runId:
+          type: string
+        projectId:
+          type: string
+        chapterNo:
+          type: integer
+        status:
+          $ref: '#/components/schemas/RefinementStatus'
+        phase:
+          $ref: '#/components/schemas/RefinementPhase'
+        revision:
+          type: integer
+        attemptId:
+          type: string
+          nullable: true
+        baseUpdatedAt:
+          type: string
+          format: date-time
+        baseHash:
+          type: string
+        rewritePolicy:
+          $ref: '#/components/schemas/ChapterRefinementRewritePolicy'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        pauseReason:
+          $ref: '#/components/schemas/RefinementPauseReason'
+        resumable:
+          type: boolean
+        storageMode:
+          $ref: '#/components/schemas/ChapterRefinementStorageMode'
+        progress:
+          $ref: '#/components/schemas/RefinementProgress'
+        resolvedPolicy:
+          $ref: '#/components/schemas/RefinementResolvedPolicy'
+        usage:
+          $ref: '#/components/schemas/RefinementUsage'
+        creationTraceId:
+          type: string
+          nullable: true
+          description: |
+            HTTP request trace id (`x-trace-id` header or generated) captured when the run was
+            created. Written into the frozen snapshot so a run can be correlated back to the
+            request that started it; never contains credentials.
+    RefinementChange:
+      type: object
+      required:
+        - sceneId
+        - startOffset
+        - endOffset
+        - summary
+      properties:
+        sceneId:
+          type: string
+        startOffset:
+          type: integer
+        endOffset:
+          type: integer
+        summary:
+          type: string
+    RefinementIssue:
+      type: object
+      required:
+        - id
+        - category
+        - severity
+        - message
+        - disposition
+      properties:
+        id:
+          type: string
+        category:
+          type: string
+          enum: [hard_constraint, continuity, style, coverage]
+        severity:
+          type: string
+          enum: [high, medium, low]
+        sceneId:
+          type: string
+        unitId:
+          type: string
+        candidateRevision:
+          type: integer
+        anchorQuote:
+          type: string
+        message:
+          type: string
+        disposition:
+          type: string
+          enum: [resolved, retained_original, warning, unresolved]
+    RefinementCoverage:
+      type: object
+      required:
+        - sourceChars
+        - plannedChars
+        - processedChars
+        - retainedOriginalChars
+      properties:
+        sourceChars:
+          type: integer
+        plannedChars:
+          type: integer
+        processedChars:
+          type: integer
+        retainedOriginalChars:
+          type: integer
+    RefinementRunView:
+      description: |
+        Authoritative run state plus the frozen base text and the full accepted candidate draft.
+        `acceptedDraftText` always contains the original tail that has not been processed yet, so it
+        MUST NOT be treated as a verified final draft by itself.
+      allOf:
+        - $ref: '#/components/schemas/RefinementRunSummary'
+        - type: object
+          required:
+            - instruction
+            - baseText
+            - acceptedDraftText
+            - chapterBrief
+            - changes
+            - issues
+            - coverage
+            - sourceCurrent
+          properties:
+            instruction:
+              type: string
+            baseText:
+              type: string
+            acceptedDraftText:
+              type: string
+            chapterBrief:
+              type: string
+              nullable: true
+            changes:
+              type: array
+              items:
+                $ref: '#/components/schemas/RefinementChange'
+            issues:
+              type: array
+              items:
+                $ref: '#/components/schemas/RefinementIssue'
+            coverage:
+              $ref: '#/components/schemas/RefinementCoverage'
+            sourceCurrent:
+              type: boolean
+            frozenTemplateVersions:
+              type: array
+              description: |
+                Prompt template versions frozen at run creation, for run traceability. Empty after a
+                discard/expiry tombstone clears the frozen material.
+              items:
+                $ref: '#/components/schemas/RefinementTemplateVersionRef'
+
+security:
+  - BearerAuth: []

@@ -1,0 +1,54 @@
+get:
+  tags: [Projects]
+  summary: Query an author operation's observed token usage
+  description: Recent operation mappings and observations are retained in server memory. A known operation without recorded attempts returns null.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema: { type: string }
+    - name: operationId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    '200':
+      description: Latest observed usage, or null if no attempts are available. Individual token fields may be absent when the provider did not report them.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    nullable: true
+                    required: [attempts, failed, input, output, cache, phases, models]
+                    properties:
+                      attempts: { type: integer }
+                      failed: { type: integer }
+                      input: &usage_dimension
+                        type: object
+                        required: [covered]
+                        properties:
+                          tokens: { type: integer }
+                          covered: { type: integer }
+                      output: *usage_dimension
+                      cache: *usage_dimension
+                      phases:
+                        type: object
+                        additionalProperties: { type: integer }
+                      models:
+                        type: object
+                        additionalProperties: { type: integer }
+    '401':
+      description: Authentication required
+    '403':
+      description: Project access denied
+    '404':
+      description: Project or operation not found
+    '503':
+      description: Usage service temporarily unavailable

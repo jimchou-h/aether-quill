@@ -1,0 +1,60 @@
+post:
+  tags:
+    - Projects
+  summary: Organize the selected discussion direction into an editable outline draft
+  description: |
+    Uses the same bounded discussion materials and the chapter-outline writing guidance to turn
+    the author's selected direction into an editable draft. The response includes bounded
+    evidence references (source chapter, matched field and summary fingerprint) for the later
+    hand-off, plus the persona-card report for the cards that actually entered the final model
+    request. The report is present only when the generation chain confirms a successful model
+    call; otherwise the field is omitted and the client must show "暂无结果". When the model
+    reaches its output limit after producing text, the response retains the partial draft and
+    sets `completed` to `false` so the client can show "大纲未完整生成" and offer a retry.
+    Temporary provider failures, interrupted streams and empty output may be retried up to two
+    times before the endpoint returns a result. Attempts keep the same chapter and source selections.
+    `goal` is the chapter goal derived from the current topic (relevant selected direction or the
+    question) and must be used verbatim when adopting the draft. This endpoint never modifies the
+    project outline, chapters or workbench state.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionRequest'
+  responses:
+    '200':
+      description: Complete or partial outline draft with evidence references
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                $ref: '../../openapi.yaml#/components/schemas/NextChapterDiscussionOutlineResult'
+    '400':
+      description: Invalid request or generation failure
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '403':
+      description: No access to the project
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'

@@ -1,0 +1,69 @@
+post:
+  tags:
+    - Projects
+  summary: Summarize a single chapter
+  description: |
+    Trigger semantic summary generation for one chapter. A manual summary is preserved unless the
+    author explicitly confirms replacement with `confirmReplace=true` and `expectedVersion`
+    matches the current summary fingerprint. If the model result fails the three-line template
+    check, the manual summary is kept and the job reports the skipped reason.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: chapterNo
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  requestBody:
+    required: false
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            confirmReplace:
+              type: boolean
+              description: Explicit author confirmation to replace a manual summary.
+            expectedVersion:
+              type: string
+              description: Fingerprint of the manual summary shown to the author. Required when replacing a manual summary.
+            expectedChapterUpdatedAt:
+              type: string
+              description: Chapter version shown to the author; replacement is rejected when the body changed meanwhile.
+  responses:
+    '200':
+      description: Summary job created
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/ChapterSummaryJob'
+    '400':
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '401':
+      description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
+    '404':
+      description: Project or chapter not found
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/Error'
