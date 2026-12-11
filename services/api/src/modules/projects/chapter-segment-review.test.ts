@@ -462,7 +462,7 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
       'p',
       1,
       first.id,
-      first.pending,
+      '作者修改后的正文',
       0,
       'u',
       [],
@@ -492,9 +492,121 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
     release();
     await assert.rejects(pending);
     const restored = await service.getSegmentReview('p', 1, 'u');
-    assert.equal(restored?.pending, '成稿1');
+    assert.equal(restored?.pending, '作者修改后的正文');
     assert.equal(restored?.status, 'cancelled');
     assert.equal(calls, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('下一段失败后重启保留作者编辑和纠偏，显式恢复才重试', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aq-segment-failed-confirm-'));
+  let calls = 0;
+  const prompts: string[] = [];
+  const create = () => {
+    const service = Object.create(ProjectsService.prototype) as ProjectsService;
+    Object.assign(service, {
+      reviewRepository: new FileReviewSessionRepository(join(dir, 'review.json')),
+      checkAccess: () => undefined,
+      getProjectOrThrow: () => ({}),
+      ensureProjectState: () => undefined,
+      knowledgeStore: new Map([
+        [
+          'p',
+          {
+            chapters: [
+              {
+                chapterNo: 1,
+                title: '章',
+                content: '第一段。\n\n第二段。',
+                updatedAt: new Date('2026-01-01'),
+              },
+            ],
+          },
+        ],
+      ]),
+      settingsStore: new Map([['p', {}]]),
+      personasStore: new Map([['p', []]]),
+      syncProjectContextToOrchestrator: async () => undefined,
+      resolveSelectedRelationEvents: () => [],
+      resolveChapterOptimizeConfig: () => ({
+        segmentationEnabled: true,
+        singleSegmentThreshold: 0,
+        segmentCharSize: 4,
+      }),
+      preparePlotContext: async () => ({
+        ok: true,
+        value: {
+          chapterSynopsis: '故事',
+          segments: [
+            { segmentIndex: 1, plotChecklist: [] },
+            { segmentIndex: 2, plotChecklist: [] },
+          ],
+        },
+      }),
+      generateOptimizeDraftSegment: async ({ prompt }: { prompt: string }) => {
+        calls++;
+        prompts.push(prompt);
+        if (calls === 2) return { ok: false, segmentText: '', errorMessage: '供应商失败' };
+        return {
+          ok: true,
+          segmentText: calls === 1 ? '钥匙在林岚手里' : '周衡收好钥匙',
+          continuityStateTail: '{"changes":[]}',
+        };
+      },
+    });
+    return service;
+  };
+  try {
+    const first = await create().startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start');
+    assert.ok('id' in first && 'revision' in first && typeof first.revision === 'number');
+    const text = '钥匙仍在周衡手里';
+    const changes = [{ subject: '钥匙', field: 'holder', value: '周衡', evidence: text }];
+    await assert.rejects(
+      create().confirmSegmentReview(
+        'p',
+        1,
+        first.id,
+        text,
+        0,
+        'u',
+        changes,
+        false,
+        first.revision,
+        'continue'
+      )
+    );
+    const restarted = create();
+    const failed = await restarted.getSegmentReview('p', 1, 'u');
+    assert.equal(failed?.status, 'failed');
+    assert.equal(failed?.pending, text);
+    assert.equal(failed?.changes[0]?.value, '周衡');
+    assert.equal(calls, 2);
+    const recovered = await restarted.retrySegmentReview(
+      'p',
+      1,
+      first.id,
+      failed!.revision,
+      'u',
+      'recover'
+    );
+    assert.equal(calls, 2);
+    const second = await restarted.confirmSegmentReview(
+      'p',
+      1,
+      first.id,
+      recovered.pending,
+      0,
+      'u',
+      recovered.changes,
+      false,
+      recovered.revision,
+      'continue-again'
+    );
+    assert.equal(second.pending, '周衡收好钥匙');
+    assert.match(prompts[2]!, /holder=周衡/);
+    assert.equal(calls, 3);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

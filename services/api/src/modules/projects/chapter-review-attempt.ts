@@ -20,7 +20,8 @@ export async function runReviewAttempt<
   revision: number,
   attemptId: string,
   generate: (record: ReviewSessionRecord<S, C>) => Promise<C>,
-  fingerprint = ''
+  fingerprint = '',
+  prepare?: (record: ReviewSessionRecord<S, C>) => C
 ): Promise<ReviewSessionRecord<S, C>> {
   const current = await repository.get(key);
   if (
@@ -38,7 +39,7 @@ export async function runReviewAttempt<
   const claimed = await repository.save(key, revision, {
     status: 'generating',
     checkpoint: {
-      ...current.checkpoint,
+      ...(prepare ? prepare(current) : current.checkpoint),
       attemptId,
       activeRevision: revision,
       attemptFingerprint: fingerprint,

@@ -75,14 +75,26 @@ export class ChapterSegmentReview {
     return this.view(session);
   }
 
-  async confirm(
+  prepareConfirmation(
     id: string,
     text: string,
     expectedIndex: number,
     changes?: ContinuityStateChange[],
     stateUnknown = false
-  ): Promise<SegmentReviewView> {
+  ): void {
     const session = this.sessions.get(id);
+    const acceptedChanges = this.validateConfirmation(session, text, expectedIndex, changes);
+    session!.pending = text;
+    session!.changes = acceptedChanges.map((change) => ({ ...change }));
+    session!.stateKnown = !stateUnknown;
+  }
+
+  private validateConfirmation(
+    session: SegmentReviewSession | undefined,
+    text: string,
+    expectedIndex: number,
+    changes?: ContinuityStateChange[]
+  ): ContinuityStateChange[] {
     if (
       !session ||
       session.busy ||
@@ -118,9 +130,21 @@ export class ChapterSegmentReview {
           change.evidence.length > 120 ||
           !text.includes(change.evidence)
       )
-    ) {
+    )
       throw new Error('状态依据不在本段正文中');
-    }
+    return acceptedChanges;
+  }
+
+  async confirm(
+    id: string,
+    text: string,
+    expectedIndex: number,
+    changes?: ContinuityStateChange[],
+    stateUnknown = false
+  ): Promise<SegmentReviewView> {
+    const session = this.sessions.get(id);
+    const acceptedChanges = this.validateConfirmation(session, text, expectedIndex, changes);
+    if (!session) throw new Error('无法确认当前段');
     session.busy = true;
     try {
       const nextIndex = session.confirmed.length + 1;

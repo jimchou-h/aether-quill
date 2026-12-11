@@ -1202,7 +1202,15 @@ export class ProjectsService implements OnModuleInit {
           session: runner.review.snapshot(sessionId),
         };
       },
-      fingerprint
+      fingerprint,
+      (record) => {
+        const { snapshot, runtime, session } = record.checkpoint;
+        if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
+        const runner = this.createSegmentReviewRunner(snapshot, runtime);
+        runner.review.restore(session);
+        runner.review.prepareConfirmation(sessionId, text, expectedIndex, changes, stateUnknown);
+        return { ...record.checkpoint, session: runner.review.snapshot(sessionId) };
+      }
     );
     return this.reviewView(result);
   }
