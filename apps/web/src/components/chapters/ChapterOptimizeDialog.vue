@@ -1564,6 +1564,29 @@ async function rewriteReviewedSegment() {
   }
 }
 
+async function retrySegmentSession() {
+  const session = segmentReview.value;
+  if (!session || session.status !== 'failed' || session.canRetry !== true || isBusy.value) return;
+  const requestEpoch = segmentRead + 1;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await sendSegmentRequest({
+      action: 'retry',
+      sessionId: session.id,
+      revision: session.revision,
+    });
+    if ('single' in result || result.status !== 'waiting') throw new Error('未能恢复检查点');
+    displaySegmentSession(result);
+    statusText.value = '已恢复上次检查点，请核对后再继续';
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '恢复检查点失败');
+  } finally {
+    if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+
 async function cancelSegmentSession() {
   const session = segmentReview.value;
   if (!session || !props.chapter) return;
@@ -2124,7 +2147,8 @@ async function applyDraft() {
             已确认 {{ segmentReview.confirmed.length }} /
             {{ segmentReview.segmentTotal }} 段；请核对本段后继续。
           </p>
-          <p v-if="segmentReview.status === 'generating'">正在生成，请稍后重新打开查看。</p>
+          <p v-if="segmentReview.status === 'generating'">生成仍在进行中，请等待或取消。</p>
+          <p v-if="segmentReview.status === 'failed'">上次生成未完成，检查点已保留。</p>
           <div v-for="(confirmed, index) in segmentReview.confirmed" :key="index">
             <strong>第 {{ index + 1 }} 段（已确认）</strong>
             <pre>{{ confirmed }}</pre>
@@ -2134,7 +2158,9 @@ async function applyDraft() {
               v-model="pendingSegmentText"
               class="plan-input"
               rows="14"
-              :disabled="isBusy"
+              :disabled="
+                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
+              "
               @input="
                 segmentTextEdited = true;
                 pendingChanges = [];
@@ -2152,8 +2178,24 @@ async function applyDraft() {
               ><input v-model="acceptUnknownState" type="checkbox" />沿用正文衔接</label
             >
             <div v-for="(change, index) in pendingChanges" :key="index">
-              <input v-model="change.subject" aria-label="状态对象" :disabled="isBusy" />
-              <select v-model="change.field" aria-label="状态类型" :disabled="isBusy">
+              <input
+                v-model="change.subject"
+                aria-label="状态对象"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
+              <select
+                v-model="change.field"
+                aria-label="状态类型"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              >
                 <option value="presence">在场</option>
                 <option value="location">位置</option>
                 <option value="posture">姿态</option>
@@ -2164,16 +2206,34 @@ async function applyDraft() {
                 <option value="object_state">物品状态</option>
                 <option value="unfinished_action">未完成动作</option>
               </select>
-              <input v-model="change.evidence" aria-label="状态依据" :disabled="isBusy" />
+              <input
+                v-model="change.evidence"
+                aria-label="状态依据"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
               <span v-if="!pendingSegmentText.includes(change.evidence)"
                 >依据已失效，请移除或重新核对</span
               >
-              <input v-model="change.value" aria-label="状态值" :disabled="isBusy" />
+              <input
+                v-model="change.value"
+                aria-label="状态值"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
               <button type="button" @click="pendingChanges.splice(index, 1)">移除此状态</button>
             </div>
             <button
               type="button"
-              :disabled="isBusy"
+              :disabled="
+                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
+              "
               @click="
                 pendingChanges.push({ subject: '', field: 'holder', value: '', evidence: '' })
               "
@@ -2397,11 +2457,20 @@ async function applyDraft() {
           >
             应用优化正文
           </button>
-          <template v-else>
+          <button
+            v-if="segmentReview.status === 'failed' && segmentReview.canRetry === true"
+            class="secondary-button"
+            type="button"
+            :disabled="isBusy"
+            @click="retrySegmentSession"
+          >
+            恢复上次检查点
+          </button>
+          <template v-if="segmentReview.status === 'waiting' || segmentReview.status == null">
             <button
               class="secondary-button"
               type="button"
-              :disabled="isBusy || segmentReview.status === 'generating'"
+              :disabled="isBusy"
               @click="rewriteReviewedSegment"
             >
               重写本段
@@ -2411,7 +2480,6 @@ async function applyDraft() {
               type="button"
               :disabled="
                 isBusy ||
-                segmentReview.status === 'generating' ||
                 !pendingSegmentText.trim() ||
                 ((!segmentReview.stateKnown || segmentTextEdited) &&
                   !pendingChanges.length &&

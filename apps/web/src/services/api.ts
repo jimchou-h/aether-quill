@@ -445,6 +445,7 @@ export interface SegmentReviewSession {
   id: string;
   revision: number;
   status: 'waiting' | 'generating' | 'complete' | 'cancelled' | 'failed' | 'applied';
+  canRetry?: boolean;
   chapter?: ChapterItem;
   baseUpdatedAt: string;
   operationId: string;
@@ -456,7 +457,7 @@ export interface SegmentReviewSession {
   inheritedState: string;
 }
 export interface SegmentReviewRequest {
-  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply';
+  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply' | 'retry';
   revision?: number;
   clientRequestId?: string;
   instruction?: string;

@@ -348,3 +348,142 @@ test('确认请求进行中可取消，迟到结果不能恢复会话', async ({
   await expect(dialog.getByText('已取消逐段改写')).toBeVisible();
   await expect(dialog.getByText('迟到结果')).toHaveCount(0);
 });
+
+test('失败且有检查点时显式恢复，仍需作者确认', async ({ page }) => {
+  const projectId = 'retry-interrupted';
+  const base = `**/api/projects/${projectId}`;
+  const actions: Record<string, unknown>[] = [];
+  const generating = {
+    id: 's',
+    revision: 3,
+    status: 'failed',
+    canRetry: true,
+    baseUpdatedAt: '2026-01-01T00:00:00Z',
+    operationId: 'op',
+    confirmed: ['已确认'],
+    pending: '上次待确认',
+    changes: [],
+    stateKnown: true,
+    inheritedState: '',
+    segmentTotal: 2,
+  };
+  await page.addInitScript(() => localStorage.setItem('token', 'fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`${base}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '测试' },
+          settings: {},
+          personas: [],
+          knowledge: {
+            outlineSummary: '',
+            chapters: [
+              {
+                chapterNo: 1,
+                title: '第一章',
+                content: '原文',
+                summary: '',
+                updatedAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        },
+      },
+    })
+  );
+  await page.route(`${base}/knowledge/chapters/1/optimize/segment-review`, (route) => {
+    if (route.request().method() === 'GET')
+      return route.fulfill({ json: { code: 0, data: generating } });
+    const body = route.request().postDataJSON();
+    actions.push(body);
+    return route.fulfill({
+      json: { code: 0, data: { ...generating, status: 'waiting', revision: 4, canRetry: false } },
+    });
+  });
+  await page.goto(`/projects/${projectId}/chapters`);
+  await page
+    .getByRole('button', { name: /章节优化|文笔优化/ })
+    .first()
+    .click();
+  const dialog = page.locator('.ant-modal').filter({ hasText: /文笔优化/ });
+  await expect(dialog.getByRole('button', { name: '恢复上次检查点' })).toBeEnabled();
+  expect(actions).toEqual([]);
+  await dialog.getByRole('button', { name: '恢复上次检查点' }).click();
+  await expect(dialog.locator('textarea').last()).toHaveValue('上次待确认');
+  await expect(dialog.getByRole('button', { name: '确认本段并继续' })).toBeEnabled();
+  expect(actions).toHaveLength(1);
+  expect(actions[0]!.action).toBe('retry');
+  expect(actions[0]!.revision).toBe(3);
+  expect(actions[0]!.clientRequestId).toMatch(/^[0-9a-f-]{36}$/i);
+});
+
+test('服务未确认旧请求结束时不可恢复，允许等待或取消', async ({ page }) => {
+  const projectId = 'retry-active';
+  const base = `**/api/projects/${projectId}`;
+  let posts = 0;
+  await page.addInitScript(() => localStorage.setItem('token', 'fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`${base}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '测试' },
+          settings: {},
+          personas: [],
+          knowledge: {
+            outlineSummary: '',
+            chapters: [
+              {
+                chapterNo: 1,
+                title: '第一章',
+                content: '原文',
+                summary: '',
+                updatedAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        },
+      },
+    })
+  );
+  await page.route(`${base}/knowledge/chapters/1/optimize/segment-review`, (route) => {
+    if (route.request().method() !== 'GET') posts++;
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          id: 's',
+          revision: 3,
+          status: 'generating',
+          canRetry: false,
+          baseUpdatedAt: '2026-01-01T00:00:00Z',
+          operationId: 'op',
+          confirmed: [],
+          pending: '旧稿',
+          changes: [],
+          stateKnown: true,
+          inheritedState: '',
+          segmentTotal: 2,
+        },
+      },
+    });
+  });
+  await page.goto(`/projects/${projectId}/chapters`);
+  await page
+    .getByRole('button', { name: /章节优化|文笔优化/ })
+    .first()
+    .click();
+  const dialog = page.locator('.ant-modal').filter({ hasText: /文笔优化/ });
+  await expect(dialog.getByRole('button', { name: '恢复上次检查点' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: '取消逐段改写' })).toBeEnabled();
+  expect(posts).toBe(0);
+});
