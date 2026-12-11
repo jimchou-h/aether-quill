@@ -24,6 +24,7 @@ export default defineConfig({
     'chapter-segment-review.spec.ts',
     'chapter-segment-review-resume.spec.ts',
     'chapter-segment-review-timeline.spec.ts',
+    'project-token-usage-race.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,
