@@ -265,6 +265,11 @@ test('参考章节随会话恢复，清空讨论保留选材和已保存状态',
   const streamSelections: number[][] = [];
   const outlineSelections: number[][] = [];
   await page.addInitScript(() => localStorage.setItem('token', 'discussion-reference-fixture'));
+  // Session restoration does not require remote fonts on any of its page loads.
+  await page.route('https://fonts.googleapis.com/**', (route) =>
+    route.fulfill({ contentType: 'text/css', body: '' })
+  );
+  await page.route('https://fonts.gstatic.com/**', (route) => route.abort());
   await page.route('**/api/**', (route) => route.abort());
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({ json: { code: 0, data: { userId: 'reference-author', name: '测试作者' } } })
