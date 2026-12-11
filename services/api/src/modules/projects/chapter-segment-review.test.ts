@@ -64,7 +64,11 @@ test('服务入口首段结束后不调用下一段，确认正文进入下一�
       value: {
         chapterSynopsis: '故事',
         segments: [
-          { segmentIndex: 1, plotChecklist: [] },
+          {
+            segmentIndex: 1,
+            plotChecklist: [],
+            continuityBoundaries: [{ kind: 'scene-change', anchor: '第一段' }],
+          },
           { segmentIndex: 2, plotChecklist: [] },
         ],
       },
@@ -78,10 +82,23 @@ test('服务入口首段结束后不调用下一段，确认正文进入下一�
   assert.ok('id' in first);
   assert.equal(prompts.length, 1);
   assert.equal(first.pending, '成稿1');
+  assert.deepEqual(
+    first.timelineOptions.map((option) => option.id),
+    ['main', 'main:1:1']
+  );
+  assert.match(first.timelineOptions[0]!.label, /第一段.*之前/);
+  assert.match(first.timelineOptions[1]!.label, /第一段.*之后/);
+  await assert.rejects(
+    service.confirmSegmentReview('p', 1, first.id, '确认后的正文', 0, 'u', [
+      { subject: '人', field: 'location', value: '车站', evidence: '确认后的正文' },
+    ])
+  );
+  assert.equal(prompts.length, 1);
   const second = await service.confirmSegmentReview('p', 1, first.id, '确认后的正文', 0, 'u');
   assert.equal(prompts.length, 2);
   assert.match(prompts[1]!, /确认后的正文/);
   assert.equal(second.pending, '成稿2');
+  assert.deepEqual(second.timelineOptions, []);
 });
 
 test('真实正文调用每次只生成一段，并沿用操作标识', async () => {
@@ -190,6 +207,38 @@ test('重写当前段保留已确认段，并以上一确认正文为基准', as
   assert.deepEqual(retried.confirmed, ['已确认首段']);
   assert.notEqual(retried.pending, second.pending);
   assert.equal(calls[2]?.previousDraft, '已确认首段');
+});
+
+test('末段跨转场时也必须指定有效时间线', async () => {
+  const review = new ChapterSegmentReview(async ({ index }) => ({
+    text: '可核对正文',
+    changes: [],
+    stateKnown: true,
+    timelineOptions:
+      index === 1
+        ? [
+            { id: 'main', label: '转场前' },
+            { id: 'main:2:1', label: '转场后' },
+          ]
+        : [],
+  }));
+  const first = await review.start(['一', '二']);
+  const second = await review.confirm(first.id, first.pending, 0);
+  await assert.rejects(
+    review.confirm(first.id, second.pending, 1, [
+      { subject: '人', field: 'location', value: '车站', evidence: '可核对正文' },
+    ])
+  );
+  const complete = await review.confirm(first.id, second.pending, 1, [
+    {
+      subject: '人',
+      field: 'location',
+      value: '车站',
+      evidence: '可核对正文',
+      timeline: 'main:2:1',
+    },
+  ]);
+  assert.equal(complete.pending, '');
 });
 
 test('序列化衔接状态后可在重启中保留事实和时间线', () => {

@@ -755,6 +755,7 @@ export class ProjectsService implements OnModuleInit {
       changes: session?.changes ?? [],
       stateKnown: session?.stateKnown ?? false,
       inheritedState: session?.inheritedState ?? '',
+      timelineOptions: session?.timelineOptions ?? [],
       segmentTotal: session?.segmentTotal ?? 0,
       canRetry:
         record.status === 'failed' && record.checkpoint.activeKind !== 'apply' && Boolean(session),
@@ -1040,6 +1041,20 @@ export class ProjectsService implements OnModuleInit {
         const firstBoundaryAtStart = Boolean(
           boundaries[0] && segment.originalText.trimStart().startsWith(boundaries[0].anchor)
         );
+        const timelineLabels = new Map<string, string[]>();
+        for (const boundary of scope.boundaryScopes) {
+          for (const [id, label] of [
+            [boundary.beforeTimeline, `锚点「${boundary.anchor}」之前`],
+            [boundary.afterTimeline, `锚点「${boundary.anchor}」之后`],
+          ]) {
+            const labels = timelineLabels.get(id!) ?? [];
+            labels.push(label!);
+            timelineLabels.set(id!, labels);
+          }
+        }
+        const timelineOptions = [...scope.allowedTimelines]
+          .filter(() => scope.boundaryScopes.length > 0)
+          .map((id) => ({ id, label: (timelineLabels.get(id) ?? [id]).join('；') }));
         const inheritedState = candidateState.format(
           `${segment.originalText}\n${(plotSegment?.plotChecklist ?? []).join('\n')}`,
           firstBoundaryAtStart ? [scope.endTimeline] : [scope.startTimeline, scope.endTimeline]
@@ -1118,6 +1133,7 @@ export class ProjectsService implements OnModuleInit {
           changes: parsed.changes,
           stateKnown: parsed.status !== 'invalid',
           inheritedState,
+          timelineOptions,
         };
       }
     );

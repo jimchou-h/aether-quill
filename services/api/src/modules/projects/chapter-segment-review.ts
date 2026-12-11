@@ -9,6 +9,7 @@ export interface SegmentReviewView {
   changes: ContinuityStateChange[];
   stateKnown: boolean;
   inheritedState: string;
+  timelineOptions: Array<{ id: string; label: string }>;
 }
 
 export interface SegmentReviewSession extends SegmentReviewView {
@@ -36,6 +37,7 @@ export class ChapterSegmentReview {
           changes: ContinuityStateChange[];
           stateKnown: boolean;
           inheritedState?: string;
+          timelineOptions?: Array<{ id: string; label: string }>;
         }
     >
   ) {}
@@ -68,6 +70,7 @@ export class ChapterSegmentReview {
       changes: typeof generated === 'string' ? [] : generated.changes,
       stateKnown: typeof generated === 'string' ? false : generated.stateKnown,
       inheritedState: typeof generated === 'string' ? '' : (generated.inheritedState ?? ''),
+      timelineOptions: typeof generated === 'string' ? [] : (generated.timelineOptions ?? []),
       confirmedChanges: [],
       confirmedUnknown: [],
     };
@@ -132,6 +135,16 @@ export class ChapterSegmentReview {
       )
     )
       throw new Error('状态依据不在本段正文中');
+    const timelineOptions = session.timelineOptions ?? [];
+    if (
+      timelineOptions.length &&
+      acceptedChanges.some(
+        (change) =>
+          !change.timeline || !timelineOptions.some((option) => option.id === change.timeline)
+      )
+    ) {
+      throw new Error('请为跨转场状态选择有效时间线');
+    }
     return acceptedChanges;
   }
 
@@ -166,6 +179,8 @@ export class ChapterSegmentReview {
       session.stateKnown = typeof generated === 'string' ? false : generated.stateKnown;
       session.inheritedState =
         typeof generated === 'string' ? '' : (generated.inheritedState ?? '');
+      session.timelineOptions =
+        typeof generated === 'string' ? [] : (generated.timelineOptions ?? []);
       return this.view(session);
     } finally {
       session.busy = false;
@@ -197,6 +212,8 @@ export class ChapterSegmentReview {
       session.stateKnown = typeof generated === 'string' ? false : generated.stateKnown;
       session.inheritedState =
         typeof generated === 'string' ? '' : (generated.inheritedState ?? '');
+      session.timelineOptions =
+        typeof generated === 'string' ? [] : (generated.timelineOptions ?? []);
       return this.view(session);
     } finally {
       session.busy = false;
@@ -212,6 +229,7 @@ export class ChapterSegmentReview {
       changes: session.changes.map((change) => ({ ...change })),
       stateKnown: session.stateKnown,
       inheritedState: session.inheritedState,
+      timelineOptions: (session.timelineOptions ?? []).map((option) => ({ ...option })),
     };
   }
 }

@@ -13,7 +13,26 @@ get:
   security: [{ BearerAuth: [] }]
   responses:
     '200':
-      description: Latest session or null; canRetry is true only when the previous attempt is known to have ended
+      description: Latest session or null; canRetry is true only when the previous attempt is known to have ended. timelineOptions lists the exact allowed timeline IDs and anchored before/after labels when the current segment crosses a boundary.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    nullable: true
+                    properties:
+                      timelineOptions:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, label]
+                          properties:
+                            id: { type: string }
+                            label: { type: string }
 post:
   tags: [Projects]
   summary: Start or advance a segmented direct rewrite
