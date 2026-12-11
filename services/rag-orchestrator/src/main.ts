@@ -1681,6 +1681,7 @@ app.post('/api/generate', async (req, res) => {
       heartbeatTimer.unref();
     }
 
+    let commitPlotContext: (() => Promise<void>) | undefined;
     try {
       for await (const chunk of generationService.generateStream(
         trace,
@@ -1688,6 +1689,9 @@ app.post('/api/generate', async (req, res) => {
         abortController.signal,
         {
           discussionOutline: tk === 'next_chapter_discussion' && extra?.organizeOutline === true,
+          onPlotContextReady: (commit) => {
+            commitPlotContext = commit;
+          },
           onThinking:
             tk === 'next_chapter_discussion' && extra?.organizeOutline !== true
               ? () => writeGenerateSse({ event: 'stage', stage: 'thinking', traceId: trace.id })
@@ -1729,6 +1733,12 @@ app.post('/api/generate', async (req, res) => {
           ...(tk === 'next_chapter_discussion' && Array.isArray(extra?.discussionChapterReport)
             ? { referenceChapters: extra.discussionChapterReport }
             : {}),
+        });
+      }
+      if (!abortController.signal.aborted && commitPlotContext) {
+        const commit = commitPlotContext;
+        res.once('finish', () => {
+          if (!abortController.signal.aborted) void commit();
         });
       }
       res.end();

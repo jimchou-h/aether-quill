@@ -122,7 +122,7 @@ test('generation entry reuses only completed validated results and changes in ef
     stats.finishReason = 'stop';
     yield JSON.stringify({
       chapterSynopsis: '概述',
-      segments: [{ segmentIndex: 1, plotChecklist: ['保留'] }],
+      segments: [{ segmentIndex: 1, plotChecklist: ['保留'], continuityBoundaryUncertain: true }],
     });
   };
   const context = {
@@ -131,22 +131,52 @@ test('generation entry reuses only completed validated results and changes in ef
     narrativeContext: '',
     retrievedEvidence: '',
   };
-  const run = async (prompt: string) => {
+  const run = async (prompt: string, commit = true) => {
     const trace = await service.createTrace({
       projectId: 'p',
-      prompt,
+      prompt: `<chapter-original-with-segments>\n<segment index="1" paragraphs="1-1">\n${prompt}\n</segment>\n</chapter-original-with-segments>`,
       context: { templateKey: 'chapter.optimize.plot-context', chapterNo: 1, segmentTotal: 1 },
       model: 'm',
     });
     let text = '';
-    for await (const part of service.generateStream(trace, context)) text += part;
+    let ready: (() => Promise<void>) | undefined;
+    for await (const part of service.generateStream(trace, context, undefined, {
+      onPlotContextReady: (callback) => {
+        ready = callback;
+      },
+    }))
+      text += part;
+    if (commit && ready) await ready();
     return text;
   };
   try {
     assert.equal(await run('原文'), await run('原文'));
     assert.equal(calls, 1);
-    await run('正文变更');
+    const firstKey = [...entries.keys()][0]!;
+    entries.set(
+      firstKey,
+      JSON.stringify({
+        version: 1,
+        text: JSON.stringify({
+          chapterSynopsis: '概述',
+          segments: [
+            {
+              segmentIndex: 1,
+              plotChecklist: ['保留'],
+              continuityBoundaries: [{ kind: 'scene-change', anchor: '伪造' }],
+            },
+          ],
+        }),
+      })
+    );
+    await run('原文');
     assert.equal(calls, 2);
+    await run('正文变更', false);
+    assert.equal(calls, 3);
+    await run('正文变更');
+    assert.equal(calls, 4);
+    await run('正文变更');
+    assert.equal(calls, 4);
   } finally {
     if (old === undefined) delete process.env.PROVIDER_API_KEY;
     else process.env.PROVIDER_API_KEY = old;
@@ -194,3 +224,75 @@ test(
     }
   }
 );
+test('missing provider terminal and consumer cancellation never prepare cache writes', async () => {
+  const { GenerationService } = await import('./generation.service');
+  const previous = process.env.PROVIDER_API_KEY;
+  process.env.PROVIDER_API_KEY = 'test';
+  const service = new GenerationService();
+  const internal = service as unknown as {
+    plotContextCache: PlotContextCache;
+    callProviderStream: (...args: unknown[]) => AsyncGenerator<string>;
+  };
+  let writes = 0;
+  internal.plotContextCache = new PlotContextCache({
+    get: async () => null,
+    set: async () => {
+      writes++;
+      return 'OK';
+    },
+  });
+  let complete = false;
+  internal.callProviderStream = async function* (
+    _m: unknown,
+    _t: unknown,
+    _s: unknown,
+    options: unknown
+  ) {
+    const stats = (options as { stats: { sawDone: boolean; finishReason: string | null } }).stats;
+    if (complete) {
+      stats.sawDone = true;
+      stats.finishReason = 'stop';
+    }
+    yield JSON.stringify({
+      chapterSynopsis: '概述',
+      segments: [{ segmentIndex: 1, plotChecklist: ['保留'] }],
+    });
+  };
+  const context = {
+    systemPromptText: '',
+    taskSystemPrompt: '',
+    narrativeContext: '',
+    retrievedEvidence: '',
+  };
+  const make = () =>
+    service.createTrace({
+      projectId: 'p',
+      prompt:
+        '<chapter-original-with-segments>\n<segment index="1" paragraphs="1-1">\n原文\n</segment>\n</chapter-original-with-segments>',
+      context: { templateKey: 'chapter.optimize.plot-context', chapterNo: 1, segmentTotal: 1 },
+      model: 'm',
+    });
+  let ready = 0;
+  const options = {
+    onPlotContextReady: () => {
+      ready++;
+    },
+  };
+  try {
+    const missing = service.generateStream(await make(), context, undefined, options);
+    await assert.rejects(async () => {
+      for await (const chunk of missing) {
+        assert.ok(chunk);
+      }
+    }, /缺少供应商结束标记/);
+    complete = true;
+    const cancelled = service.generateStream(await make(), context, undefined, options);
+    assert.equal((await cancelled.next()).done, false);
+    await cancelled.return();
+    assert.equal(ready, 0);
+    assert.equal(writes, 0);
+  } finally {
+    if (previous === undefined) delete process.env.PROVIDER_API_KEY;
+    else process.env.PROVIDER_API_KEY = previous;
+  }
+});

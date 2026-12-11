@@ -15,7 +15,7 @@
 
 import axios from 'axios';
 import { createPlotContextRedisCache } from './plot-context-redis';
-import { isCompletePlotContext } from './plot-context-validation';
+import { extractPlotSegmentSources, isCompletePlotContext } from './plot-context-validation';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildChapterSummaryPromptRules,
@@ -386,7 +386,11 @@ export class GenerationService {
     trace: TraceRecord,
     context: GenerationContext,
     signal?: AbortSignal,
-    options?: { discussionOutline?: boolean; onThinking?: () => void }
+    options?: {
+      discussionOutline?: boolean;
+      onThinking?: () => void;
+      onPlotContextReady?: (commit: () => Promise<void>) => void;
+    }
   ): AsyncGenerator<string, void, unknown> {
     const messages = this.buildLlmMessages(context, trace.prompt);
     const systemMessage = messages.find((m) => m.role === 'system')?.content ?? '';
@@ -416,7 +420,9 @@ export class GenerationService {
             generationOptions: this.buildProviderRequestBody(messages, provider, callOptions, true),
           }
         : null;
-    const validatePlot = (text: string) => isCompletePlotContext(text, Number(segmentTotal));
+    const sources = extractPlotSegmentSources(trace.prompt, Number(segmentTotal));
+    const validatePlot = (text: string) =>
+      isCompletePlotContext(text, Number(segmentTotal), sources);
     if (cacheInput && !signal?.aborted) {
       const cached = await this.plotContextCache.read(cacheInput, validatePlot);
       if (cached && !signal?.aborted) {
@@ -535,7 +541,9 @@ export class GenerationService {
         finishReason: stats.finishReason,
       });
       if (cacheInput && stats.finishReason === 'stop' && stats.sawDone && !signal?.aborted) {
-        await this.plotContextCache.write(cacheInput, fullContent, validatePlot, signal);
+        options?.onPlotContextReady?.(() =>
+          this.plotContextCache.write(cacheInput, fullContent, validatePlot, signal)
+        );
       }
       logGenerationResponse(trace, fullContent);
     } catch (error) {
