@@ -21,7 +21,17 @@ import {
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { captureChapterHistory } from './chapter-history.util';
-import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
+import {
+  ChapterSegmentReview,
+  type SegmentReviewView,
+  type SegmentReviewSession,
+} from './chapter-segment-review';
+import {
+  createReviewSessionRepository,
+  type ReviewSessionRepository,
+  type ReviewSessionRecord,
+} from './chapter-review-session.repository';
+import { runReviewAttempt, cancelReviewAttempt } from './chapter-review-attempt';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
@@ -164,6 +174,7 @@ import {
   ContinuityStateStreamFilter,
   validateContinuityStateTail,
   type ContinuityStateChange,
+  type ContinuityStateSnapshot,
 } from './direct-rewrite-continuity-state';
 import {
   CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
@@ -675,12 +686,74 @@ function resolveSceneOperationId(value?: string): string {
   return value.toLowerCase();
 }
 
+interface SegmentReviewSnapshot {
+  projectId: string;
+  normalizedChapterNo: number;
+  chapterRef: Omit<ChapterOptimizeChapterRef, 'updatedAt'> & { updatedAt: string };
+  segments: Segment[];
+  plot: PlotContextResult;
+  instruction: string;
+  appearingCharacters?: string[];
+  relationEventRefs: ChapterOptimizeUsedRelationEvent[];
+  operationId: string;
+  traceId: string;
+  chapterSummaryForRetrieval: string;
+  writingStyleGuide: ReturnType<typeof buildFrozenWritingStyleGuide>;
+}
+interface SegmentReviewRuntimeCheckpoint {
+  states: ContinuityStateSnapshot[];
+  tails: Array<{ raw: string; allowed: string[]; timeline: string; requireTimeline: boolean }>;
+}
+interface PersistedSegmentReviewCheckpoint {
+  snapshot?: SegmentReviewSnapshot;
+  runtime?: SegmentReviewRuntimeCheckpoint;
+  session?: SegmentReviewSession;
+  attemptId?: string;
+  activeRevision?: number;
+  attemptFingerprint?: string;
+  activeKind?: string;
+  requestHash?: string;
+}
+
 @Injectable()
 export class ProjectsService implements OnModuleInit {
   private segmentReviews?: Map<
     string,
-    { projectId: string; chapterNo: number; userId: string; review: ChapterSegmentReview }
+    {
+      projectId: string;
+      chapterNo: number;
+      userId: string;
+      review: ChapterSegmentReview;
+      snapshot: SegmentReviewSnapshot;
+      runtime: () => SegmentReviewRuntimeCheckpoint;
+    }
   >;
+  private reviewRepository?: ReviewSessionRepository<null, PersistedSegmentReviewCheckpoint>;
+
+  private getReviewRepository() {
+    return (this.reviewRepository ??= createReviewSessionRepository<
+      null,
+      PersistedSegmentReviewCheckpoint
+    >(this.prisma, join(resolve(process.cwd()), 'data', 'chapter-review-sessions.json')));
+  }
+
+  private reviewView(record: ReviewSessionRecord<null, PersistedSegmentReviewCheckpoint>) {
+    const session = record.checkpoint.session;
+    return {
+      id: record.id,
+      revision: record.revision,
+      status:
+        record.status === 'waiting' && session && !session.pending ? 'complete' : record.status,
+      baseUpdatedAt: record.baseUpdatedAt,
+      operationId: record.checkpoint.snapshot?.traceId ?? record.operationId,
+      confirmed: session?.confirmed ?? [],
+      pending: session?.pending ?? '',
+      changes: session?.changes ?? [],
+      stateKnown: session?.stateKnown ?? false,
+      inheritedState: session?.inheritedState ?? '',
+      segmentTotal: session?.segmentTotal ?? 0,
+    };
+  }
 
   async startSegmentReview(
     projectId: string,
@@ -688,7 +761,118 @@ export class ProjectsService implements OnModuleInit {
     instruction: string,
     userId: string,
     appearingCharacters?: string[],
-    selectedEventIds?: string[]
+    selectedEventIds?: string[],
+    clientRequestId?: string
+  ) {
+    if (!clientRequestId)
+      return this.startSegmentReviewInMemory(
+        projectId,
+        chapterNo,
+        instruction,
+        userId,
+        appearingCharacters,
+        selectedEventIds
+      );
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    this.ensureProjectState(projectId);
+    const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
+    const chapter = this.knowledgeStore
+      .get(projectId)
+      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
+    const execution = resolveOptimizeDraftExecution({
+      rewriteMode: 'direct',
+      strategy: resolveChapterOptimizeLengthStrategy(
+        chapter.content.length,
+        this.resolveChapterOptimizeConfig(projectId)
+      ),
+    });
+    if (
+      execution.optimizationMode !== 'segmented' ||
+      splitIntoSegments(chapter.content, '', execution.segmentTotal).length < 2
+    )
+      return { single: true as const };
+    const requestHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          projectId,
+          normalizedChapterNo,
+          instruction,
+          appearingCharacters,
+          selectedEventIds,
+        })
+      )
+      .digest('hex');
+    const id = createHash('sha256')
+      .update(JSON.stringify([projectId, normalizedChapterNo, userId, clientRequestId]))
+      .digest('hex');
+    const key = { id, projectId, chapterNo: normalizedChapterNo, userId };
+    const repository = this.getReviewRepository();
+    let record = await repository.get(key);
+    if (record) {
+      if (record.checkpoint.requestHash !== requestHash)
+        throw new ConflictException('操作标识已用于其他请求');
+      if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
+        return this.reviewView(record);
+    }
+    const now = new Date().toISOString();
+    try {
+      if (!record) {
+        record = await repository.create({
+          ...key,
+          revision: 0,
+          status: 'waiting',
+          baseUpdatedAt: chapter.updatedAt.toISOString(),
+          baseContentHash: hashChapterContent(chapter.content),
+          operationId: '',
+          snapshot: null,
+          checkpoint: { requestHash },
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    } catch (error) {
+      const existing = await repository.get(key);
+      if (!existing || existing.checkpoint.requestHash !== requestHash) throw error;
+      return this.reviewView(existing);
+    }
+    const result = await runReviewAttempt(
+      repository,
+      key,
+      record.revision,
+      clientRequestId,
+      async () => {
+        const view = await this.startSegmentReviewInMemory(
+          projectId,
+          chapterNo,
+          instruction,
+          userId,
+          appearingCharacters,
+          selectedEventIds,
+          id
+        );
+        if ('single' in view) throw new BadRequestException('章节分段已变化');
+        const runtime = this.segmentReviews!.get(id)!;
+        return {
+          requestHash,
+          snapshot: runtime.snapshot,
+          runtime: runtime.runtime(),
+          session: runtime.review.snapshot(id),
+        };
+      },
+      requestHash
+    );
+    return this.reviewView(result);
+  }
+
+  private async startSegmentReviewInMemory(
+    projectId: string,
+    chapterNo: number,
+    instruction: string,
+    userId: string,
+    appearingCharacters?: string[],
+    selectedEventIds?: string[],
+    sessionId?: string
   ): Promise<SegmentReviewView | { single: true }> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
@@ -750,13 +934,64 @@ export class ProjectsService implements OnModuleInit {
       sanitizeWritingStyleGuide(settings.writingStyleGuide ?? emptyWritingStyleGuide()),
       CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY
     );
-    const states: ContinuityStateStore[] = [];
+    const snapshot: SegmentReviewSnapshot = {
+      projectId,
+      normalizedChapterNo,
+      chapterRef: { ...chapterRef, updatedAt: chapterRef.updatedAt.toISOString() },
+      segments,
+      plot: plot.value,
+      instruction: request.instruction,
+      appearingCharacters,
+      relationEventRefs,
+      operationId,
+      traceId,
+      chapterSummaryForRetrieval,
+      writingStyleGuide,
+    };
+    const runtime = this.createSegmentReviewRunner(snapshot, { states: [], tails: [] });
+    const review = runtime.review;
+    const view = await review.start(
+      segments.map((segment) => segment.originalText),
+      sessionId
+    );
+    (this.segmentReviews ??= new Map()).set(view.id, {
+      projectId,
+      chapterNo: normalizedChapterNo,
+      userId,
+      review,
+      snapshot,
+      runtime: runtime.checkpoint,
+    });
+    return view;
+  }
+
+  private createSegmentReviewRunner(
+    snapshot: SegmentReviewSnapshot,
+    checkpoint: SegmentReviewRuntimeCheckpoint
+  ) {
+    const {
+      projectId,
+      normalizedChapterNo,
+      segments,
+      plot,
+      instruction,
+      appearingCharacters,
+      relationEventRefs,
+      operationId,
+      chapterSummaryForRetrieval,
+      writingStyleGuide,
+    } = snapshot;
+    const chapterRef = {
+      ...snapshot.chapterRef,
+      updatedAt: new Date(snapshot.chapterRef.updatedAt),
+    };
+    const states = checkpoint.states.map((state) => ContinuityStateStore.restore(state));
     const tails: Array<{
       raw: string;
       allowed: Set<string>;
       timeline: string;
       requireTimeline: boolean;
-    }> = [];
+    }> = checkpoint.tails.map((tail) => ({ ...tail, allowed: new Set(tail.allowed) }));
     const review = new ChapterSegmentReview(
       async ({ previousDraft, previousChanges, previousStateUnknown, index }) => {
         const candidateState = index > 0 ? states[index - 1]!.clone() : new ContinuityStateStore();
@@ -789,7 +1024,7 @@ export class ProjectsService implements OnModuleInit {
           );
         }
         const segment = segments[index]!;
-        const plotSegment = plot.value.segments.find((item) => item.segmentIndex === index + 1);
+        const plotSegment = plot.segments.find((item) => item.segmentIndex === index + 1);
         const boundaries = plotSegment?.continuityBoundaries ?? [];
         const scope = candidateState.beginSegment(
           boundaries,
@@ -806,7 +1041,7 @@ export class ProjectsService implements OnModuleInit {
         const prompt = buildSegmentPrompt({
           segment,
           chapter: chapterRef,
-          instruction: request.instruction,
+          instruction: instruction,
           planText: '',
           omitOptimizationPlan: true,
           appearingCharacters,
@@ -814,7 +1049,7 @@ export class ProjectsService implements OnModuleInit {
           previousSegmentDraft: previousDraft,
           boundaryAnchors: buildSegmentBoundaryAnchors(segment, segments),
           plotContext: {
-            chapterSynopsis: plot.value.chapterSynopsis,
+            chapterSynopsis: plot.chapterSynopsis,
             plotChecklist: plotSegment?.plotChecklist ?? [],
           },
           continuityState: inheritedState || undefined,
@@ -836,9 +1071,9 @@ export class ProjectsService implements OnModuleInit {
           operationId,
           prompt,
           chapterNo: normalizedChapterNo,
-          chapterTitle: chapter.title,
+          chapterTitle: chapterRef.title,
           chapterSummaryForRetrieval,
-          instruction: request.instruction,
+          instruction: instruction,
           optimizationMode: 'segmented',
           segmentIndex: index,
           segmentTotal: segments.length,
@@ -880,17 +1115,16 @@ export class ProjectsService implements OnModuleInit {
         };
       }
     );
-    const view = await review.start(segments.map((segment) => segment.originalText));
-    (this.segmentReviews ??= new Map()).set(view.id, {
-      projectId,
-      chapterNo: normalizedChapterNo,
-      userId,
+    return {
       review,
-    });
-    return view;
+      checkpoint: (): SegmentReviewRuntimeCheckpoint => ({
+        states: states.map((state) => state.snapshot()),
+        tails: tails.map((tail) => ({ ...tail, allowed: [...tail.allowed] })),
+      }),
+    };
   }
 
-  async confirmSegmentReview(
+  private async confirmSegmentReviewInMemory(
     projectId: string,
     chapterNo: number,
     sessionId: string,
@@ -912,14 +1146,204 @@ export class ProjectsService implements OnModuleInit {
     return session.review.confirm(sessionId, text, expectedIndex, changes, stateUnknown);
   }
 
+  async confirmSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    sessionId: string,
+    text: string,
+    expectedIndex: number,
+    userId: string,
+    changes?: ContinuityStateChange[],
+    stateUnknown = false,
+    revision?: number,
+    clientRequestId?: string
+  ) {
+    if (revision === undefined || !clientRequestId)
+      return this.confirmSegmentReviewInMemory(
+        projectId,
+        chapterNo,
+        sessionId,
+        text,
+        expectedIndex,
+        userId,
+        changes,
+        stateUnknown
+      );
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify({ action: 'continue', text, expectedIndex, changes, stateUnknown }))
+      .digest('hex');
+    const result = await runReviewAttempt(
+      this.getReviewRepository(),
+      key,
+      revision,
+      clientRequestId,
+      async (record) => {
+        const { snapshot, runtime, session } = record.checkpoint;
+        if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
+        (this.authorOperations ??= new Map()).set(
+          JSON.stringify([projectId, snapshot.traceId]),
+          snapshot.operationId
+        );
+        const runner = this.createSegmentReviewRunner(snapshot, runtime);
+        runner.review.restore(session);
+        await runner.review.confirm(sessionId, text, expectedIndex, changes, stateUnknown);
+        return {
+          ...record.checkpoint,
+          snapshot,
+          runtime: runner.checkpoint(),
+          session: runner.review.snapshot(sessionId),
+        };
+      },
+      fingerprint
+    );
+    return this.reviewView(result);
+  }
+
+  async getSegmentReview(projectId: string, chapterNo: number, userId: string) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const record = await this.getReviewRepository().findLatest({
+      projectId,
+      chapterNo: this.normalizeChapterNo(chapterNo),
+      userId,
+    });
+    return record ? this.reviewView(record) : null;
+  }
+
+  async cancelSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    sessionId: string,
+    revision: number,
+    userId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const result = await cancelReviewAttempt(
+      this.getReviewRepository(),
+      { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId },
+      revision
+    );
+    return this.reviewView(result);
+  }
+
+  async applySegmentReview(
+    projectId: string,
+    chapterNo: number,
+    sessionId: string,
+    revision: number,
+    clientRequestId: string,
+    userId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
+    const key = { id: sessionId, projectId, chapterNo: normalizedChapterNo, userId };
+    const repository = this.getReviewRepository();
+    const record = await repository.get(key);
+    if (!record) throw new NotFoundException('未找到逐段改写');
+    const session = record.checkpoint.session;
+    if (!session || session.pending || session.confirmed.length !== session.segmentTotal)
+      throw new BadRequestException('请先确认全部段落');
+    const target = mergeSegmentDraftTexts(session.confirmed);
+    let chapter = this.knowledgeStore
+      .get(projectId)
+      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!chapter) throw new NotFoundException('章节不存在');
+    const sameAttempt =
+      record.checkpoint.attemptId === clientRequestId &&
+      record.checkpoint.activeRevision === revision;
+    if (record.status === 'applied' && sameAttempt) return { ...this.reviewView(record), chapter };
+    if (
+      record.status === 'generating' &&
+      sameAttempt &&
+      hashChapterContent(chapter.content) === hashChapterContent(target)
+    ) {
+      const recovered = await repository.save(key, record.revision, { status: 'applied' });
+      if (!recovered) throw new ConflictException('会话已变更');
+      return { ...this.reviewView(recovered), chapter };
+    }
+    if (record.status !== 'waiting' || record.revision !== revision)
+      throw new ConflictException('会话已变更');
+    if (
+      hashChapterContent(chapter.content) !== record.baseContentHash ||
+      chapter.updatedAt.toISOString() !== record.baseUpdatedAt
+    )
+      throw new ConflictException('原章节已修改，请保留草稿并重新核对');
+    const claimed = await repository.save(key, revision, {
+      status: 'generating',
+      checkpoint: {
+        ...record.checkpoint,
+        attemptId: clientRequestId,
+        activeRevision: revision,
+        activeKind: 'apply',
+      },
+    });
+    if (!claimed) throw new ConflictException('会话已变更');
+    try {
+      await this.applyChapterOptimization(
+        projectId,
+        normalizedChapterNo,
+        {
+          draftText: target,
+          expectedChapterUpdatedAt: record.baseUpdatedAt,
+          preserveSummary: true,
+        },
+        userId
+      );
+      chapter = this.knowledgeStore
+        .get(projectId)!
+        .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+    } catch (error) {
+      await repository.save(key, claimed.revision, { status: 'waiting' });
+      throw error;
+    }
+    const applied = await repository.save(key, claimed.revision, { status: 'applied' });
+    if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
+    return { ...this.reviewView(applied), chapter };
+  }
+
   async rewriteSegmentReview(
     projectId: string,
     chapterNo: number,
     sessionId: string,
     expectedIndex: number,
-    userId: string
+    userId: string,
+    revision?: number,
+    clientRequestId?: string
   ): Promise<SegmentReviewView> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
+    if (revision !== undefined && clientRequestId) {
+      const key = {
+        id: sessionId,
+        projectId,
+        chapterNo: this.normalizeChapterNo(chapterNo),
+        userId,
+      };
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify({ action: 'rewrite', expectedIndex }))
+        .digest('hex');
+      const result = await runReviewAttempt(
+        this.getReviewRepository(),
+        key,
+        revision,
+        clientRequestId,
+        async (record) => {
+          const { snapshot, runtime, session } = record.checkpoint;
+          if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
+          const runner = this.createSegmentReviewRunner(snapshot, runtime);
+          runner.review.restore(session);
+          await runner.review.rewrite(sessionId, expectedIndex);
+          return {
+            ...record.checkpoint,
+            snapshot,
+            runtime: runner.checkpoint(),
+            session: runner.review.snapshot(sessionId),
+          };
+        },
+        fingerprint
+      );
+      return this.reviewView(result);
+    }
     const session = this.segmentReviews?.get(sessionId);
     if (
       !session ||

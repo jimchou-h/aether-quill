@@ -486,6 +486,17 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/knowledge/chapters/:chapterNo/optimize/segment-review')
+  async getSegmentReview(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    if (!req.user?.userId) throw new BadRequestException('缺少作者身份');
+    return this.projectsService.getSegmentReview(id, Number(chapterNo), req.user.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/:chapterNo/optimize/segment-review')
   async segmentReview(
     @Param('id') id: string,
@@ -499,6 +510,8 @@ export class ProjectsController {
       expectedIndex?: number;
       changes?: import('./direct-rewrite-continuity-state').ContinuityStateChange[];
       stateUnknown?: boolean;
+      revision?: number;
+      clientRequestId?: string;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
     },
@@ -506,6 +519,11 @@ export class ProjectsController {
   ) {
     const userId = req.user?.userId;
     if (!userId) throw new BadRequestException('缺少作者身份');
+    if (
+      !data.clientRequestId?.trim() ||
+      (data.action !== 'start' && !Number.isInteger(data.revision))
+    )
+      throw new BadRequestException('缺少操作标识或会话版本');
     if (data.action === 'start') {
       return this.projectsService.startSegmentReview(
         id,
@@ -513,7 +531,8 @@ export class ProjectsController {
         data.instruction ?? '',
         userId,
         data.appearingCharacters,
-        data.selectedEventIds
+        data.selectedEventIds,
+        data.clientRequestId
       );
     }
     if (data.action === 'rewrite' && data.sessionId && Number.isInteger(data.expectedIndex)) {
@@ -522,7 +541,9 @@ export class ProjectsController {
         Number(chapterNo),
         data.sessionId,
         data.expectedIndex!,
-        userId
+        userId,
+        data.revision,
+        data.clientRequestId
       );
     }
     if (
@@ -539,7 +560,28 @@ export class ProjectsController {
         data.expectedIndex!,
         userId,
         data.changes,
-        data.stateUnknown === true
+        data.stateUnknown === true,
+        data.revision,
+        data.clientRequestId
+      );
+    }
+    if (data.action === 'cancel' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.cancelSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        userId
+      );
+    }
+    if (data.action === 'apply' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.applySegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        data.clientRequestId,
+        userId
       );
     }
     throw new BadRequestException('无效的逐段改写请求');

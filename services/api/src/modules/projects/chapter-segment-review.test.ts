@@ -2,8 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Readable } from 'node:stream';
 import axios from 'axios';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FileReviewSessionRepository } from './chapter-review-session.repository';
 import { ChapterSegmentReview } from './chapter-segment-review';
 import { ProjectsService } from './projects.service';
+import { ContinuityStateStore } from './direct-rewrite-continuity-state';
 
 test('逐段改写等待确认后才生成下一段，并使用确认正文', async () => {
   const calls: Array<{ original: string; previousDraft?: string; index: number }> = [];
@@ -185,4 +190,241 @@ test('重写当前段保留已确认段，并以上一确认正文为基准', as
   assert.deepEqual(retried.confirmed, ['已确认首段']);
   assert.notEqual(retried.pending, second.pending);
   assert.equal(calls[2]?.previousDraft, '已确认首段');
+});
+
+test('序列化衔接状态后可在重启中保留事实和时间线', () => {
+  const state = new ContinuityStateStore();
+  const first = state.beginSegment([], 1);
+  state.apply(
+    '{"changes":[{"subject":"钥匙","field":"holder","value":"周衡","evidence":"周衡拿着钥匙"}]}',
+    '周衡拿着钥匙',
+    first.allowedTimelines,
+    first.endTimeline
+  );
+  const restored = ContinuityStateStore.restore(JSON.parse(JSON.stringify(state.snapshot())));
+  const next = restored.beginSegment([], 2);
+  assert.match(restored.format('钥匙', [next.endTimeline]), /钥匙.*holder=周衡/);
+});
+
+test('会话可序列化后重建并从待确认段继续', async () => {
+  const generate = async (input: { original: string }) => `改写${input.original}`;
+  const original = new ChapterSegmentReview(generate);
+  const first = await original.start(['一', '二']);
+  const saved = JSON.parse(JSON.stringify(original.snapshot(first.id)));
+  const restored = new ChapterSegmentReview(generate);
+  restored.restore(saved);
+  const next = await restored.confirm(first.id, first.pending, 0);
+  assert.deepEqual(next.confirmed, ['改写一']);
+  assert.equal(next.pending, '改写二');
+});
+
+test('文件会话跨服务重启恢复并从确认段继续，不重新梳理', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aq-segment-restart-'));
+  let calls = 0;
+  let plots = 0;
+  const chapter = {
+    chapterNo: 1,
+    title: '章',
+    content: '第一段。\n\n第二段。',
+    updatedAt: new Date('2026-01-01'),
+  };
+  const create = () => {
+    const service = Object.create(ProjectsService.prototype) as ProjectsService;
+    Object.assign(service, {
+      reviewRepository: new FileReviewSessionRepository(join(dir, 'review.json')),
+      checkAccess: () => undefined,
+      getProjectOrThrow: () => ({}),
+      ensureProjectState: () => undefined,
+      knowledgeStore: new Map([['p', { chapters: [chapter] }]]),
+      settingsStore: new Map([['p', {}]]),
+      personasStore: new Map([['p', []]]),
+      syncProjectContextToOrchestrator: async () => undefined,
+      resolveSelectedRelationEvents: () => [],
+      resolveChapterOptimizeConfig: () => ({
+        segmentationEnabled: true,
+        singleSegmentThreshold: 0,
+        segmentCharSize: 4,
+      }),
+      preparePlotContext: async () => {
+        plots++;
+        return {
+          ok: true,
+          value: {
+            chapterSynopsis: '故事',
+            segments: [
+              { segmentIndex: 1, plotChecklist: [] },
+              { segmentIndex: 2, plotChecklist: [] },
+            ],
+          },
+        };
+      },
+      generateOptimizeDraftSegment: async () => ({
+        ok: true,
+        segmentText: `成稿${++calls}`,
+        continuityStateTail: '{"changes":[]}',
+      }),
+      applyChapterOptimization: async (
+        _project: string,
+        _number: number,
+        payload: { draftText: string }
+      ) => {
+        chapter.content = payload.draftText;
+        chapter.updatedAt = new Date('2026-01-02');
+        return { chapter };
+      },
+    });
+    return service;
+  };
+  try {
+    const first = await create().startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start-key');
+    assert.ok('id' in first && 'revision' in first);
+    assert.ok(typeof first.revision === 'number');
+    const restarted = create();
+    const restored = await restarted.getSegmentReview('p', 1, 'u');
+    assert.equal(restored?.pending, '成稿1');
+    const second = await restarted.confirmSegmentReview(
+      'p',
+      1,
+      first.id,
+      first.pending,
+      0,
+      'u',
+      [],
+      false,
+      first.revision,
+      'continue-key'
+    );
+    assert.equal(second.pending, '成稿2');
+    assert.equal(plots, 1);
+    assert.equal(calls, 2);
+    assert.ok('revision' in second && typeof second.revision === 'number');
+    const complete = await restarted.confirmSegmentReview(
+      'p',
+      1,
+      first.id,
+      second.pending,
+      1,
+      'u',
+      [],
+      false,
+      second.revision,
+      'last-key'
+    );
+    assert.ok('revision' in complete && typeof complete.revision === 'number');
+    chapter.content = '并发修改';
+    await assert.rejects(
+      restarted.applySegmentReview('p', 1, first.id, complete.revision, 'apply-key', 'u')
+    );
+    chapter.content = '第一段。\n\n第二段。';
+    const applied = await restarted.applySegmentReview(
+      'p',
+      1,
+      first.id,
+      complete.revision,
+      'apply-key',
+      'u'
+    );
+    assert.equal(applied.status, 'applied');
+    assert.equal(chapter.content, '成稿1\n\n成稿2');
+    const replay = await restarted.applySegmentReview(
+      'p',
+      1,
+      first.id,
+      complete.revision,
+      'apply-key',
+      'u'
+    );
+    assert.equal(replay.status, 'applied');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确认段', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aq-segment-cancel-'));
+  let started!: () => void;
+  let release!: () => void;
+  const called = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  Object.assign(service, {
+    reviewRepository: new FileReviewSessionRepository(join(dir, 'review.json')),
+    checkAccess: () => undefined,
+    getProjectOrThrow: () => ({}),
+    ensureProjectState: () => undefined,
+    knowledgeStore: new Map([
+      [
+        'p',
+        {
+          chapters: [
+            {
+              chapterNo: 1,
+              title: '章',
+              content: '第一段。\n\n第二段。',
+              updatedAt: new Date('2026-01-01'),
+            },
+          ],
+        },
+      ],
+    ]),
+    settingsStore: new Map([['p', {}]]),
+    personasStore: new Map([['p', []]]),
+    syncProjectContextToOrchestrator: async () => undefined,
+    resolveSelectedRelationEvents: () => [],
+    resolveChapterOptimizeConfig: () => ({
+      segmentationEnabled: true,
+      singleSegmentThreshold: 0,
+      segmentCharSize: 4,
+    }),
+    preparePlotContext: async () => ({
+      ok: true,
+      value: {
+        chapterSynopsis: '故事',
+        segments: [
+          { segmentIndex: 1, plotChecklist: [] },
+          { segmentIndex: 2, plotChecklist: [] },
+        ],
+      },
+    }),
+    generateOptimizeDraftSegment: async () => {
+      calls++;
+      if (calls === 2) {
+        started();
+        await wait;
+      }
+      return { ok: true, segmentText: `成稿${calls}`, continuityStateTail: '{"changes":[]}' };
+    },
+  });
+  try {
+    const first = await service.startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start');
+    assert.ok('id' in first && 'revision' in first && typeof first.revision === 'number');
+    const pending = service.confirmSegmentReview(
+      'p',
+      1,
+      first.id,
+      first.pending,
+      0,
+      'u',
+      [],
+      false,
+      first.revision,
+      'continue'
+    );
+    await called;
+    const cancelled = await service.cancelSegmentReview('p', 1, first.id, first.revision, 'u');
+    assert.equal(cancelled.status, 'cancelled');
+    release();
+    await assert.rejects(pending);
+    const restored = await service.getSegmentReview('p', 1, 'u');
+    assert.equal(restored?.pending, '成稿1');
+    assert.equal(restored?.status, 'cancelled');
+    assert.equal(calls, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

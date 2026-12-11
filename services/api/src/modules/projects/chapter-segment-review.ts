@@ -11,7 +11,7 @@ export interface SegmentReviewView {
   inheritedState: string;
 }
 
-interface SegmentReviewSession extends SegmentReviewView {
+export interface SegmentReviewSession extends SegmentReviewView {
   segments: string[];
   busy: boolean;
   confirmedChanges: ContinuityStateChange[][];
@@ -40,7 +40,17 @@ export class ChapterSegmentReview {
     >
   ) {}
 
-  async start(segments: string[]): Promise<SegmentReviewView> {
+  snapshot(id: string): SegmentReviewSession {
+    const session = this.sessions.get(id);
+    if (!session) throw new Error('未找到逐段改写');
+    return structuredClone({ ...session, busy: false });
+  }
+
+  restore(session: SegmentReviewSession): void {
+    this.sessions.set(session.id, structuredClone({ ...session, busy: false }));
+  }
+
+  async start(segments: string[], id: string = randomUUID()): Promise<SegmentReviewView> {
     if (segments.length < 2) throw new Error('逐段确认需要至少两段');
     const generated = await this.generate({
       original: segments[0]!,
@@ -49,7 +59,7 @@ export class ChapterSegmentReview {
     });
     const pending = typeof generated === 'string' ? generated : generated.text;
     const session: SegmentReviewSession = {
-      id: randomUUID(),
+      id,
       segments: [...segments],
       confirmed: [],
       pending,

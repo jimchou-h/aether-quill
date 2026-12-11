@@ -7,6 +7,13 @@ parameters:
     in: path
     required: true
     schema: { type: integer, minimum: 1 }
+get:
+  tags: [Projects]
+  summary: Restore the current author's latest segment review
+  security: [{ BearerAuth: [] }]
+  responses:
+    '200':
+      description: Latest session or null
 post:
   tags: [Projects]
   summary: Start or advance a segmented direct rewrite
@@ -20,7 +27,9 @@ post:
           type: object
           required: [action]
           properties:
-            action: { type: string, enum: [start, continue, rewrite] }
+            action: { type: string, enum: [start, continue, rewrite, cancel, apply] }
+            revision: { type: integer, minimum: 0 }
+            clientRequestId: { type: string, minLength: 1 }
             instruction: { type: string }
             sessionId: { type: string }
             text: { type: string }
@@ -44,3 +53,5 @@ post:
       description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies
     '400':
       description: Invalid request or chapter does not require segmentation
+    '409':
+      description: Revision or chapter version conflict
