@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,11 @@ async function close(server: Server): Promise<void> {
   if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
-async function startOrchestrator(testContext: TestContext, provider: Server): Promise<string> {
+async function startOrchestrator(
+  testContext: TestContext,
+  provider: Server,
+  historicalTraces: unknown[] = []
+): Promise<string> {
   testContext.after(() => close(provider));
   const providerPort = await listen(provider);
   const reserved = createServer();
@@ -39,6 +43,13 @@ async function startOrchestrator(testContext: TestContext, provider: Server): Pr
   const root = path.resolve(process.cwd(), '..', 'rag-orchestrator');
   const load = createRequire(path.join(root, 'package.json'));
   const cwd = await mkdtemp(path.join(tmpdir(), 'aq-discussion-entry-'));
+  if (historicalTraces.length) {
+    await mkdir(path.join(cwd, 'data'), { recursive: true });
+    await writeFile(
+      path.join(cwd, 'data', 'traces.json'),
+      JSON.stringify({ traces: historicalTraces })
+    );
+  }
   const env: NodeJS.ProcessEnv = {};
   for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE']) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
@@ -623,4 +634,163 @@ test('新章大纲和正文真实编排入口归属同一操作', async (t) => {
   assert.equal(result.total.attempts, 2);
   assert.deepEqual(result.total.input, { tokens: 24, covered: 2 });
   assert.deepEqual(result.total.output, { tokens: 4, covered: 2 });
+});
+
+test('分段改写和批量摘要按操作聚合到项目明细', async (t) => {
+  const projectId = 'project-usage-fixture';
+  const rewrite = randomUUID();
+  const summary = randomUUID();
+  const provider = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404).end();
+        return;
+      }
+      const body = JSON.parse(raw) as { stream?: boolean };
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          'data: {"choices":[{"delta":{"content":"正文"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_cache_hit_tokens":0}}\n\ndata: [DONE]\n\n'
+        );
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              { message: { content: '情节：前进\n人物：登场\n悬念：未解' }, finish_reason: 'stop' },
+            ],
+            usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+          })
+        );
+      }
+    });
+  });
+  const base = await startOrchestrator(t, provider);
+  const post = async (path: string, data: unknown) => {
+    const response = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(10000),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+  };
+  for (const [phase, index] of [
+    ['plot-context', 0],
+    ['draft', 0],
+    ['draft', 1],
+  ] as const) {
+    await post('/api/generate', {
+      projectId,
+      operationId: rewrite,
+      phase,
+      prompt: '改写',
+      useSSE: true,
+      context: { chapterNo: 3, segmentIndex: index, segmentTotal: 2, frozenRetrievedEvidence: '' },
+    });
+  }
+  for (const chapterNo of [1, 2])
+    await post('/api/summarize', {
+      projectId,
+      operationId: summary,
+      phase: 'summary',
+      chapterNo,
+      title: '章节',
+      content: '正文',
+    });
+  const signature = createHmac('sha256', 'aether-quill-secret-key')
+    .update('token-usage:' + projectId)
+    .digest('hex');
+  const response = await fetch(base + '/api/projects/' + projectId + '/token-usage', {
+    headers: { 'x-aq-usage-signature': signature },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  const result = (await response.json()) as {
+    total: { attempts: number; input: { tokens: number }; output: { tokens: number } };
+    operations: Array<{
+      operationId: string;
+      attempts: Array<{ phase: string; segmentNo?: number }>;
+    }>;
+  };
+  assert.equal(result.total.attempts, 5);
+  assert.equal(result.total.input.tokens, 38);
+  assert.equal(result.total.output.tokens, 13);
+  assert.deepEqual(
+    result.operations
+      .find((op) => op.operationId === rewrite)
+      ?.attempts.map((attempt) => attempt.phase),
+    ['plot-context', 'draft', 'draft']
+  );
+  assert.deepEqual(
+    result.operations
+      .find((op) => op.operationId === summary)
+      ?.attempts.map((attempt) => attempt.phase),
+    ['summary', 'summary']
+  );
+});
+
+test('已有可核实 trace 只作为历史基线计入一次', async (t) => {
+  const projectId = 'history-usage-fixture';
+  const provider = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(
+      'data: {"choices":[{"delta":{"content":"正文"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+    );
+  });
+  const old = {
+    id: 'old-trace',
+    projectId,
+    prompt: '',
+    context: {},
+    providerType: 'deepseek',
+    model: 'test',
+    status: 'completed',
+    usage: { promptTokens: 10, completionTokens: 3, totalTokens: 13 },
+    createdAt: '2025-01-01T00:00:00.000Z',
+    completedAt: '2025-01-01T00:00:01.000Z',
+  };
+  const base = await startOrchestrator(t, provider, [old]);
+  const operationId = randomUUID();
+  const generation = await fetch(base + '/api/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      projectId,
+      operationId,
+      phase: 'draft',
+      prompt: '正文',
+      useSSE: true,
+      context: { chapterNo: 1, frozenRetrievedEvidence: '' },
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  assert.equal(generation.status, 200);
+  await generation.text();
+  const signature = createHmac('sha256', 'aether-quill-secret-key')
+    .update('token-usage:' + projectId)
+    .digest('hex');
+  const read = async () => {
+    const response = await fetch(base + '/api/projects/' + projectId + '/token-usage', {
+      headers: { 'x-aq-usage-signature': signature },
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as {
+      total: { attempts: number; input: { tokens: number }; output: { tokens: number } };
+      operations: Array<{ history?: { count: number } }>;
+    };
+  };
+  const first = await read();
+  const second = await read();
+  assert.equal(first.total.attempts, 1);
+  assert.equal(first.total.input.tokens, 15);
+  assert.equal(first.total.output.tokens, 5);
+  assert.equal(first.operations.find((operation) => operation.history)?.history?.count, 1);
+  assert.deepEqual(second.total, first.total);
 });

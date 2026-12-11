@@ -139,7 +139,7 @@ onMounted(() => {
           <p v-if="!usage.operations.length">暂无用量记录。</p>
           <details v-for="operation in usage.operations" :key="operation.operationId">
             <summary>
-              {{ operation.createdAt }} ·
+              {{ operation.history ? '时间未知' : operation.createdAt }} ·
               {{
                 operation.history
                   ? '未归类历史用量'

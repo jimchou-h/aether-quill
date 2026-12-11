@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AuthorOperationUsage } from './author-operation-usage';
 import { GenerationService } from './generation.service';
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -171,6 +171,27 @@ test('generation service only persists usage when explicitly configured', () => 
     const restarted = new GenerationService(path);
     assert.equal(restarted.authorOperationUsage.lookup('p', 'durable')?.attempts, 1);
     assert.equal(restarted.authorOperationUsage.lookup('p', 'transient'), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('写失败后恢复写入并重启时仍提示计量缺口', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-gap-'));
+  const path = join(dir, 'usage.jsonl');
+  const backup = join(dir, 'backup');
+  try {
+    const usage = new AuthorOperationUsage(1000, path);
+    usage.record('p', 'o', { attemptId: 'first', phase: 'draft', model: 'm' });
+    renameSync(path, backup);
+    mkdirSync(path);
+    usage.record('p', 'o', { attemptId: 'missed', phase: 'draft', model: 'm' });
+    assert.throws(() => usage.projectSnapshot('p'));
+    rmSync(path, { recursive: true });
+    renameSync(backup, path);
+    usage.record('p', 'o', { attemptId: 'later', phase: 'draft', model: 'm' });
+    const restarted = new AuthorOperationUsage(1000, path);
+    assert.throws(() => restarted.projectSnapshot('p'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
