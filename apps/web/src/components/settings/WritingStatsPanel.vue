@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import { apiClient, type ProjectWritingStats, type ProjectTokenUsage } from '../../services/api';
 import { presentErrorFromCaught } from '../../utils/pageFeedback';
 
@@ -41,39 +41,63 @@ function phases(operation: UsageOperation) {
   return [...new Set(operation.attempts.map((attempt) => attempt.phase))];
 }
 
+let statsRead = 0;
+let usageRead = 0;
+let mounted = true;
 async function loadUsage(page = 1, cutoff?: string) {
+  const read = ++usageRead;
+  const project = props.projectId;
   usageError.value = '';
   try {
-    usage.value = await apiClient.getProjectTokenUsage(props.projectId, page, cutoff);
+    const result = await apiClient.getProjectTokenUsage(project, page, cutoff);
+    if (mounted && read === usageRead && project === props.projectId) usage.value = result;
   } catch {
-    usageError.value = '用量暂不可用，请重试';
-    usage.value = null;
+    if (mounted && read === usageRead && project === props.projectId) {
+      usageError.value = '用量暂不可用，请重试';
+      usage.value = null;
+    }
   }
 }
-
 async function loadStats() {
+  const read = ++statsRead;
+  const project = props.projectId;
   loading.value = true;
   errorMessage.value = '';
   try {
-    const [result] = await Promise.all([apiClient.getProjectStats(props.projectId), loadUsage()]);
-    stats.value = result;
+    const [result] = await Promise.all([apiClient.getProjectStats(project), loadUsage()]);
+    if (mounted && read === statsRead && project === props.projectId) stats.value = result;
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载写作统计失败');
-    stats.value = null;
+    if (mounted && read === statsRead && project === props.projectId) {
+      errorMessage.value = presentErrorFromCaught(error, '加载写作统计失败');
+      stats.value = null;
+    }
   } finally {
-    loading.value = false;
+    if (mounted && read === statsRead && project === props.projectId) loading.value = false;
   }
 }
-
+function toggleUsage() {
+  usageOpen.value = !usageOpen.value;
+  if (!usageOpen.value) usageRead++;
+  else if (!usage.value && !usageError.value) void loadUsage();
+}
 watch(
   () => props.projectId,
   () => {
+    statsRead++;
+    usageRead++;
+    stats.value = null;
+    usage.value = null;
+    usageOpen.value = false;
+    errorMessage.value = '';
+    usageError.value = '';
     void loadStats();
-  }
+  },
+  { immediate: true, flush: 'sync' }
 );
-
-onMounted(() => {
-  void loadStats();
+onBeforeUnmount(() => {
+  mounted = false;
+  statsRead++;
+  usageRead++;
 });
 </script>
 
@@ -95,7 +119,7 @@ onMounted(() => {
           <span class="stat-label">项目总字数</span>
           <strong class="stat-value">{{ stats.totalCharCount.toLocaleString() }}</strong>
         </div>
-        <button class="stat-card" type="button" @click="usageOpen = !usageOpen">
+        <button class="stat-card" type="button" @click="toggleUsage">
           <span class="stat-label">AI 消耗 Token</span>
           <strong class="stat-value">{{
             !usage
