@@ -1,10 +1,14 @@
-## ADDED Requirements
+# optimize-continuity-self-check Specification
+
+## Purpose
+
+定义方案改写首稿的自动连续性自检、缺口展示与作者补修流程，使作者能够在确认前核对首稿、标记遗漏问题、查看修复结果或回退，并明确决定是否应用到章节正文。
+
+## Requirements
 
 ### Requirement: Continuity review after from-plan draft
 
-The system SHALL provide a continuity review step that compares a from-plan optimize draft against the confirmed optimization plan (including plot-beat list, scene states, reference dependencies, and verbatim locks when present) and the chapter original context needed for transitions.
-
-The review MUST focus on continuity defects only: missing or dropped beats, dangling references, spatial/pose violations, missing location transitions, and verbatim-lock rewrites. The review MUST NOT request pure prose enrichment.
+The system SHALL review from-plan drafts against the confirmed plan and original text. It MUST report only material gaps, such as missed beats, lost protected content, dangling references, spatial or pose conflicts, missing transitions, or broken verbatim locks. It MUST NOT request prose enrichment. The plan-based rewrite adherence specification defines the detailed review criteria.
 
 #### Scenario: Review finds no material gaps
 
@@ -15,19 +19,19 @@ The review MUST focus on continuity defects only: missing or dropped beats, dang
 #### Scenario: Review finds material gaps
 
 - **WHEN** continuity review finds one or more continuity defects
-- **THEN** the system returns a structured issue summary suitable for display and for driving a single refine pass
+- **THEN** the system returns a gap summary suitable for display and for driving a single author-requested refine pass
 - **AND** each issue identifies the defect type and an actionable fix intent
 
 ### Requirement: Automatic self-check before author final review
 
-For the manual from-plan optimize flow, after a successful draft generation completes, the system SHALL automatically run continuity review before presenting the draft as the author's primary final candidate.
+For the manual from-plan optimize flow, a successful first draft SHALL trigger continuity review automatically. Only the author may trigger a follow-up refinement or apply the candidate.
 
-#### Scenario: Auto refine once when gaps exist
+#### Scenario: Author decides whether to refine when gaps exist
 
 - **WHEN** continuity review reports material gaps after the initial from-plan draft
-- **THEN** the system MUST run at most one refine pass that applies those gaps as revision constraints against the just-produced draft
-- **AND** the author is then shown the refined draft as the primary final candidate
-- **AND** the UI exposes a short self-check summary (passed, or gaps found and auto-fixed / remaining)
+- **THEN** the system MUST preserve the first draft and display the gaps with an optional refinement action
+- **AND** only an explicit author action may refine that reviewed draft and its gaps; a successful refinement consumes the review result and becomes the displayed candidate
+- **AND** a failed or interrupted refinement preserves the candidate from before the request and can be retried by the author while the review is still current
 
 #### Scenario: Skip refine when review is clean
 
@@ -53,5 +57,5 @@ After the self-checked final candidate is shown, the author SHALL be able to des
 
 #### Scenario: Preserve pre-repair draft for comparison
 
-- **WHEN** an automatic refine or author-requested repair replaces the displayed draft
+- **WHEN** an author-requested refinement or repair replaces the displayed draft
 - **THEN** the client SHOULD keep the previous candidate available for the author to compare or revert within the optimize session
