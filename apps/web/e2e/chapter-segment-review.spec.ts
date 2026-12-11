@@ -34,6 +34,7 @@ test('逐段改写在确认后才请求下一段', async ({ page }) => {
     })
   );
   await page.route(`${base}/knowledge/chapters/1/optimize/segment-review`, (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { code: 0, data: null } });
     const body = route.request().postDataJSON() as {
       action: string;
       text?: string;

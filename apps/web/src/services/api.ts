@@ -434,50 +434,54 @@ http.interceptors.response.use(
   }
 );
 
+export interface SegmentReviewChange {
+  subject: string;
+  field: string;
+  value: string;
+  evidence: string;
+  timeline?: string;
+}
+export interface SegmentReviewSession {
+  id: string;
+  revision: number;
+  status: 'waiting' | 'generating' | 'complete' | 'cancelled' | 'failed' | 'applied';
+  chapter?: ChapterItem;
+  baseUpdatedAt: string;
+  operationId: string;
+  confirmed: string[];
+  pending: string;
+  segmentTotal: number;
+  changes: SegmentReviewChange[];
+  stateKnown: boolean;
+  inheritedState: string;
+}
+export interface SegmentReviewRequest {
+  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply';
+  revision?: number;
+  clientRequestId?: string;
+  instruction?: string;
+  sessionId?: string;
+  text?: string;
+  expectedIndex?: number;
+  stateUnknown?: boolean;
+  appearingCharacters?: string[];
+  changes?: SegmentReviewChange[];
+}
+
 // Legacy API methods for backward compatibility
 export const apiClient = {
-  async segmentReview(
-    projectId: string,
-    chapterNo: number,
-    payload: {
-      action: 'start' | 'continue' | 'rewrite';
-      instruction?: string;
-      sessionId?: string;
-      text?: string;
-      expectedIndex?: number;
-      stateUnknown?: boolean;
-      appearingCharacters?: string[];
-      changes?: Array<{
-        subject: string;
-        field: string;
-        value: string;
-        evidence: string;
-        timeline?: string;
-      }>;
-    }
-  ) {
+  async getSegmentReview(projectId: string, chapterNo: number) {
+    const response = await http.get(
+      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`
+    );
+    return this.unwrapPayload<SegmentReviewSession | null>(response.data);
+  },
+  async segmentReview(projectId: string, chapterNo: number, payload: SegmentReviewRequest) {
     const response = await http.post(
       `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
       payload
     );
-    return this.unwrapPayload<
-      | {
-          id: string;
-          confirmed: string[];
-          pending: string;
-          segmentTotal: number;
-          changes: Array<{
-            subject: string;
-            field: string;
-            value: string;
-            evidence: string;
-            timeline?: string;
-          }>;
-          stateKnown: boolean;
-          inheritedState: string;
-        }
-      | { single: true }
-    >(response.data);
+    return this.unwrapPayload<SegmentReviewSession | { single: true }>(response.data);
   },
   async getAuthorOperationUsage(projectId: string, operationId: string) {
     const response = await http.get(

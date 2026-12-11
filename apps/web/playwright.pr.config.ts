@@ -22,6 +22,7 @@ export default defineConfig({
     'author-operation-usage.spec.ts',
     'project-token-usage.spec.ts',
     'chapter-segment-review.spec.ts',
+    'chapter-segment-review-resume.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,
