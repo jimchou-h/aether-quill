@@ -38,23 +38,36 @@ test('逐段改写在确认后才请求下一段', async ({ page }) => {
       action: string;
       text?: string;
       expectedIndex?: number;
+      changes?: Array<{ value: string }>;
     };
     actions.push(body.action);
     if (body.action === 'continue') {
-      expect(body.text).toBe('已确认第一段');
+      expect(body.text).toBe('钥匙仍在周衡手里');
       expect(body.expectedIndex).toBe(0);
+      expect(body.changes?.[0]?.value).toBe('周衡');
     }
     return route.fulfill({
       json: {
         code: 0,
         data:
           body.action === 'start'
-            ? { id: 'session', confirmed: [], pending: '第一段成稿', segmentTotal: 2 }
+            ? {
+                id: 'session',
+                confirmed: [],
+                pending: '钥匙仍在周衡手里',
+                segmentTotal: 2,
+                changes: [
+                  { subject: '钥匙', field: 'holder', value: '林岚', evidence: '钥匙仍在周衡手里' },
+                ],
+                stateKnown: true,
+              }
             : {
                 id: 'session',
-                confirmed: ['已确认第一段'],
+                confirmed: ['钥匙仍在周衡手里'],
                 pending: '第二段成稿',
                 segmentTotal: 2,
+                changes: [],
+                stateKnown: true,
               },
       },
     });
@@ -70,9 +83,9 @@ test('逐段改写在确认后才请求下一段', async ({ page }) => {
   await dialog.getByLabel('生成方式').selectOption('review');
   await dialog.getByLabel('文笔优化要求').fill('收紧节奏');
   await dialog.getByRole('button', { name: '直接生成正文' }).click();
-  await expect(dialog.locator('textarea').last()).toHaveValue('第一段成稿');
+  await expect(dialog.locator('textarea').last()).toHaveValue('钥匙仍在周衡手里');
   expect(actions).toEqual(['start']);
-  await dialog.locator('textarea').last().fill('已确认第一段');
+  await dialog.getByLabel('状态值').fill('周衡');
   await dialog.getByRole('button', { name: '确认本段并继续' }).click();
   await expect(dialog.locator('textarea').last()).toHaveValue('第二段成稿');
   expect(actions).toEqual(['start', 'continue']);

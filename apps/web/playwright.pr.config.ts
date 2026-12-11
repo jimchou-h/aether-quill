@@ -21,6 +21,7 @@ export default defineConfig({
     'chapter-scene-usage.spec.ts',
     'author-operation-usage.spec.ts',
     'project-token-usage.spec.ts',
+    'chapter-segment-review.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
   retries: 0,

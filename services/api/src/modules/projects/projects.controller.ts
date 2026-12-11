@@ -497,6 +497,8 @@ export class ProjectsController {
       sessionId?: string;
       text?: string;
       expectedIndex?: number;
+      changes?: import('./direct-rewrite-continuity-state').ContinuityStateChange[];
+      stateUnknown?: boolean;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
     },
@@ -514,6 +516,15 @@ export class ProjectsController {
         data.selectedEventIds
       );
     }
+    if (data.action === 'rewrite' && data.sessionId && Number.isInteger(data.expectedIndex)) {
+      return this.projectsService.rewriteSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.expectedIndex!,
+        userId
+      );
+    }
     if (
       data.action === 'continue' &&
       data.sessionId &&
@@ -526,7 +537,9 @@ export class ProjectsController {
         data.sessionId,
         data.text,
         data.expectedIndex!,
-        userId
+        userId,
+        data.changes,
+        data.stateUnknown === true
       );
     }
     throw new BadRequestException('无效的逐段改写请求');

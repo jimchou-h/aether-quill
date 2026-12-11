@@ -20,13 +20,27 @@ post:
           type: object
           required: [action]
           properties:
-            action: { type: string, enum: [start, continue] }
+            action: { type: string, enum: [start, continue, rewrite] }
             instruction: { type: string }
             sessionId: { type: string }
             text: { type: string }
             expectedIndex: { type: integer, minimum: 0 }
+            stateUnknown: { type: boolean }
+            appearingCharacters: { type: array, items: { type: string } }
+            selectedEventIds: { type: array, items: { type: string } }
+            changes:
+              type: array
+              items:
+                type: object
+                required: [subject, field, value, evidence]
+                properties:
+                  subject: { type: string }
+                  field: { type: string }
+                  value: { type: string }
+                  evidence: { type: string }
+                  timeline: { type: string }
   responses:
     '200':
-      description: Current segment and confirmed preceding segments
+      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies
     '400':
       description: Invalid request or chapter does not require segmentation

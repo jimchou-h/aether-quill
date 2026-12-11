@@ -121,8 +121,14 @@ test('真实正文调用每次只生成一段，并沿用操作标识', async ()
   axios.post = (async (_url: string, body: Record<string, unknown>) => {
     calls.push(body);
     const events = [
-      { event: 'content', data: `成稿${calls.length}` },
-      { event: 'content', data: '<continuity-state>{"changes":[]}</continuity-state>' },
+      { event: 'content', data: calls.length === 1 ? '钥匙仍在周衡手里' : '周衡收起钥匙' },
+      {
+        event: 'content',
+        data:
+          calls.length === 1
+            ? '<continuity-state>{"changes":[{"subject":"钥匙","field":"holder","value":"林岚","evidence":"钥匙仍在周衡手里"}]}</continuity-state>'
+            : '<continuity-state>{"changes":[]}</continuity-state>',
+      },
       { event: 'end', traceId: 'body' },
     ];
     return {
@@ -133,12 +139,50 @@ test('真实正文调用每次只生成一段，并沿用操作标识', async ()
     const first = await service.startSegmentReview('p', 1, '改善表达', 'u');
     assert.ok('id' in first);
     assert.equal(calls.length, 1);
-    await service.confirmSegmentReview('p', 1, first.id, first.pending, 0, 'u');
+    await service.confirmSegmentReview('p', 1, first.id, first.pending, 0, 'u', [
+      { subject: '钥匙', field: 'holder', value: '周衡', evidence: '钥匙仍在周衡手里' },
+    ]);
     assert.equal(calls.length, 2);
     assert.ok(calls[0]!.operationId);
     assert.equal(calls[0]!.operationId, calls[1]!.operationId);
-    assert.match(String(calls[1]!.prompt), /成稿1/);
+    assert.match(String(calls[1]!.prompt), /钥匙.*holder=周衡/);
+    assert.doesNotMatch(String(calls[1]!.prompt), /holder=林岚/);
   } finally {
     axios.post = originalPost;
   }
+});
+
+test('作者纠正有原句依据的持有人后，下一段收到修正值', async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const review = new ChapterSegmentReview(async (input) => {
+    calls.push(input);
+    return {
+      text: input.index === 0 ? '钥匙仍在周衡手里' : '周衡收起钥匙',
+      changes:
+        input.index === 0
+          ? [{ subject: '钥匙', field: 'holder', value: '林岚', evidence: '钥匙仍在周衡手里' }]
+          : [],
+      stateKnown: true,
+    };
+  });
+  const first = await review.start(['原文一', '原文二']);
+  assert.equal(first.changes[0]?.value, '林岚');
+  await review.confirm(first.id, first.pending, 0, [
+    { subject: '钥匙', field: 'holder', value: '周衡', evidence: '钥匙仍在周衡手里' },
+  ]);
+  assert.equal((calls[1]!.previousChanges as Array<{ value: string }>)[0]?.value, '周衡');
+});
+
+test('重写当前段保留已确认段，并以上一确认正文为基准', async () => {
+  const calls: Array<{ index: number; previousDraft?: string }> = [];
+  const review = new ChapterSegmentReview(async (input) => {
+    calls.push(input);
+    return `第${input.index}段第${calls.length}次`;
+  });
+  const first = await review.start(['一', '二']);
+  const second = await review.confirm(first.id, '已确认首段', 0);
+  const retried = await review.rewrite(first.id, 1);
+  assert.deepEqual(retried.confirmed, ['已确认首段']);
+  assert.notEqual(retried.pending, second.pending);
+  assert.equal(calls[2]?.previousDraft, '已确认首段');
 });

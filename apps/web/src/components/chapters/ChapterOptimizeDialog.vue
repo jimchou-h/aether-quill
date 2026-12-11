@@ -94,8 +94,22 @@ const segmentReview = shallowRef<{
   confirmed: string[];
   pending: string;
   segmentTotal: number;
+  changes: Array<{
+    subject: string;
+    field: string;
+    value: string;
+    evidence: string;
+    timeline?: string;
+  }>;
+  stateKnown: boolean;
+  inheritedState: string;
 } | null>(null);
 const pendingSegmentText = shallowRef('');
+const pendingChanges = ref<
+  Array<{ subject: string; field: string; value: string; evidence: string; timeline?: string }>
+>([]);
+const acceptUnknownState = shallowRef(false);
+const segmentTextEdited = shallowRef(false);
 const instruction = shallowRef('');
 const plan = shallowRef<ChapterOptimizationPlanResult | null>(null);
 const editablePlanText = shallowRef('');
@@ -775,6 +789,9 @@ function resetState() {
   directExecution.value = 'continuous';
   segmentReview.value = null;
   pendingSegmentText.value = '';
+  pendingChanges.value = [];
+  acceptUnknownState.value = false;
+  segmentTextEdited.value = false;
   refinementOpen.value = false;
   instruction.value = '';
   plan.value = null;
@@ -1324,6 +1341,9 @@ async function generateDraft() {
       if (!('single' in result)) {
         segmentReview.value = result;
         pendingSegmentText.value = result.pending;
+        pendingChanges.value = result.changes ?? [];
+        acceptUnknownState.value = false;
+        segmentTextEdited.value = false;
         step.value = 'draft';
         return;
       }
@@ -1436,11 +1456,17 @@ async function confirmReviewedSegment() {
       sessionId: session.id,
       text: pendingSegmentText.value,
       expectedIndex: session.confirmed.length,
+      changes: pendingChanges.value,
+      stateUnknown:
+        (!session.stateKnown || segmentTextEdited.value) && pendingChanges.value.length === 0,
     });
     if ('single' in result) throw new Error('逐段会话状态异常');
     if (result.pending) {
       segmentReview.value = result;
       pendingSegmentText.value = result.pending;
+      pendingChanges.value = result.changes ?? [];
+      acceptUnknownState.value = false;
+      segmentTextEdited.value = false;
     } else {
       draftText.value = result.confirmed.join('\n\n');
       segmentReview.value = null;
@@ -1448,6 +1474,30 @@ async function confirmReviewedSegment() {
     }
   } catch (error) {
     errorMessage.value = presentErrorFromCaught(error, '确认本段失败');
+  } finally {
+    generatingDraft.value = false;
+  }
+}
+
+async function rewriteReviewedSegment() {
+  const session = segmentReview.value;
+  if (!session || !props.chapter) return;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await apiClient.segmentReview(props.projectId, props.chapter.chapterNo, {
+      action: 'rewrite',
+      sessionId: session.id,
+      expectedIndex: session.confirmed.length,
+    });
+    if ('single' in result) throw new Error('逐段会话状态异常');
+    segmentReview.value = result;
+    pendingSegmentText.value = result.pending;
+    pendingChanges.value = result.changes;
+    acceptUnknownState.value = false;
+    segmentTextEdited.value = false;
+  } catch (error) {
+    errorMessage.value = presentErrorFromCaught(error, '重写本段失败');
   } finally {
     generatingDraft.value = false;
   }
@@ -1949,7 +1999,54 @@ async function applyDraft() {
 
         <section v-else-if="segmentReview" class="step-section step-section--fill">
           <p>已确认 {{ segmentReview.confirmed.length }} 段；请核对本段后继续。</p>
-          <textarea v-model="pendingSegmentText" class="plan-input" rows="14" :disabled="isBusy" />
+          <textarea
+            v-model="pendingSegmentText"
+            class="plan-input"
+            rows="14"
+            :disabled="isBusy"
+            @input="
+              segmentTextEdited = true;
+              pendingChanges = [];
+              acceptUnknownState = false;
+            "
+          />
+          <p v-if="!segmentReview.stateKnown || segmentTextEdited">
+            正文已修改或状态未知，请重新补充状态，或选择沿用正文衔接。
+          </p>
+          <details v-if="segmentReview.inheritedState">
+            <summary>查看前段沿用状态</summary>
+            <pre>{{ segmentReview.inheritedState }}</pre>
+          </details>
+          <label v-if="(!segmentReview.stateKnown || segmentTextEdited) && !pendingChanges.length"
+            ><input v-model="acceptUnknownState" type="checkbox" />沿用正文衔接</label
+          >
+          <div v-for="(change, index) in pendingChanges" :key="index">
+            <input v-model="change.subject" aria-label="状态对象" :disabled="isBusy" />
+            <select v-model="change.field" aria-label="状态类型" :disabled="isBusy">
+              <option value="presence">在场</option>
+              <option value="location">位置</option>
+              <option value="posture">姿态</option>
+              <option value="body">身体</option>
+              <option value="clothing">衣着</option>
+              <option value="holder">持有人</option>
+              <option value="object_location">物品位置</option>
+              <option value="object_state">物品状态</option>
+              <option value="unfinished_action">未完成动作</option>
+            </select>
+            <input v-model="change.evidence" aria-label="状态依据" :disabled="isBusy" />
+            <span v-if="!pendingSegmentText.includes(change.evidence)"
+              >依据已失效，请移除或重新核对</span
+            >
+            <input v-model="change.value" aria-label="状态值" :disabled="isBusy" />
+            <button type="button" @click="pendingChanges.splice(index, 1)">移除此状态</button>
+          </div>
+          <button
+            type="button"
+            :disabled="isBusy"
+            @click="pendingChanges.push({ subject: '', field: 'holder', value: '', evidence: '' })"
+          >
+            补充状态
+          </button>
         </section>
         <section v-else class="step-section step-section--fill">
           <ChapterOptimizeComparePane
@@ -2150,9 +2247,30 @@ async function applyDraft() {
         </template>
         <template v-else-if="segmentReview">
           <button
+            class="secondary-button"
+            type="button"
+            :disabled="isBusy"
+            @click="rewriteReviewedSegment"
+          >
+            重写本段
+          </button>
+          <button
             class="primary-button"
             type="button"
-            :disabled="isBusy || !pendingSegmentText.trim()"
+            :disabled="
+              isBusy ||
+              !pendingSegmentText.trim() ||
+              ((!segmentReview.stateKnown || segmentTextEdited) &&
+                !pendingChanges.length &&
+                !acceptUnknownState) ||
+              pendingChanges.some(
+                (change) =>
+                  !change.subject.trim() ||
+                  !change.value.trim() ||
+                  !change.evidence.trim() ||
+                  !pendingSegmentText.includes(change.evidence)
+              )
+            "
             @click="confirmReviewedSegment"
           >
             确认本段并继续

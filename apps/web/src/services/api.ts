@@ -440,12 +440,20 @@ export const apiClient = {
     projectId: string,
     chapterNo: number,
     payload: {
-      action: 'start' | 'continue';
+      action: 'start' | 'continue' | 'rewrite';
       instruction?: string;
       sessionId?: string;
       text?: string;
       expectedIndex?: number;
+      stateUnknown?: boolean;
       appearingCharacters?: string[];
+      changes?: Array<{
+        subject: string;
+        field: string;
+        value: string;
+        evidence: string;
+        timeline?: string;
+      }>;
     }
   ) {
     const response = await http.post(
@@ -453,7 +461,22 @@ export const apiClient = {
       payload
     );
     return this.unwrapPayload<
-      { id: string; confirmed: string[]; pending: string; segmentTotal: number } | { single: true }
+      | {
+          id: string;
+          confirmed: string[];
+          pending: string;
+          segmentTotal: number;
+          changes: Array<{
+            subject: string;
+            field: string;
+            value: string;
+            evidence: string;
+            timeline?: string;
+          }>;
+          stateKnown: boolean;
+          inheritedState: string;
+        }
+      | { single: true }
     >(response.data);
   },
   async getAuthorOperationUsage(projectId: string, operationId: string) {

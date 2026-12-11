@@ -1,15 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import type { ContinuityStateChange } from './direct-rewrite-continuity-state';
 
 export interface SegmentReviewView {
   id: string;
   confirmed: string[];
   pending: string;
   segmentTotal: number;
+  changes: ContinuityStateChange[];
+  stateKnown: boolean;
+  inheritedState: string;
 }
 
 interface SegmentReviewSession extends SegmentReviewView {
   segments: string[];
   busy: boolean;
+  confirmedChanges: ContinuityStateChange[][];
+  confirmedUnknown: boolean[];
 }
 
 /** Controls model calls independently of the transport; waiting does not keep a request open. */
@@ -21,16 +27,27 @@ export class ChapterSegmentReview {
       original: string;
       previousDraft?: string;
       index: number;
-    }) => Promise<string>
+      previousChanges?: ContinuityStateChange[];
+      previousStateUnknown?: boolean;
+    }) => Promise<
+      | string
+      | {
+          text: string;
+          changes: ContinuityStateChange[];
+          stateKnown: boolean;
+          inheritedState?: string;
+        }
+    >
   ) {}
 
   async start(segments: string[]): Promise<SegmentReviewView> {
     if (segments.length < 2) throw new Error('逐段确认需要至少两段');
-    const pending = await this.generate({
+    const generated = await this.generate({
       original: segments[0]!,
       previousDraft: undefined,
       index: 0,
     });
+    const pending = typeof generated === 'string' ? generated : generated.text;
     const session: SegmentReviewSession = {
       id: randomUUID(),
       segments: [...segments],
@@ -38,12 +55,23 @@ export class ChapterSegmentReview {
       pending,
       busy: false,
       segmentTotal: segments.length,
+      changes: typeof generated === 'string' ? [] : generated.changes,
+      stateKnown: typeof generated === 'string' ? false : generated.stateKnown,
+      inheritedState: typeof generated === 'string' ? '' : (generated.inheritedState ?? ''),
+      confirmedChanges: [],
+      confirmedUnknown: [],
     };
     this.sessions.set(session.id, session);
     return this.view(session);
   }
 
-  async confirm(id: string, text: string, expectedIndex: number): Promise<SegmentReviewView> {
+  async confirm(
+    id: string,
+    text: string,
+    expectedIndex: number,
+    changes?: ContinuityStateChange[],
+    stateUnknown = false
+  ): Promise<SegmentReviewView> {
     const session = this.sessions.get(id);
     if (
       !session ||
@@ -53,19 +81,88 @@ export class ChapterSegmentReview {
       !text.trim()
     )
       throw new Error('无法确认当前段');
+    const acceptedChanges = changes ?? session.changes;
+    const fields = new Set([
+      'presence',
+      'location',
+      'posture',
+      'body',
+      'clothing',
+      'holder',
+      'object_location',
+      'object_state',
+      'unfinished_action',
+    ]);
+    if (
+      !Array.isArray(acceptedChanges) ||
+      acceptedChanges.some(
+        (change) =>
+          !change ||
+          typeof change.subject !== 'string' ||
+          !change.subject.trim() ||
+          typeof change.value !== 'string' ||
+          !change.value.trim() ||
+          !fields.has(change.field) ||
+          typeof change.evidence !== 'string' ||
+          !change.evidence ||
+          change.evidence.length > 120 ||
+          !text.includes(change.evidence)
+      )
+    ) {
+      throw new Error('状态依据不在本段正文中');
+    }
     session.busy = true;
     try {
       const nextIndex = session.confirmed.length + 1;
-      const pending =
+      const generated =
         nextIndex < session.segments.length
           ? await this.generate({
               original: session.segments[nextIndex]!,
               previousDraft: text,
+              ...(changes ? { previousChanges: acceptedChanges } : {}),
+              ...(stateUnknown ? { previousStateUnknown: true } : {}),
               index: nextIndex,
             })
           : '';
       session.confirmed.push(text);
-      session.pending = pending;
+      session.confirmedChanges.push(acceptedChanges.map((change) => ({ ...change })));
+      session.confirmedUnknown.push(stateUnknown);
+      session.pending = typeof generated === 'string' ? generated : generated.text;
+      session.changes = typeof generated === 'string' ? [] : generated.changes;
+      session.stateKnown = typeof generated === 'string' ? false : generated.stateKnown;
+      session.inheritedState =
+        typeof generated === 'string' ? '' : (generated.inheritedState ?? '');
+      return this.view(session);
+    } finally {
+      session.busy = false;
+    }
+  }
+
+  async rewrite(id: string, expectedIndex: number): Promise<SegmentReviewView> {
+    const session = this.sessions.get(id);
+    if (
+      !session ||
+      session.busy ||
+      !session.pending ||
+      session.confirmed.length !== expectedIndex
+    ) {
+      throw new Error('无法重写当前段');
+    }
+    session.busy = true;
+    try {
+      const index = session.confirmed.length;
+      const generated = await this.generate({
+        original: session.segments[index]!,
+        previousDraft: session.confirmed[index - 1],
+        ...(index > 0 ? { previousChanges: session.confirmedChanges[index - 1] } : {}),
+        ...(index > 0 && session.confirmedUnknown[index - 1] ? { previousStateUnknown: true } : {}),
+        index,
+      });
+      session.pending = typeof generated === 'string' ? generated : generated.text;
+      session.changes = typeof generated === 'string' ? [] : generated.changes;
+      session.stateKnown = typeof generated === 'string' ? false : generated.stateKnown;
+      session.inheritedState =
+        typeof generated === 'string' ? '' : (generated.inheritedState ?? '');
       return this.view(session);
     } finally {
       session.busy = false;
@@ -78,6 +175,9 @@ export class ChapterSegmentReview {
       confirmed: [...session.confirmed],
       pending: session.pending,
       segmentTotal: session.segmentTotal,
+      changes: session.changes.map((change) => ({ ...change })),
+      stateKnown: session.stateKnown,
+      inheritedState: session.inheritedState,
     };
   }
 }
