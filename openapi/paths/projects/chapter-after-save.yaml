@@ -32,6 +32,10 @@ put:
           required:
             - actions
           properties:
+            operationId:
+              type: string
+              format: uuid
+              description: Optional author operation to which these post-save calls belong.
             expectedContentHash:
               type: string
               description: 保存时返回的正文哈希；版本不一致时发送 error 事件。

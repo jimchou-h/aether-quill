@@ -2194,6 +2194,10 @@ components:
         - $ref: '#/components/schemas/WriteChapterTaskFields'
         - type: object
           properties:
+            operationId:
+              type: string
+              format: uuid
+              description: Stable identifier for this author writing operation.
             selectedEvidenceIds:
               type: array
               items:
@@ -2267,6 +2271,10 @@ components:
         - task
         - confirmedOutlineText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Same identifier as the associated outline operation.
         projectId:
           type: string
         task:

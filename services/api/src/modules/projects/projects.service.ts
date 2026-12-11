@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { captureChapterHistory } from './chapter-history.util';
 import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
 import { dirname, join, resolve } from 'node:path';
@@ -930,6 +931,39 @@ export class ProjectsService implements OnModuleInit {
     return session.review.rewrite(sessionId, expectedIndex);
   }
 
+  private readonly afterSaveUsageScope = new AsyncLocalStorage<{
+    projectId: string;
+    chapterNo: number;
+    operationId: string;
+    operationType: string;
+  }>();
+
+  runWithAfterSaveUsage<T>(
+    projectId: string,
+    chapterNo: number,
+    operationId: string | undefined,
+    callback: () => T
+  ): T {
+    if (
+      operationId &&
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(operationId)
+    )
+      throw new BadRequestException('无效操作标识');
+    return this.afterSaveUsageScope.run(
+      {
+        projectId,
+        chapterNo,
+        operationId: operationId || randomUUID(),
+        operationType: operationId ? 'new-chapter' : 'post-processing',
+      },
+      callback
+    );
+  }
+
+  private afterSaveUsage(phase: string) {
+    const scope = this.afterSaveUsageScope?.getStore();
+    return scope ? { ...scope, phase } : {};
+  }
   private authorOperations?: Map<string, string>;
 
   private registerAuthorOperation(projectId: string, operationId: string) {
@@ -2945,6 +2979,7 @@ export class ProjectsService implements OnModuleInit {
         `${this.getRagOrchestratorUrl()}/api/parse/structured-info`,
         {
           mode: body.mode,
+          ...this.afterSaveUsage('structured-info'),
           sourceText: sourceText.slice(0, 50000),
         },
         { timeout: 120000 }
@@ -3290,6 +3325,7 @@ export class ProjectsService implements OnModuleInit {
           content: chapter.content,
           protagonist,
           personaNames,
+          ...this.afterSaveUsage('relation-events'),
         },
         { timeout: 120000 }
       );
@@ -4010,7 +4046,7 @@ export class ProjectsService implements OnModuleInit {
 
   async writeChapterOutlineStream(
     projectId: string,
-    payload: Partial<WriteTaskInput> & { selectedEvidenceIds?: string[] },
+    payload: Partial<WriteTaskInput> & { selectedEvidenceIds?: string[]; operationId?: string },
     userId: string | undefined,
     callbacks: {
       onStart: (event: {
@@ -4109,6 +4145,9 @@ export class ProjectsService implements OnModuleInit {
           projectId,
           prompt: userPrompt,
           useSSE: true,
+          ...(payload.operationId
+            ? { operationId: payload.operationId, phase: 'outline', operationType: 'new-chapter' }
+            : {}),
           systemPromptOverride: WRITE_CHAPTER_OUTLINE_SYSTEM_PROMPT,
           templateKey: WRITE_CHAPTER_OUTLINE_TEMPLATE_KEY,
           ...(Array.isArray(payload.selectedEvidenceIds)
@@ -6755,6 +6794,7 @@ export class ProjectsService implements OnModuleInit {
           chapterNo,
           title: chapterTitle?.trim() || undefined,
           content: chapterContent,
+          ...this.afterSaveUsage('persona-state'),
           personas: personas.map((persona) => {
             const prior = this.resolveCurrentPriorPersonaSnapshot(projectId, persona, chapterNo);
             const legacyState = persona.chapterStates?.length ? '' : persona.state;
@@ -6969,6 +7009,7 @@ export class ProjectsService implements OnModuleInit {
         `${this.getRagOrchestratorUrl()}/api/generate`,
         {
           projectId: input.projectId,
+          ...this.afterSaveUsage('persona-state'),
           prompt,
           useSSE: false,
           context: { task: { chapterNo: input.chapterNo, purpose: 'persona-state-update' } },

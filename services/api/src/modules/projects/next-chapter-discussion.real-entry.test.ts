@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -130,6 +130,7 @@ test('重连后按操作查询已送出的请求和用量，项目间隔离', as
       body: JSON.stringify({
         projectId,
         operationId,
+        operationType: 'new-chapter',
         phase,
         templateKey: 'chapter.optimize.direct-draft',
         useSSE: true,
@@ -544,4 +545,82 @@ test('讨论和整理最终请求开启思考，保留较长会话并只带入�
     outline.referenceChapters?.map((item) => item.chapterNo),
     [118]
   );
+});
+
+test('新章大纲和正文真实编排入口归属同一操作', async (t) => {
+  const projectId = 'write-usage-fixture';
+  const operationId = randomUUID();
+  const provider = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"示例正文"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const base = await startOrchestrator(t, provider);
+  const post = async (path: string, data: unknown) => {
+    const response = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(10000),
+    });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return text;
+  };
+  await post('/api/projects/' + projectId + '/context', {
+    chapters: [],
+    contentSafetyScanEnabled: false,
+  });
+  await post('/api/generate', {
+    projectId,
+    operationId,
+    operationType: 'new-chapter',
+    phase: 'outline',
+    prompt: '大纲',
+    useSSE: true,
+    context: { chapterNo: 3, frozenRetrievedEvidence: '' },
+  });
+  await post('/api/generate/draft', {
+    projectId,
+    operationId,
+    operationType: 'new-chapter',
+    phase: 'draft',
+    task: { chapterNo: 3, goal: '推进情节', pov: '第三人称', mustInclude: [], avoid: [] },
+    confirmedOutlineText: '章节大纲',
+  });
+  const signature = createHmac('sha256', 'aether-quill-secret-key')
+    .update('token-usage:' + projectId)
+    .digest('hex');
+  const response = await fetch(base + '/api/projects/' + projectId + '/token-usage', {
+    headers: { 'x-aq-usage-signature': signature },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  const result = (await response.json()) as {
+    total: {
+      attempts: number;
+      input: { tokens?: number; covered: number };
+      output: { tokens?: number; covered: number };
+    };
+    operations: Array<{
+      operationId: string;
+      attempts: Array<{ phase: string; chapterNo: number }>;
+    }>;
+  };
+  const operation = result.operations.find((item) => item.operationId === operationId);
+  assert.ok(operation);
+  assert.deepEqual(
+    operation.attempts.map((item) => item.phase),
+    ['outline', 'draft']
+  );
+  assert.ok(operation.attempts.every((item) => item.chapterNo === 3));
+  assert.equal(result.total.attempts, 2);
+  assert.deepEqual(result.total.input, { tokens: 24, covered: 2 });
+  assert.deepEqual(result.total.output, { tokens: 4, covered: 2 });
 });

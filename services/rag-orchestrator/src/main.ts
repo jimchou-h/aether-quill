@@ -173,7 +173,14 @@ app.get('/api/projects/:projectId/author-operation-usage', (req, res) => {
 });
 
 app.use(
-  ['/api/generate', '/api/summarize', '/api/extract/identity-relations'],
+  [
+    '/api/generate',
+    '/api/summarize',
+    '/api/extract/identity-relations',
+    '/api/extract/chapter-personas',
+    '/api/extract/relation-events',
+    '/api/parse/structured-info',
+  ],
   (req, _res, next) => {
     const { projectId, operationId, phase } = req.body ?? {};
     const valid = (value: unknown): value is string =>
@@ -187,12 +194,16 @@ app.use(
         ? context.chapterNo
         : Number.isInteger(req.body.chapterNo)
           ? req.body.chapterNo
-          : undefined;
+          : Number.isInteger(req.body.task?.chapterNo)
+            ? req.body.task.chapterNo
+            : undefined;
       const segmentNo =
         Number.isInteger(context.segmentIndex) && context.segmentTotal > 1
           ? context.segmentIndex + 1
           : undefined;
-      const operationType = ['scene-draft', 'new-chapter'].includes(req.body.operationType)
+      const operationType = ['scene-draft', 'new-chapter', 'post-processing'].includes(
+        req.body.operationType
+      )
         ? req.body.operationType
         : phase === 'summary' || phase === 'identity-relations'
           ? '批量摘要'
@@ -2297,6 +2308,19 @@ app.post('/api/generate/draft', async (req, res) => {
               ].join('\n'),
               context: { task: 'content-safety.rewrite', traceId: trace.id },
             });
+            const operationId = req.body.operationId;
+            if (typeof operationId === 'string' && /^[0-9a-f-]{36}$/i.test(operationId)) {
+              return generationService.runWithAuthorOperation(
+                {
+                  projectId,
+                  operationId,
+                  phase: 'safety-rewrite',
+                  chapterNo,
+                  operationType: 'new-chapter',
+                },
+                () => generationService.generateNonStream(rewriteTrace, generationContext)
+              );
+            }
             return generationService.generateNonStream(rewriteTrace, generationContext);
           }
         : undefined,

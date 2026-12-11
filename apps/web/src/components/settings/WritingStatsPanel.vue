@@ -31,6 +31,12 @@ function operationSummary(operation: UsageOperation, phase?: string) {
     tokens: total.length ? total.reduce((sum, value) => sum + value, 0) : undefined,
   };
 }
+function operationLabel(type?: string) {
+  if (type === 'new-chapter') return '新章写作';
+  if (type === 'scene-draft') return '按场成稿';
+  if (type === 'post-processing') return '独立后处理';
+  return type || '类型未知';
+}
 function phases(operation: UsageOperation) {
   return [...new Set(operation.attempts.map((attempt) => attempt.phase))];
 }
@@ -137,7 +143,7 @@ onMounted(() => {
               {{
                 operation.history
                   ? '未归类历史用量'
-                  : operation.attempts[0]?.operationType || '类型未知'
+                  : operationLabel(operation.attempts[0]?.operationType)
               }}
               ·
               {{

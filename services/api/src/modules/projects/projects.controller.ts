@@ -1525,6 +1525,7 @@ export class ProjectsController {
     body: {
       actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
       expectedContentHash?: string;
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -1533,16 +1534,22 @@ export class ProjectsController {
     const sse = createSseStreamContext(req, res);
 
     try {
-      const result = await this.projectsService.executeChapterAfterSave(
+      const result = await this.projectsService.runWithAfterSaveUsage(
         id,
         Number(chapterNo),
-        body,
-        userId,
-        (event) => {
-          if (!sse.isAborted()) {
-            sse.writeEvent(event as Record<string, unknown>);
-          }
-        }
+        body?.operationId,
+        () =>
+          this.projectsService.executeChapterAfterSave(
+            id,
+            Number(chapterNo),
+            body,
+            userId,
+            (event) => {
+              if (!sse.isAborted()) {
+                sse.writeEvent(event as Record<string, unknown>);
+              }
+            }
+          )
       );
       if (!sse.isAborted()) {
         sse.writeEvent({ event: 'done', completed: result.completed });
@@ -1631,6 +1638,7 @@ export class ProjectsController {
       appearingCharacters?: string[];
       selectedEventIds?: string[];
       selectedEvidenceIds?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse

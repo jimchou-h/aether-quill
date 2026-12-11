@@ -673,13 +673,17 @@ export const apiClient = {
       onDone?: (result: { completed: boolean }) => void;
       onError?: (message: string) => void;
     },
-    options?: SseStreamOptions & { expectedContentHash?: string }
+    options?: SseStreamOptions & { expectedContentHash?: string; operationId?: string }
   ): Promise<void> {
     await requestAuthorizedSse(
       `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/after-save`,
       {
         method: 'PUT',
-        body: JSON.stringify({ actions, expectedContentHash: options?.expectedContentHash }),
+        body: JSON.stringify({
+          actions,
+          expectedContentHash: options?.expectedContentHash,
+          operationId: options?.operationId,
+        }),
         signal: options?.signal,
       },
       'lines',
@@ -1326,6 +1330,7 @@ export const apiClient = {
       appearingCharacters?: string[];
       selectedEventIds?: string[];
       selectedEvidenceIds?: string[];
+      operationId?: string;
     },
     callbacks: {
       onStart?: (event: WriteChapterOutlineStartEvent) => void;
@@ -1634,6 +1639,7 @@ export const apiClient = {
       confirmedOutlineText: string;
       outlineId?: string;
       outlineTraceId?: string;
+      operationId?: string;
     },
     citations: CitationItem[],
     callbacks: SseCallbacks,
@@ -1664,6 +1670,9 @@ export const apiClient = {
           projectId,
           task,
           citations,
+          operationId: outline.operationId,
+          operationType: 'new-chapter',
+          phase: 'draft',
           confirmedOutlineText: outline.confirmedOutlineText,
           outlineId: outline.outlineId,
           outlineTraceId: outline.outlineTraceId,
