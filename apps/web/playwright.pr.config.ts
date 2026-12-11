@@ -15,6 +15,7 @@ export default defineConfig({
     'chapter-jump.spec.ts',
     'writing-dialog-viewport.spec.ts',
     'workbench-writing-session.spec.ts',
+    'knowledge-index-version.spec.ts',
     'chapter-draft-recovery.spec.ts',
     'author-operation-usage.spec.ts',
   ],

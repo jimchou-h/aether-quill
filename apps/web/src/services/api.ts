@@ -2575,6 +2575,7 @@ export interface DocumentItem {
   personaId?: string | null;
   indexStatus: 'pending' | 'indexing' | 'completed' | 'failed' | 'stale';
   version: number;
+  publishedIndexVersion?: number | null;
   createdAt: string;
   updatedAt: string;
 }

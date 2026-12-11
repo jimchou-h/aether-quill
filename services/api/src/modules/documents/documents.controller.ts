@@ -10,6 +10,7 @@ export class DocumentsController {
     return this.documentsService.findAll(projectId).map((doc) => ({
       ...doc,
       publishedIndexAttemptId: doc.publishedIndexAttemptId ?? null,
+      publishedIndexVersion: doc.publishedIndexVersion ?? null,
     }));
   }
 
@@ -30,7 +31,8 @@ export class DocumentsController {
 
   @Get('api/documents/:id')
   findOne(@Param('id') id: string) {
-    return this.documentsService.findById(id);
+    const doc = this.documentsService.findById(id);
+    return { ...doc, publishedIndexVersion: doc.publishedIndexVersion ?? null };
   }
 
   @Put('api/documents/:id')

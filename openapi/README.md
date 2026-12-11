@@ -163,6 +163,7 @@ npx @openapitools/openapi-generator-cli generate \
   docType?: 'persona_card' | 'world_setting' | 'reference' | 'lore' | 'other';
   personaId?: string | null; // 关联人物 ID；仅 docType=persona_card 有语义，null=孤儿卡
   indexStatus: 'pending' | 'indexing' | 'completed' | 'failed' | 'stale';
+  publishedIndexVersion?: number | null; // 已发布索引对应的文档版本；未知为 null
   createdAt: string;   // ISO 8601 日期时间
   updatedAt: string;   // ISO 8601 日期时间
 }

@@ -273,3 +273,53 @@ it('身份关系失败后仅重试身份关系', async () => {
     false
   );
 });
+
+it('多章节批量只重算变更及旧记录，保护人工摘要并允许单章显式重算', async () => {
+  const service = makeService();
+  const chapters = [51, 52, 53, 54].map((chapterNo) => ({
+    chapterNo,
+    title: `第${chapterNo}章`,
+    content: `正文${chapterNo}`,
+    summary: chapterNo === 54 ? '情节：人工\n人物：甲\n未收线：无' : '',
+    summarySource: chapterNo === 54 ? 'manual' : 'fallback',
+    updatedAt: new Date(),
+    summaryInputFingerprint: undefined as string | undefined,
+  }));
+  const internals = service as never as Record<string, unknown>;
+  internals.knowledgeStore = new Map([['p1', { chapters, indexVersion: 1 }]]);
+  const calls: number[] = [];
+  internals.summarizeChapterContent = async (chapter: (typeof chapters)[number]) => {
+    calls.push(chapter.chapterNo);
+    return {
+      summary: `情节：事件${chapter.chapterNo}\n人物：甲\n未收线：无`,
+      summarySource: 'llm',
+    };
+  };
+  internals.indexChapterSummaryVectorWithRateLimit = async () => undefined;
+  internals.extractAndMergeIdentityRelationsFromChapter = async () => undefined;
+  internals.persistState = () => undefined;
+  internals.persistStateAndAwaitPgSync = async () => undefined;
+  const run = (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).bind(service);
+  const job = (scope: string) => ({ ...(jobRecord() as object), scope, summaries: [] });
+
+  await run('p1', job('batch'), chapters);
+  assert.deepEqual(calls, [51, 52, 53]);
+  calls.length = 0;
+  chapters[1]!.content = '第52章修改后的正文';
+  await run(
+    'p1',
+    job('batch'),
+    chapters.map((chapter) => ({ ...chapter }))
+  );
+  assert.deepEqual(calls, [52]);
+  assert.match(chapters[3]!.summary, /人工/);
+  assert.equal(chapters[3]!.summarySource, 'manual');
+
+  calls.length = 0;
+  chapters[2]!.summaryInputFingerprint = undefined; // 旧记录没有输入指纹
+  await run('p1', job('batch'), chapters);
+  assert.deepEqual(calls, [53]);
+  calls.length = 0;
+  await run('p1', job('single'), [chapters[0]]);
+  assert.deepEqual(calls, [51]);
+});

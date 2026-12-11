@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeDocType } from './documents-type.util';
 import { DocumentsService } from './documents.service';
+import { DocumentsController } from './documents.controller';
 
 describe('normalizeDocType', () => {
   it('defaults to other for invalid values', () => {
@@ -228,6 +229,81 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
         chunks: [{ id: 'new', content: 'First' }],
       });
       assert.equal(service.getChunks(doc.id)[0].id, 'new');
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
+
+  it('keeps the published version with old chunks during a new failed attempt', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const doc = await service.create(PROJECT_ID, { title: 'Test', content: 'V1' });
+    try {
+      await service.reindex(doc.id);
+      const first = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...first,
+        chunks: [{ id: 'v1', content: 'V1', metadata: { publishedIndexVersion: 999 } }],
+      });
+      assert.equal(doc.publishedIndexVersion, first.version);
+      assert.equal(service.getChunks(doc.id)[0].metadata.publishedIndexVersion, first.version);
+      await service.update(doc.id, { content: 'V2' });
+      await service.reindex(doc.id);
+      const second = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      assert.equal(doc.publishedIndexVersion, first.version);
+      await service.commitIndexResult(doc.id, { status: 'failed', ...second });
+      assert.equal(doc.publishedIndexVersion, first.version);
+      assert.equal(service.getChunks(doc.id)[0].metadata.publishedIndexVersion, first.version);
+      const restored = new DocumentsService(
+        { findOne: (id: string) => ({ id }) } as never,
+        {} as never
+      );
+      assert.equal(restored.findById(doc.id).publishedIndexVersion, first.version);
+      assert.equal(restored.getChunks(doc.id)[0].metadata.publishedIndexVersion, first.version);
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
+
+  it('does not infer a published version for a legacy unversioned callback', async () => {
+    const doc = await service.create(PROJECT_ID, { title: 'Legacy', content: 'Old' });
+    try {
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        chunks: [{ id: 'old', content: 'Old', metadata: { publishedIndexVersion: 999 } }],
+      });
+      assert.equal(doc.publishedIndexVersion, null);
+      assert.equal(service.getChunks(doc.id)[0].metadata.publishedIndexVersion, undefined);
+    } finally {
+      await service.remove(doc.id);
+    }
+  });
+
+  it('exposes unknown and known published versions in list and detail reads', async () => {
+    const doc = await service.create(PROJECT_ID, { title: 'Read', content: 'Content' });
+    const controller = new DocumentsController(service);
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    try {
+      assert.equal(controller.findOne(doc.id).publishedIndexVersion, null);
+      assert.equal(
+        controller.findAll(PROJECT_ID).find((item) => item.id === doc.id)?.publishedIndexVersion,
+        null
+      );
+      await service.reindex(doc.id);
+      const version = doc.indexAttemptVersion!;
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        version,
+        attemptId: doc.indexAttemptId!,
+        chunks: [],
+      });
+      assert.equal(controller.findOne(doc.id).publishedIndexVersion, version);
+      assert.equal(
+        controller.findAll(PROJECT_ID).find((item) => item.id === doc.id)?.publishedIndexVersion,
+        version
+      );
     } finally {
       await service.remove(doc.id);
       post.mock.restore();

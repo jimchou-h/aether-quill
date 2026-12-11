@@ -104,6 +104,10 @@ test('retains the form and the submitted outline task across project pages', asy
 
   await page.getByRole('button', { name: /生成章节大纲/ }).click();
   await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
+  await page.getByRole('dialog', { name: '检索预览' }).getByRole('button', { name: /取\s*消/ }).click();
+  expect(outlines).toHaveLength(0);
+  await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
   await page.getByRole('button', { name: '确认并生成' }).click();
   await expect.poll(() => outlines.at(-1)?.selectedEvidenceIds).toEqual(['doc-a']);
   await expect(page.getByText('已确认带入 1 项材料。', { exact: true })).toBeVisible();
@@ -119,11 +123,16 @@ test('retains the form and the submitted outline task across project pages', asy
     .click();
   await expect(page.getByRole('textbox', { name: '本章目标' })).toHaveValue('未提交的新目标');
   await page.getByRole('button', { name: '生成正文', exact: true }).click();
+  await page.getByRole('checkbox', { name: /证据甲/ }).uncheck();
+  await page.getByRole('dialog', { name: '检索预览' }).getByRole('button', { name: /取\s*消/ }).click();
+  expect(drafts).toHaveLength(0);
+  await page.getByRole('button', { name: '生成正文', exact: true }).click();
+  await page.getByRole('checkbox', { name: /证据甲/ }).uncheck();
   await page.getByRole('button', { name: '确认并生成' }).click();
   await expect
     .poll(() => drafts.at(-1))
     .toMatchObject({
-      task: { chapterNo: 7, goal: '寻找失落的信', pov: '林策第一人称' },
+      task: { chapterNo: 7, goal: '寻找失落的信', pov: '林策第一人称', selectedEvidenceIds: ['doc-b'] },
       confirmedOutlineText: '作者确认的大纲',
     });
   const editor = page.getByRole('textbox', { name: '编辑正文草稿' });

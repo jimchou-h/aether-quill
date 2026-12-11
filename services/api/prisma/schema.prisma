@@ -207,6 +207,7 @@ model Document {
   indexAttemptId String?         @map("index_attempt_id")
   indexAttemptVersion Int?       @map("index_attempt_version")
   publishedIndexAttemptId String? @map("published_index_attempt_id")
+  publishedIndexVersion Int? @map("published_index_version")
   versionedIndexing Boolean @default(false) @map("versioned_indexing")
   createdAt   DateTime           @map("created_at")
   updatedAt   DateTime           @map("updated_at")

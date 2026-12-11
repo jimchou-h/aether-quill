@@ -69,7 +69,9 @@ test('generate endpoint applies segment anchors to final message and trace', asy
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
-      assert.equal(response.status, 200, await response.text());
+      const text = await response.text();
+      assert.equal(response.status, 200, text);
+      return text;
     };
     await post('/api/projects/synthetic/context', {
       chapters: [
@@ -187,6 +189,101 @@ test('generate endpoint applies segment anchors to final message and trace', asy
     assert.match(message, /独有设定正文/);
     await request('林策角色卡', { segmentTotal: 1 });
     assert.equal(message.split('独有设定正文').length - 1, 2);
+    await post('/api/projects/selection/context', {
+      chapters: [{ chapterNo: 2, title: 'two', structuredMatchingText: '林策角色卡 沈禾角色卡' }],
+      personas: [
+        { id: 'p1', name: '林策', status: 'published', state: '人物动态标记' },
+        { id: 'p2', name: '沈禾', status: 'published', state: '沈禾动态' },
+      ],
+      knowledgeDocuments: [
+        {
+          id: 'd1',
+          title: '林策角色卡',
+          content: '角色卡独有标记',
+          docType: 'persona_card',
+          personaId: 'p1',
+        },
+        {
+          id: 'd2',
+          title: '沈禾角色卡',
+          content: '未选卡独有标记',
+          docType: 'persona_card',
+          personaId: 'p2',
+        },
+      ],
+      chapterSummaryPromptCount: 0,
+      chapterSummaryMemoryCount: 0,
+    });
+    for (const selected of [[], ['d1'], undefined] as const) {
+      await post('/api/generate', {
+        projectId: 'selection',
+        prompt: '写作请求',
+        templateKey: 'write.chapter.outline',
+        useSSE: true,
+        ...(selected === undefined ? {} : { selectedEvidenceIds: selected }),
+        context: { chapterNo: 2, appearingCharacters: ['林策', '沈禾'] },
+      });
+      if (selected !== undefined) assert.doesNotMatch(message, /未选卡独有标记/);
+      assert.equal(
+        message.includes('角色卡独有标记'),
+        selected === undefined || selected.includes('d1')
+      );
+      if (selected?.includes('d1')) assert.equal(message.split('角色卡独有标记').length - 1, 1);
+    }
+    for (const selected of [[], ['d1'], undefined] as const) {
+      await post('/api/generate/draft', {
+        projectId: 'selection',
+        confirmedOutlineText: '主角抵达渡口。',
+        task: {
+          chapterNo: 2,
+          appearingCharacters: ['林策', '沈禾'],
+          ...(selected === undefined ? {} : { selectedEvidenceIds: selected }),
+        },
+      });
+      if (selected !== undefined) assert.doesNotMatch(message, /未选卡独有标记/);
+      assert.equal(
+        message.includes('角色卡独有标记'),
+        selected === undefined || selected.includes('d1')
+      );
+      if (selected?.includes('d1')) assert.equal(message.split('角色卡独有标记').length - 1, 1);
+    }
+    await post('/api/projects/receipt/context', {
+      chapters: [
+        {
+          chapterNo: 1,
+          title: 'one',
+          content: '前章正文',
+          summary: '情节：前章事件\n人物：甲\n未收线：无',
+        },
+        { chapterNo: 2, title: 'two', content: '本章' },
+      ],
+      chapterSummaryPromptCount: 3,
+      chapterSummaryMemoryCount: 0,
+      priorChapterTailChars: 800,
+    });
+    for (const draft of [false, true]) {
+      const selectedEvidenceIds = ['prior_tail:1', 'recent:1', 'recent:99'];
+      const stream = draft
+        ? await post('/api/generate/draft', {
+            projectId: 'receipt',
+            confirmedOutlineText: '继续写',
+            task: { chapterNo: 2, selectedEvidenceIds },
+          })
+        : await post('/api/generate', {
+            projectId: 'receipt',
+            prompt: '继续写',
+            templateKey: 'write.chapter.outline',
+            selectedEvidenceIds,
+            context: { chapterNo: 2 },
+          });
+      const events = stream
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)));
+      const receipt = events.find((event) => event.event === 'end').evidenceSelection;
+      assert.deepEqual(receipt.includedIds, ['prior_tail:1', 'recent:1']);
+      assert.deepEqual(receipt.unknownIds, ['recent:99']);
+    }
   } finally {
     GenerationService.prototype.generateStream = generate;
     VectorStore.prototype.retrieve = retrieve;

@@ -107,3 +107,49 @@ test('章摘要只进入语义记忆，设定文档仍进入其他文档', async
     ]
   );
 });
+
+test('预览向量超时时保留标题命中', async (t) => {
+  let query = '';
+  t.mock.method(VectorStore.prototype, 'retrieve', async (request) => {
+    query = request.embeddingQuery ?? '';
+    throw new Error('timeout');
+  });
+  const result = await runPreviewRetrieval(new VectorStore(), new Reranker(), 'http://unused', {
+    projectId: 'preview-timeout',
+    chapterNo: 2,
+    prompt: '渡口备用查询',
+    projectCtx: {
+      outlineSummary: '',
+      personaProfile: '',
+      chapters: [{ chapterNo: 2, title: '二', content: '', structuredMatchingText: '河埠设定' }],
+      knowledgeDocuments: [
+        { id: 'd1', title: '河埠设定', content: '标题证据', docType: 'world_setting' },
+      ],
+      chapterSummaryPromptCount: 0,
+      chapterSummaryMemoryCount: 0,
+    },
+  });
+  assert.match(query, /河埠设定/);
+  assert.ok(result.items.some((item) => item.id === 'd1' && item.preview.includes('标题证据')));
+});
+
+test('缺少结构化文本时预览使用作者请求作为向量备用查询', async (t) => {
+  let query = '';
+  t.mock.method(VectorStore.prototype, 'retrieve', async (request) => {
+    query = request.embeddingQuery ?? '';
+    return [];
+  });
+  await runPreviewRetrieval(new VectorStore(), new Reranker(), 'http://unused', {
+    projectId: 'preview-fallback',
+    chapterNo: 2,
+    prompt: '渡口备用查询',
+    projectCtx: {
+      outlineSummary: '',
+      personaProfile: '',
+      chapters: [{ chapterNo: 2, title: '二', content: '' }],
+      chapterSummaryPromptCount: 0,
+      chapterSummaryMemoryCount: 0,
+    },
+  });
+  assert.match(query, /渡口备用查询/);
+});

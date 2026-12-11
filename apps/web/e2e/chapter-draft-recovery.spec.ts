@@ -177,6 +177,90 @@ test('保存后处理等待期间可以继续保存另一章而不刷新工作�
   releaseAfterSave();
 });
 
+for (const scenario of ['拒绝', '失败'] as const) {
+  test(`保存正文后${scenario}可选后处理时保留正文且不重新读取知识库`, async ({ page }) => {
+    const projectId = `after-save-${scenario === '拒绝' ? 'declined' : 'failed'}`;
+    const base = `**/api/projects/${projectId}`;
+    const chapter = {
+      chapterNo: 1,
+      title: '第1章',
+      content: '原正文',
+      summary: '',
+      isLocked: false,
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+    let fullReads = 0;
+    let afterSaveCalls = 0;
+    let confirmed = false;
+    await page.addInitScript(() => localStorage.setItem('token', 'after-save-fixture'));
+    page.on('dialog', (dialog) => {
+      confirmed = true;
+      void (scenario === '拒绝' ? dialog.dismiss() : dialog.accept());
+    });
+    await page.route('**/api/**', (route) => {
+      const url = new URL(route.request().url());
+      if (
+        route.request().method() === 'GET' &&
+        url.pathname.startsWith(`/api/projects/${projectId}/`)
+      )
+        fullReads++;
+      return route.abort();
+    });
+    await page.route('**/api/auth/me', (route) =>
+      route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+    );
+    await page.route(`${base}/workspace`, (route) => {
+      fullReads++;
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            project: { name: '测试' },
+            knowledge: { chapters: [chapter], outlineSummary: '' },
+            settings: {},
+            personas: [],
+          },
+        },
+      });
+    });
+    await page.route(`${base}/knowledge/chapters`, (route) => {
+      chapter.content = route.request().postDataJSON().content;
+      return route.fulfill({
+        json: {
+          code: 0,
+          data: {
+            ...chapter,
+            contentHash: createHash('sha256').update(chapter.content).digest('hex'),
+            contentChanged: true,
+            pendingActions: [{ type: 'persona', label: '更新人物', estimatedTokens: 1 }],
+          },
+        },
+      });
+    });
+    await page.route(`${base}/knowledge/chapters/1/after-save`, (route) => {
+      afterSaveCalls++;
+      return route.fulfill({ status: 500, json: { code: 1500, message: '后处理失败' } });
+    });
+    await page.goto(`/projects/${projectId}/chapters`);
+    await page.getByRole('tab').filter({ hasText: '第1章' }).click();
+    const baseline = fullReads;
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    await page.locator('textarea.field-textarea').last().fill('已经保存的新正文');
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await expect.poll(() => confirmed).toBe(true);
+    await expect(page.locator('pre.content-text')).toHaveText('已经保存的新正文');
+    if (scenario === '拒绝') {
+      await expect(page.getByText('第1章已保存（未执行后处理）').first()).toBeVisible();
+      expect(afterSaveCalls).toBe(0);
+    } else {
+      await expect.poll(() => afterSaveCalls).toBe(1);
+      await expect(page.getByText(/后处理失败/).first()).toBeVisible();
+    }
+    expect(chapter.content).toBe('已经保存的新正文');
+    expect(fullReads).toBe(baseline);
+  });
+}
+
 test('章节草稿刷新后可恢复，保存失败后保留，再带原始版本保存', async ({ page }) => {
   const projectId = 'chapter-draft-fixture';
   const base = `**/api/projects/${projectId}`;

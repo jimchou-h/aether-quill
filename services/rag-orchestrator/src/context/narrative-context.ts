@@ -45,6 +45,7 @@ import {
 import { recallCrossChapterMemory, type ContextEventCard } from './cross-chapter-memory';
 
 export type NarrativeContextMeta = {
+  included_evidence_ids: string[];
   prior_chapter_tail_injected: boolean;
   prior_chapter_tail_chars: number;
   prior_chapter_tail_skipped: boolean;
@@ -181,6 +182,7 @@ export async function buildNarrativeContextText(
   input: NarrativeContextBuildInput
 ): Promise<NarrativeContextBuildResult> {
   const sections: string[] = [];
+  const includedEvidenceIds: string[] = [];
   const excerptFallbackChapterNos: number[] = [];
 
   const tailChars = clampPriorChapterTailChars(input.priorChapterTailChars);
@@ -210,6 +212,7 @@ export async function buildNarrativeContextText(
       input.selectedEvidenceIds.has(`prior_tail:${priorTail.chapterNo ?? currentChapterNo - 1}`))
   ) {
     sections.push(`【前章衔接】\n${priorTail.text}`);
+    includedEvidenceIds.push(`prior_tail:${priorTail.chapterNo ?? currentChapterNo - 1}`);
   } else if (currentChapterNo && currentChapterNo > 1 && tailChars > 0) {
     priorTail = { ...priorTail, skipped: true };
   }
@@ -263,6 +266,7 @@ export async function buildNarrativeContextText(
     });
     if (snapshotSection.text) {
       sections.push(snapshotSection.text);
+      includedEvidenceIds.push('persona_snapshots:all');
     }
   }
 
@@ -299,6 +303,7 @@ export async function buildNarrativeContextText(
     }
   }
   if (prior.length > 0) {
+    includedEvidenceIds.push(...prior.map((chapter) => `recent:${chapter.chapterNo}`));
     sections.push(`【近期章节摘要】\n${prior.map(formatPriorPoolEntry).join('\n')}`);
   }
 
@@ -329,6 +334,7 @@ export async function buildNarrativeContextText(
           !input.selectedEvidenceIds || input.selectedEvidenceIds.has(`memory:${chapter.chapterNo}`)
       );
       if (memory.length > 0) {
+        includedEvidenceIds.push(...memory.map((chapter) => `memory:${chapter.chapterNo}`));
         sections.push(
           `【语义记忆章节】\n${memory
             .map((ch) => `第${ch.chapterNo}章 ${ch.title}: ${ch.summary}`)
@@ -340,6 +346,11 @@ export async function buildNarrativeContextText(
 
   // §5 静态设定与关系备忘（预算治理）
   if (appearingInjection.text) {
+    if (
+      appearingInjection.text.includes('【动态快照】') ||
+      appearingInjection.text.includes('【当前状态】')
+    )
+      includedEvidenceIds.push('persona_snapshots:all');
     sections.push(appearingInjection.text);
   } else if (
     (!input.selectedEvidenceIds || input.selectedEvidenceIds.has('persona_snapshots:all')) &&
@@ -392,6 +403,7 @@ export async function buildNarrativeContextText(
   }
 
   const meta: NarrativeContextMeta = {
+    included_evidence_ids: includedEvidenceIds,
     prior_chapter_tail_injected: Boolean(priorTail.text && !priorTail.skipped),
     prior_chapter_tail_chars: priorTail.chars,
     prior_chapter_tail_skipped: priorTail.skipped,

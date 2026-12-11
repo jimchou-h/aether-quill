@@ -50,6 +50,7 @@ interface PersistedDocumentState {
     indexAttemptId?: string | null;
     indexAttemptVersion?: number | null;
     publishedIndexAttemptId?: string | null;
+    publishedIndexVersion?: number | null;
     versionedIndexing?: boolean;
     createdAt: string;
     updatedAt: string;
@@ -455,6 +456,9 @@ export class DocumentsService implements OnModuleInit {
       indexAttemptVersion: null,
       indexStatus: payload.status === 'failed' ? 'failed' : 'completed',
       updatedAt: now,
+      ...(payload.status === 'completed'
+        ? { publishedIndexVersion: doc.indexAttemptVersion ?? null }
+        : {}),
       ...(payload.status !== 'failed' && doc.indexAttemptId
         ? { publishedIndexAttemptId: doc.indexAttemptId }
         : {}),
@@ -462,16 +466,23 @@ export class DocumentsService implements OnModuleInit {
     const nextChunks =
       payload.status === 'failed'
         ? undefined
-        : (payload.chunks || []).map((chunk) => ({
-            id: chunk.id,
-            documentId,
-            content: chunk.content,
-            metadata: {
-              ...(chunk.metadata || {}),
-              ...(chunk.embedding ? { embedding: chunk.embedding } : {}),
-            },
-            createdAt: now,
-          }));
+        : (payload.chunks || []).map((chunk) => {
+            const metadata = { ...chunk.metadata };
+            delete metadata.publishedIndexVersion;
+            return {
+              id: chunk.id,
+              documentId,
+              content: chunk.content,
+              metadata: {
+                ...metadata,
+                ...(doc.indexAttemptVersion != null
+                  ? { publishedIndexVersion: doc.indexAttemptVersion }
+                  : {}),
+                ...(chunk.embedding ? { embedding: chunk.embedding } : {}),
+              },
+              createdAt: now,
+            };
+          });
     const snapshot = this.buildPersistedPayload();
     const index = snapshot.documents.findIndex((item) => item.id === documentId);
     snapshot.documents[index] = {

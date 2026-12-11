@@ -661,19 +661,20 @@ function guideEvidenceKey(evidence: WritingStyleGuideEvidence): string {
 
 @Injectable()
 export class ProjectsService implements OnModuleInit {
-  private readonly authorOperations = new Map<string, string>();
+  private authorOperations?: Map<string, string>;
 
   private registerAuthorOperation(projectId: string, operationId: string) {
-    if (this.authorOperations.size >= 1000) {
-      this.authorOperations.delete(this.authorOperations.keys().next().value!);
+    const operations = (this.authorOperations ??= new Map());
+    if (operations.size >= 1000) {
+      operations.delete(operations.keys().next().value!);
     }
     const token = randomUUID();
-    this.authorOperations.set(JSON.stringify([projectId, operationId]), token);
+    operations.set(JSON.stringify([projectId, operationId]), token);
     return token;
   }
 
   private authorOperationToken(projectId: string, operationId: string) {
-    return this.authorOperations.get(JSON.stringify([projectId, operationId]));
+    return this.authorOperations?.get(JSON.stringify([projectId, operationId]));
   }
 
   async getAuthorOperationUsage(projectId: string, operationId: string, userId: string) {

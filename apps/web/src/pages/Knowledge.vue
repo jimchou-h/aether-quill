@@ -90,6 +90,12 @@ const showChunks = ref(false);
 const showVersions = ref(false);
 const loadingDetails = ref(false);
 const expandedDocIds = ref<Set<string>>(new Set());
+const displayedChunkVersion = computed(() => {
+  if (chunks.value.length === 0) return selectedDoc.value?.publishedIndexVersion ?? null;
+  const versions = chunks.value.map((chunk) => chunk.metadata?.publishedIndexVersion);
+  const first = versions[0];
+  return typeof first === 'number' && versions.every((version) => version === first) ? first : null;
+});
 
 const CONTENT_PREVIEW_LIMIT = 2000;
 
@@ -464,6 +470,13 @@ onMounted(() => {
       </div>
 
       <div v-if="loadingDetails" class="message">加载中...</div>
+
+      <p v-if="showChunks && !loadingDetails" class="chunk-meta">
+        当前文档版本：v{{ selectedDoc.version }} · 索引状态：{{
+          indexStatusLabel(selectedDoc.indexStatus)
+        }}
+        · 已发布分块版本：{{ displayedChunkVersion == null ? '未知' : `v${displayedChunkVersion}` }}
+      </p>
 
       <div v-if="showChunks && chunks.length > 0" class="detail-section">
         <h4>Chunks（{{ chunks.length }}）</h4>

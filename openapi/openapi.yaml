@@ -392,6 +392,10 @@ components:
           description: |
             索引生命周期：pending 待索引；indexing 进行中；completed 已索引；
             failed 失败；stale 正文已变更待重新索引（保存后自动排队）。
+        publishedIndexVersion:
+          type: integer
+          nullable: true
+          description: 当前已发布索引对应的文档版本；历史版本未知时为 null，不随重建或失败改变。
         createdAt:
           type: string
           format: date-time

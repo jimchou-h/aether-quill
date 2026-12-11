@@ -1487,7 +1487,7 @@ app.post('/api/generate', async (req, res) => {
       includeChapterSummaryMemory: shouldIncludePriorChapterNarrative(tk),
       includeAppearingStaticCards: shouldIncludePriorChapterNarrative(tk),
       evidenceDocumentIds:
-        segmentPosition && retrievedEvidence.trim()
+        (segmentPosition || selectedDocumentFilter) && retrievedEvidence.trim()
           ? retrievedFullDocuments
               .filter(
                 (doc) =>
@@ -1705,10 +1705,10 @@ app.post('/api/generate', async (req, res) => {
         writeGenerateSse({
           event: 'end',
           traceId: trace.id,
-          evidenceSelection: evidenceSelectionReceipt(
-            selectedDocumentFilter,
-            structuredKbTrace?.evidenceDocumentIds ?? []
-          ),
+          evidenceSelection: evidenceSelectionReceipt(selectedDocumentFilter, [
+            ...(structuredKbTrace?.evidenceDocumentIds ?? []),
+            ...(narrativeMeta?.included_evidence_ids ?? []),
+          ]),
           ...(typeof req.body?.projectId === 'string' && typeof req.body?.operationId === 'string'
             ? {
                 operationUsage: generationService.authorOperationUsage.snapshot(
@@ -1982,6 +1982,19 @@ app.post('/api/generate/draft', async (req, res) => {
     chapterNo > 0 ? chapterNo : undefined,
     {
       selectedDocumentFilter,
+      evidenceDocumentIds:
+        selectedDocumentFilter && retrievedEvidence.trim()
+          ? retrievedFullDocuments
+              .filter(
+                (doc) =>
+                  doc.docType === 'persona_card' &&
+                  typeof doc.documentId === 'string' &&
+                  draftEvidenceIds.includes(doc.documentId) &&
+                  typeof doc.content === 'string' &&
+                  Boolean(doc.content.trim())
+              )
+              .map((doc) => String(doc.documentId))
+          : undefined,
       appearingCharacters: Array.isArray(task.appearingCharacters)
         ? task.appearingCharacters.map(String).filter((n: string) => n.trim().length >= 2)
         : undefined,
@@ -2266,7 +2279,10 @@ app.post('/api/generate/draft', async (req, res) => {
     writeSse({
       event: 'end',
       traceId: trace.id,
-      evidenceSelection: evidenceSelectionReceipt(selectedDocumentFilter, draftEvidenceIds),
+      evidenceSelection: evidenceSelectionReceipt(selectedDocumentFilter, [
+        ...draftEvidenceIds,
+        ...(draftNarrativeMeta?.included_evidence_ids ?? []),
+      ]),
       citations: resolvedCitations,
       consistencyNotes,
       usedRelationEvents: context.usedRelationEvents || [],

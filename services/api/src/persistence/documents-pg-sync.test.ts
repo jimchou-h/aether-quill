@@ -15,6 +15,7 @@ function samplePayload(): PersistedDocumentsPayload {
         personaId: 'persona-1',
         indexStatus: 'ready',
         version: 1,
+        publishedIndexVersion: 1,
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
       },
@@ -76,11 +77,20 @@ function createRecordingPrisma() {
   const chunkDeletes: string[] = [];
   const versionDeletes: string[] = [];
   const upserted: string[] = [];
+  const publishedVersions: Array<number | null> = [];
 
   const tx = {
     document: {
-      async upsert(args: { where: { id: string } }) {
+      async upsert(args: {
+        where: { id: string };
+        create: { publishedIndexVersion: number | null };
+        update: { publishedIndexVersion: number | null };
+      }) {
         upserted.push(args.where.id);
+        publishedVersions.push(
+          args.create.publishedIndexVersion,
+          args.update.publishedIndexVersion
+        );
       },
       async deleteMany() {
         return { count: 0 };
@@ -118,14 +128,16 @@ function createRecordingPrisma() {
     },
   };
 
-  return { prisma, chunkDeletes, versionDeletes, upserted };
+  return { prisma, chunkDeletes, versionDeletes, upserted, publishedVersions };
 }
 
 test('syncSingleDocumentToPostgres only rewrites target document chunks', async () => {
-  const { prisma, chunkDeletes, versionDeletes, upserted } = createRecordingPrisma();
+  const { prisma, chunkDeletes, versionDeletes, upserted, publishedVersions } =
+    createRecordingPrisma();
   await syncSingleDocumentToPostgres(prisma as never, samplePayload(), 'doc-a');
 
   assert.deepEqual(upserted, ['doc-a']);
+  assert.deepEqual(publishedVersions, [1, 1]);
   assert.deepEqual(versionDeletes, ['doc-a']);
   assert.deepEqual(chunkDeletes, ['doc-a']);
   assert.equal(chunkDeletes.includes('doc-b'), false);

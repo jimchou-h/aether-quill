@@ -15,6 +15,7 @@ export interface DocumentRecord {
   indexAttemptId?: string | null;
   indexAttemptVersion?: number | null;
   publishedIndexAttemptId?: string | null;
+  publishedIndexVersion?: number | null;
   versionedIndexing?: boolean;
   createdAt: Date;
   updatedAt: Date;

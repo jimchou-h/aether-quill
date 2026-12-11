@@ -38,6 +38,7 @@ export interface PersistedDocumentsPayload {
     indexAttemptId?: string | null;
     indexAttemptVersion?: number | null;
     publishedIndexAttemptId?: string | null;
+    publishedIndexVersion?: number | null;
     versionedIndexing?: boolean;
     createdAt: string;
     updatedAt: string;
@@ -92,6 +93,7 @@ export async function loadDocumentsFromPostgres(
     indexAttemptId: d.indexAttemptId,
     indexAttemptVersion: d.indexAttemptVersion,
     publishedIndexAttemptId: d.publishedIndexAttemptId,
+    publishedIndexVersion: d.publishedIndexVersion,
     versionedIndexing: d.versionedIndexing,
     createdAt: d.createdAt,
     updatedAt: d.updatedAt,
@@ -199,6 +201,7 @@ async function upsertDocumentGraph(
       indexAttemptId: d.indexAttemptId ?? null,
       indexAttemptVersion: d.indexAttemptVersion ?? null,
       publishedIndexAttemptId: d.publishedIndexAttemptId ?? null,
+      publishedIndexVersion: d.publishedIndexVersion ?? null,
       versionedIndexing: d.versionedIndexing ?? false,
       createdAt: new Date(d.createdAt),
       updatedAt: new Date(d.updatedAt),
@@ -214,6 +217,7 @@ async function upsertDocumentGraph(
       indexAttemptId: d.indexAttemptId ?? null,
       indexAttemptVersion: d.indexAttemptVersion ?? null,
       publishedIndexAttemptId: d.publishedIndexAttemptId ?? null,
+      publishedIndexVersion: d.publishedIndexVersion ?? null,
       versionedIndexing: d.versionedIndexing ?? false,
       updatedAt: new Date(d.updatedAt),
     },
