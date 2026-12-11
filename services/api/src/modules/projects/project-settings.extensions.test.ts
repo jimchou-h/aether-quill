@@ -6,6 +6,18 @@ import {
   serializeProjectSettingsForJsonMirror,
 } from './project-settings.extensions';
 
+test('旧事件卡设置不再写入项目扩展，关系事件设置保持', () => {
+  const legacy = {
+    eventCardMemoryEnabled: true,
+    generateEventCardsOnSave: true,
+    generateRelationEventsOnSave: true,
+  };
+  const picked = pickProjectSettingsJsonExtensions(legacy);
+  assert.equal('eventCardMemoryEnabled' in picked, false);
+  assert.equal('generateEventCardsOnSave' in picked, false);
+  assert.equal(picked.generateRelationEventsOnSave, true);
+});
+
 test('pickProjectSettingsJsonExtensions keeps content safety rules', () => {
   const picked = pickProjectSettingsJsonExtensions({
     contentSafetyCustomRules: [{ id: 'a', pattern: '词', severity: 'low', enabled: true }],
@@ -43,6 +55,24 @@ test('serializeProjectSettingsForJsonMirror always writes contentSafetyCustomRul
   assert.equal(row.contentSafetyCustomRules?.length, 1);
   assert.equal(row.contentSafetyCustomRules?.[0]?.pattern, '词A');
   assert.equal(row.contentSafetyScanEnabled, true);
+});
+
+test('JSON 设置写回保留关闭自动解析的决定', () => {
+  const settings = {
+    systemPromptText: 'sys',
+    activePersonaId: null,
+    chapterSummaryPromptCount: 3,
+    chapterSummaryMemoryCount: 3,
+    generationTemperature: 0.7,
+    parseStructuredInfoOnSave: false,
+    updatedAt: new Date('2026-12-09T00:00:00.000Z'),
+  };
+  const row = serializeProjectSettingsForJsonMirror(settings);
+  assert.equal(row.parseStructuredInfoOnSave, false);
+  const extensions = pickProjectSettingsJsonExtensions(row);
+  const restored: { parseStructuredInfoOnSave?: boolean } = {};
+  applyProjectSettingsJsonExtensions(restored, extensions);
+  assert.equal(restored.parseStructuredInfoOnSave, false);
 });
 
 test('applyProjectSettingsJsonExtensions sanitizes generation profile overrides', () => {
