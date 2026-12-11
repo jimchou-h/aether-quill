@@ -222,6 +222,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
   const dir = await mkdtemp(join(tmpdir(), 'aq-segment-restart-'));
   let calls = 0;
   let plots = 0;
+  let applies = 0;
   const chapter = {
     chapterNo: 1,
     title: '章',
@@ -268,6 +269,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
         _number: number,
         payload: { draftText: string }
       ) => {
+        applies++;
         chapter.content = payload.draftText;
         chapter.updatedAt = new Date('2026-01-02');
         return { chapter };
@@ -279,9 +281,39 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
     const first = await create().startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start-key');
     assert.ok('id' in first && 'revision' in first);
     assert.ok(typeof first.revision === 'number');
+    const repo = new FileReviewSessionRepository<Record<string, unknown>, Record<string, unknown>>(
+      join(dir, 'review.json')
+    );
+    const interrupted = await repo.save(
+      { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' },
+      first.revision,
+      { status: 'generating' }
+    );
+    assert.ok(interrupted);
     const restarted = create();
     const restored = await restarted.getSegmentReview('p', 1, 'u');
     assert.equal(restored?.pending, '成稿1');
+    assert.equal(restored?.status, 'generating');
+    assert.equal(restored?.canRetry, false);
+    await assert.rejects(
+      restarted.retrySegmentReview('p', 1, first.id, interrupted.revision, 'u', 'retry-key')
+    );
+    const failed = await repo.save(
+      { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' },
+      interrupted.revision,
+      { status: 'failed' }
+    );
+    assert.ok(failed);
+    const recovered = await restarted.retrySegmentReview(
+      'p',
+      1,
+      first.id,
+      failed.revision,
+      'u',
+      'retry-key'
+    );
+    assert.equal(recovered.status, 'waiting');
+    assert.equal(calls, 1);
     const second = await restarted.confirmSegmentReview(
       'p',
       1,
@@ -291,7 +323,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       'u',
       [],
       false,
-      first.revision,
+      recovered.revision,
       'continue-key'
     );
     assert.equal(second.pending, '成稿2');
@@ -316,6 +348,28 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       restarted.applySegmentReview('p', 1, first.id, complete.revision, 'apply-key', 'u')
     );
     chapter.content = '第一段。\n\n第二段。';
+    const durable = new FileReviewSessionRepository<
+      Record<string, unknown>,
+      Record<string, unknown>
+    >(join(dir, 'review.json'));
+    let failApplied = true;
+    Object.assign(restarted, {
+      reviewRepository: {
+        create: durable.create.bind(durable),
+        get: durable.get.bind(durable),
+        findLatest: durable.findLatest.bind(durable),
+        save: async (...args: Parameters<typeof durable.save>) => {
+          if (args[2].status === 'applied' && failApplied) {
+            failApplied = false;
+            throw new Error('写会话失败');
+          }
+          return durable.save(...args);
+        },
+      },
+    });
+    await assert.rejects(
+      restarted.applySegmentReview('p', 1, first.id, complete.revision, 'apply-key', 'u')
+    );
     const applied = await restarted.applySegmentReview(
       'p',
       1,
@@ -335,6 +389,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       'u'
     );
     assert.equal(replay.status, 'applied');
+    assert.equal(applies, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -416,8 +471,24 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
       'continue'
     );
     await called;
-    const cancelled = await service.cancelSegmentReview('p', 1, first.id, first.revision, 'u');
+    const cancelled = await service.cancelSegmentReview(
+      'p',
+      1,
+      first.id,
+      first.revision,
+      'u',
+      'cancel-key'
+    );
     assert.equal(cancelled.status, 'cancelled');
+    const replay = await service.cancelSegmentReview(
+      'p',
+      1,
+      first.id,
+      first.revision,
+      'u',
+      'cancel-key'
+    );
+    assert.equal(replay.revision, cancelled.revision);
     release();
     await assert.rejects(pending);
     const restored = await service.getSegmentReview('p', 1, 'u');

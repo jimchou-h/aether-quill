@@ -13,7 +13,7 @@ get:
   security: [{ BearerAuth: [] }]
   responses:
     '200':
-      description: Latest session or null
+      description: Latest session or null; canRetry is true only when the previous attempt is known to have ended
 post:
   tags: [Projects]
   summary: Start or advance a segmented direct rewrite
@@ -27,7 +27,7 @@ post:
           type: object
           required: [action]
           properties:
-            action: { type: string, enum: [start, continue, rewrite, cancel, apply] }
+            action: { type: string, enum: [start, continue, rewrite, cancel, apply, retry] }
             revision: { type: integer, minimum: 0 }
             clientRequestId: { type: string, minLength: 1 }
             instruction: { type: string }

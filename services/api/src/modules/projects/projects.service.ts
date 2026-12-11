@@ -712,6 +712,10 @@ interface PersistedSegmentReviewCheckpoint {
   activeRevision?: number;
   attemptFingerprint?: string;
   activeKind?: string;
+  cancelId?: string;
+  cancelRevision?: number;
+  retryId?: string;
+  retryRevision?: number;
   requestHash?: string;
 }
 
@@ -752,6 +756,8 @@ export class ProjectsService implements OnModuleInit {
       stateKnown: session?.stateKnown ?? false,
       inheritedState: session?.inheritedState ?? '',
       segmentTotal: session?.segmentTotal ?? 0,
+      canRetry:
+        record.status === 'failed' && record.checkpoint.activeKind !== 'apply' && Boolean(session),
     };
   }
 
@@ -1208,6 +1214,13 @@ export class ProjectsService implements OnModuleInit {
       chapterNo: this.normalizeChapterNo(chapterNo),
       userId,
     });
+    if (record?.checkpoint.snapshot) {
+      const snapshot = record.checkpoint.snapshot;
+      (this.authorOperations ??= new Map()).set(
+        JSON.stringify([projectId, snapshot.traceId]),
+        snapshot.operationId
+      );
+    }
     return record ? this.reviewView(record) : null;
   }
 
@@ -1216,15 +1229,51 @@ export class ProjectsService implements OnModuleInit {
     chapterNo: number,
     sessionId: string,
     revision: number,
-    userId: string
+    userId: string,
+    clientRequestId?: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const result = await cancelReviewAttempt(
       this.getReviewRepository(),
       { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId },
-      revision
+      revision,
+      clientRequestId
     );
     return this.reviewView(result);
+  }
+
+  async retrySegmentReview(
+    projectId: string,
+    chapterNo: number,
+    sessionId: string,
+    revision: number,
+    userId: string,
+    clientRequestId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const repository = this.getReviewRepository();
+    const record = await repository.get(key);
+    if (
+      record?.status === 'waiting' &&
+      record.checkpoint.retryId === clientRequestId &&
+      record.checkpoint.retryRevision === revision
+    )
+      return this.reviewView(record);
+    if (
+      !record ||
+      record.revision !== revision ||
+      record.status !== 'failed' ||
+      record.checkpoint.activeKind === 'apply' ||
+      !record.checkpoint.session
+    )
+      throw new ConflictException('会话不可恢复，请重新读取状态');
+    const recovered = await repository.save(key, revision, {
+      status: 'waiting',
+      checkpoint: { ...record.checkpoint, retryId: clientRequestId, retryRevision: revision },
+    });
+    if (!recovered) throw new ConflictException('会话已变更');
+    return this.reviewView(recovered);
   }
 
   async applySegmentReview(

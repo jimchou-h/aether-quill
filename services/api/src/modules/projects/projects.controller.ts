@@ -571,7 +571,8 @@ export class ProjectsController {
         Number(chapterNo),
         data.sessionId,
         data.revision!,
-        userId
+        userId,
+        data.clientRequestId
       );
     }
     if (data.action === 'apply' && data.sessionId && Number.isInteger(data.revision)) {
@@ -582,6 +583,16 @@ export class ProjectsController {
         data.revision!,
         data.clientRequestId,
         userId
+      );
+    }
+    if (data.action === 'retry' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.retrySegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        userId,
+        data.clientRequestId
       );
     }
     throw new BadRequestException('无效的逐段改写请求');

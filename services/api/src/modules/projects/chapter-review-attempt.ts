@@ -25,7 +25,7 @@ export async function runReviewAttempt<
   const current = await repository.get(key);
   if (
     current &&
-    current.status === 'waiting' &&
+    (current.status === 'waiting' || current.status === 'generating') &&
     current.checkpoint.attemptId === attemptId &&
     current.checkpoint.activeRevision === revision
   ) {
@@ -68,13 +68,26 @@ export async function runReviewAttempt<
 
 export async function cancelReviewAttempt<
   S,
-  C extends { activeRevision?: number; activeKind?: string },
+  C extends {
+    activeRevision?: number;
+    activeKind?: string;
+    cancelId?: string;
+    cancelRevision?: number;
+  },
 >(
   repository: ReviewSessionRepository<S, C>,
   key: ReviewKey,
-  revision: number
+  revision: number,
+  clientRequestId?: string
 ): Promise<ReviewSessionRecord<S, C>> {
   const current = await repository.get(key);
+  if (
+    current?.status === 'cancelled' &&
+    clientRequestId &&
+    current.checkpoint.cancelId === clientRequestId &&
+    current.checkpoint.cancelRevision === revision
+  )
+    return current;
   if (
     !current ||
     (current.revision !== revision &&
@@ -83,7 +96,10 @@ export async function cancelReviewAttempt<
     throw new ConflictException('会话已变更');
   if (current.status === 'generating' && current.checkpoint.activeKind === 'apply')
     throw new ConflictException('正在应用，无法取消');
-  const cancelled = await repository.save(key, current.revision, { status: 'cancelled' });
+  const cancelled = await repository.save(key, current.revision, {
+    status: 'cancelled',
+    checkpoint: { ...current.checkpoint, cancelId: clientRequestId, cancelRevision: revision },
+  });
   if (!cancelled) throw new ConflictException('会话已变更');
   return cancelled;
 }
