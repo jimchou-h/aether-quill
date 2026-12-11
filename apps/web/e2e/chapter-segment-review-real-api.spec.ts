@@ -111,6 +111,13 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
     ).join('\n\n');
     await seedChapter(fixture, source);
     await page.addInitScript((token) => localStorage.setItem('token', token), fixture.token);
+    // Forward browser API traffic to the isolated real API1 regardless of Vite proxy defaults.
+    await page.route('**/api/**', async (route) => {
+      const incoming = new URL(route.request().url());
+      const target = new URL(incoming.pathname + incoming.search, process.env.E2E_API_BASE_URL!);
+      const response = await route.fetch({ url: target.toString() });
+      await route.fulfill({ response });
+    });
     await page.goto(`/projects/${fixture.projectId}/chapters`);
     await page
       .getByRole('button', { name: /章节优化|文笔优化/ })
@@ -122,7 +129,11 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
     await dialog.getByLabel('文笔优化要求').fill('保持情节并收紧节奏');
     await dialog.getByRole('button', { name: '直接生成正文' }).click();
     await expect(dialog.locator('textarea').last()).toHaveValue(/作者可核对/);
-    const first = unwrap<Session>(await (await fixture.api.get(endpoint)).json());
+    const firstResponse = await fixture.api.get(endpoint);
+    expect(firstResponse.ok(), `恢复接口应返回成功，实际 HTTP ${firstResponse.status()}`).toBe(
+      true
+    );
+    const first = unwrap<Session>(await firstResponse.json());
     expect(first.segmentTotal).toBeGreaterThan(1);
     expect(calls.filter((c) => c === 'chapter.optimize.plot-context')).toHaveLength(1);
     expect(calls.filter((c) => c === 'chapter.optimize.direct-draft')).toHaveLength(1);
@@ -131,8 +142,8 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       .getByRole('button', { name: /章节优化|文笔优化/ })
       .first()
       .click();
-    await expect(dialog.locator('textarea').last()).toContainText('作者可核对');
-    const apiRoot = path.resolve(process.cwd(), 'services/api');
+    await expect(dialog.locator('textarea').last()).toHaveValue(/作者可核对/);
+    const apiRoot = path.resolve(import.meta.dirname, '../../../services/api');
     const moduleUrl = pathToFileURL(path.join(apiRoot, 'src/app.module.ts')).href;
     const interceptorUrl = pathToFileURL(
       path.join(apiRoot, 'src/interceptors/response.interceptor.ts')
