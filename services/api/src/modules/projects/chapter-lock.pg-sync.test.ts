@@ -84,7 +84,6 @@ test('PG 加载章节时恢复 isLocked', async () => {
     indexJobs: [],
     summaryJobs: [],
     relationEvents: [],
-    eventCards: [],
   };
   const prisma = {
     project: {

@@ -30,7 +30,6 @@ import {
   CHAPTER_REFINEMENT_RUN_REPOSITORY,
   createChapterRefinementRunRepository,
 } from './chapter-refinement-run.repository';
-import { EventCardsService } from './event-cards.service';
 import { ProjectsService } from './projects.service';
 import { EditorChatController } from './editor-chat.controller';
 import { EditorChatService, OrchestratorEditorChatGateway } from './editor-chat.service';
@@ -60,7 +59,6 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
   providers: [
     ProjectsService,
     ChapterAutoLoopService,
-    EventCardsService,
     ChapterRefinementEventBus,
     {
       provide: CHAPTER_REFINEMENT_RUN_REPOSITORY,
@@ -198,6 +196,6 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
       ],
     },
   ],
-  exports: [ProjectsService, ChapterAutoLoopService, EventCardsService, ChapterRefinementService],
+  exports: [ProjectsService, ChapterAutoLoopService, ChapterRefinementService],
 })
 export class ProjectsModule {}

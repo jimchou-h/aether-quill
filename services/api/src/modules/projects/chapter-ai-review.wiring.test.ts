@@ -62,7 +62,7 @@ test('OpenAPI 在设置读写中暴露 chapterReviewRules', () => {
   const service = readFileSync(SERVICE_PATH, 'utf8');
   const serialize = service.slice(
     service.indexOf('private serializeProjectSettings'),
-    service.indexOf('private jsonMirrorNeedsExtensionBackfill')
+    service.indexOf('private buildContentSafetyRules')
   );
   assert.match(serialize, /chapterReviewRulesVersion: computeChapterReviewRulesVersion/);
 });
