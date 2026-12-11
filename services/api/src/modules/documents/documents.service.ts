@@ -1,5 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import axios from 'axios';
@@ -77,6 +84,24 @@ export class DocumentsService implements OnModuleInit {
   private readonly chunks = new Map<string, ChunkRecord[]>();
   /** PG 全量同步串行队列：避免并发 fire-and-forget 旧快照覆盖新快照 */
   private readonly pgSyncQueue = createAsyncSerialQueue();
+  private readonly documentOperations = new Map<string, Promise<void>>();
+
+  private async serializeDocument<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.documentOperations.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.documentOperations.set(id, current);
+    await previous;
+    try {
+      return await action();
+    } finally {
+      release();
+      if (this.documentOperations.get(id) === current) this.documentOperations.delete(id);
+    }
+  }
+
   /** 同文档保存后自动索引防抖 */
   private readonly reindexTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private static readonly REINDEX_DEBOUNCE_MS = 800;
@@ -190,6 +215,13 @@ export class DocumentsService implements OnModuleInit {
     documentId: string,
     payload: { title?: string; content?: string; docType?: string; personaId?: string | null }
   ): Promise<DocumentRecord> {
+    return this.serializeDocument(documentId, () => this.updateSerial(documentId, payload));
+  }
+
+  private async updateSerial(
+    documentId: string,
+    payload: { title?: string; content?: string; docType?: string; personaId?: string | null }
+  ): Promise<DocumentRecord> {
     const doc = this.findById(documentId);
 
     const now = new Date();
@@ -249,23 +281,32 @@ export class DocumentsService implements OnModuleInit {
 
   async removeByProjectId(projectId: string): Promise<number> {
     const documentIds = listDocumentIdsForProject(this.documents, projectId);
-    for (const documentId of documentIds) {
-      // 内存侧先删干净，最后一次落库，避免 N 次全量同步
-      this.findById(documentId);
-      const index = this.documents.findIndex((d) => d.id === documentId);
-      if (index !== -1) {
-        this.documents.splice(index, 1);
+    const removeAll = async (position: number): Promise<void> => {
+      if (position < documentIds.length) {
+        await this.serializeDocument(documentIds[position], () => removeAll(position + 1));
+        return;
       }
-      this.versions.delete(documentId);
-      this.chunks.delete(documentId);
-    }
-    if (documentIds.length > 0) {
-      await this.persistStateAndAwaitPgSync({ deletedDocumentIds: documentIds });
-    }
+      for (const documentId of documentIds) {
+        this.clearAutoReindex(documentId);
+        this.findById(documentId);
+        const index = this.documents.findIndex((doc) => doc.id === documentId);
+        if (index !== -1) this.documents.splice(index, 1);
+        this.versions.delete(documentId);
+        this.chunks.delete(documentId);
+      }
+      if (documentIds.length > 0) {
+        await this.persistStateAndAwaitPgSync({ deletedDocumentIds: documentIds });
+      }
+    };
+    await removeAll(0);
     return documentIds.length;
   }
 
   async remove(documentId: string): Promise<void> {
+    return this.serializeDocument(documentId, () => this.removeSerial(documentId));
+  }
+
+  private async removeSerial(documentId: string): Promise<void> {
     this.clearAutoReindex(documentId);
     this.findById(documentId);
     const index = this.documents.findIndex((d) => d.id === documentId);
@@ -300,6 +341,10 @@ export class DocumentsService implements OnModuleInit {
   }
 
   async reindex(documentId: string): Promise<ReindexResult> {
+    return this.serializeDocument(documentId, () => this.reindexSerial(documentId));
+  }
+
+  private async reindexSerial(documentId: string): Promise<ReindexResult> {
     const doc = this.findById(documentId);
     const attempt = { version: doc.version, attemptId: randomUUID() };
     doc.indexAttemptId = attempt.attemptId;
@@ -322,15 +367,15 @@ export class DocumentsService implements OnModuleInit {
         ...attempt,
       })
       .catch((error) => {
-        if (doc.indexAttemptId !== attempt.attemptId || !this.documents.includes(doc)) return;
-        console.error(
-          `Failed to dispatch ingestion job for document ${documentId}:`,
-          error.message
-        );
-        doc.indexStatus = 'failed';
-        void this.persistStateAndAwaitPgSync({ documentIds: [documentId] }).catch((err) =>
-          console.error('[persistence] documents PG 同步失败', err)
-        );
+        void this.serializeDocument(documentId, async () => {
+          if (doc.indexAttemptId !== attempt.attemptId || !this.documents.includes(doc)) return;
+          console.error(
+            `Failed to dispatch ingestion job for document ${documentId}:`,
+            error.message
+          );
+          doc.indexStatus = 'failed';
+          await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
+        }).catch((err) => console.error('[persistence] documents PG 同步失败', err));
       });
 
     return { documentId, indexStatus: 'indexing' };
@@ -384,6 +429,15 @@ export class DocumentsService implements OnModuleInit {
     documentId: string,
     payload: CommitIndexResultInput
   ): Promise<DocumentRecord> {
+    return this.serializeDocument(documentId, () =>
+      this.commitIndexResultSerial(documentId, payload)
+    );
+  }
+
+  private async commitIndexResultSerial(
+    documentId: string,
+    payload: CommitIndexResultInput
+  ): Promise<DocumentRecord> {
     const doc = this.findById(documentId);
     if (
       (doc.versionedIndexing || payload.attemptId !== undefined || payload.version !== undefined) &&
@@ -395,33 +449,49 @@ export class DocumentsService implements OnModuleInit {
     }
     const now = new Date();
 
-    if (payload.status === 'failed') {
-      doc.indexAttemptId = null;
-      doc.indexAttemptVersion = null;
-      doc.indexStatus = 'failed';
-      doc.updatedAt = now;
-      await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
-      return doc;
-    }
-
-    const chunks = (payload.chunks || []).map((chunk) => ({
-      id: chunk.id,
-      documentId,
-      content: chunk.content,
-      metadata: {
-        ...(chunk.metadata || {}),
-        ...(chunk.embedding ? { embedding: chunk.embedding } : {}),
+    const nextDoc: DocumentRecord = {
+      ...doc,
+      indexAttemptId: null,
+      indexAttemptVersion: null,
+      indexStatus: payload.status === 'failed' ? 'failed' : 'completed',
+      updatedAt: now,
+      ...(payload.status !== 'failed' && doc.indexAttemptId
+        ? { publishedIndexAttemptId: doc.indexAttemptId }
+        : {}),
+    };
+    const nextChunks =
+      payload.status === 'failed'
+        ? undefined
+        : (payload.chunks || []).map((chunk) => ({
+            id: chunk.id,
+            documentId,
+            content: chunk.content,
+            metadata: {
+              ...(chunk.metadata || {}),
+              ...(chunk.embedding ? { embedding: chunk.embedding } : {}),
+            },
+            createdAt: now,
+          }));
+    const snapshot = this.buildPersistedPayload();
+    const index = snapshot.documents.findIndex((item) => item.id === documentId);
+    snapshot.documents[index] = {
+      ...nextDoc,
+      createdAt: nextDoc.createdAt.toISOString(),
+      updatedAt: nextDoc.updatedAt.toISOString(),
+    };
+    if (nextChunks)
+      snapshot.chunks[documentId] = nextChunks.map((chunk) => ({
+        ...chunk,
+        createdAt: chunk.createdAt.toISOString(),
+      }));
+    await this.persistStateAndAwaitPgSync({
+      documentIds: [documentId],
+      payload: snapshot,
+      onPersisted: () => {
+        Object.assign(doc, nextDoc);
+        if (nextChunks) this.chunks.set(documentId, nextChunks);
       },
-      createdAt: now,
-    }));
-
-    this.chunks.set(documentId, chunks);
-    if (doc.indexAttemptId) doc.publishedIndexAttemptId = doc.indexAttemptId;
-    doc.indexAttemptId = null;
-    doc.indexAttemptVersion = null;
-    doc.indexStatus = 'completed';
-    doc.updatedAt = now;
-    await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
+    });
     return doc;
   }
 
@@ -488,14 +558,40 @@ export class DocumentsService implements OnModuleInit {
   private async persistStateAndAwaitPgSync(options?: {
     documentIds?: string[];
     deletedDocumentIds?: string[];
+    payload?: PersistedDocumentsPayload;
+    onPersisted?: () => void;
   }): Promise<void> {
-    const payload = this.buildPersistedPayload();
+    const payload = options?.payload ?? this.buildPersistedPayload();
     if (!usePostgresPersistence()) {
       const targetDir = dirname(this.storagePath);
       if (!existsSync(targetDir)) {
         mkdirSync(targetDir, { recursive: true });
       }
-      writeFileSync(this.storagePath, JSON.stringify(payload, null, 2), 'utf8');
+      const tempPath = `${this.storagePath}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(tempPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', flag: 'wx' });
+        for (let attempt = 0; ; attempt++) {
+          try {
+            renameSync(tempPath, this.storagePath);
+            break;
+          } catch (error) {
+            if (
+              process.platform !== 'win32' ||
+              (error as NodeJS.ErrnoException).code !== 'EPERM' ||
+              attempt >= 4
+            )
+              throw error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+          }
+        }
+      } finally {
+        try {
+          if (existsSync(tempPath)) unlinkSync(tempPath);
+        } catch {
+          // Preserve the original persistence error if cleanup fails.
+        }
+      }
+      options?.onPersisted?.();
       return;
     }
 
@@ -517,6 +613,7 @@ export class DocumentsService implements OnModuleInit {
         }
         await syncDocumentsToPostgres(this.prisma, payload);
       });
+      options?.onPersisted?.();
     } catch (err) {
       console.error('[persistence] documents PG 同步失败', err);
       throw err;

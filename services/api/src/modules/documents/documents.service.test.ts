@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it, before, after, mock } from 'node:test';
 import axios from 'axios';
 import { BadRequestException } from '@nestjs/common';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeDocType } from './documents-type.util';
@@ -80,6 +80,153 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
       await service.commitIndexResult(doc.id, { status: 'failed', ...second });
       assert.equal(doc.indexStatus, 'completed');
       assert.equal(doc.publishedIndexAttemptId, second.attemptId);
+      assert.equal(service.getChunks(doc.id)[0].id, 'new');
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
+
+  it('keeps the published index visible until persistence succeeds and permits retry', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const doc = await service.create(PROJECT_ID, { title: 'Test', content: 'First' });
+    try {
+      await service.reindex(doc.id);
+      const attempt = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      let rejectWrite!: (error: Error) => void;
+      const persist = mock.method(
+        service as unknown as {
+          persistStateAndAwaitPgSync: (options?: { onPersisted?: () => void }) => Promise<void>;
+        },
+        'persistStateAndAwaitPgSync',
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectWrite = reject;
+          })
+      );
+      const pending = service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...attempt,
+        chunks: [{ id: 'new', content: 'First' }],
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(service.getChunks(doc.id).length, 0);
+      assert.equal(doc.indexStatus, 'indexing');
+      assert.equal(doc.indexAttemptId, attempt.attemptId);
+      rejectWrite(new Error('write failed'));
+      await assert.rejects(pending, /write failed/);
+      assert.equal(service.getChunks(doc.id).length, 0);
+      assert.equal(doc.indexAttemptId, attempt.attemptId);
+      persist.mock.restore();
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...attempt,
+        chunks: [{ id: 'new', content: 'First' }],
+      });
+      assert.equal(service.getChunks(doc.id)[0].id, 'new');
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
+
+  it('serializes updates behind a pending index publication', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const doc = await service.create(PROJECT_ID, { title: 'Test', content: 'First' });
+    try {
+      await service.reindex(doc.id);
+      const attempt = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      let finishWrite!: () => void;
+      const persist = mock.method(
+        service as unknown as {
+          persistStateAndAwaitPgSync: (options?: { onPersisted?: () => void }) => Promise<void>;
+        },
+        'persistStateAndAwaitPgSync',
+        (options: { onPersisted?: () => void } | undefined) =>
+          new Promise<void>((resolve) => {
+            finishWrite = () => {
+              options?.onPersisted?.();
+              resolve();
+            };
+          })
+      );
+      const publication = service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...attempt,
+        chunks: [{ id: 'new', content: 'First' }],
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const update = service.update(doc.id, { content: 'Second' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(doc.content, 'First');
+      assert.equal(doc.indexStatus, 'indexing');
+      persist.mock.restore();
+      finishWrite();
+      await publication;
+      await update;
+      assert.equal(doc.content, 'Second');
+      assert.equal(doc.publishedIndexAttemptId, attempt.attemptId);
+      assert.equal(service.getChunks(doc.id)[0].id, 'new');
+    } finally {
+      await service.remove(doc.id);
+      post.mock.restore();
+    }
+  });
+
+  it('persists concurrent publications for different documents in JSON', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const first = await service.create(PROJECT_ID, { title: 'First', content: 'First' });
+    const second = await service.create(PROJECT_ID, { title: 'Second', content: 'Second' });
+    try {
+      await Promise.all([service.reindex(first.id), service.reindex(second.id)]);
+      await Promise.all(
+        [first, second].map((doc) =>
+          service.commitIndexResult(doc.id, {
+            status: 'completed',
+            version: doc.indexAttemptVersion!,
+            attemptId: doc.indexAttemptId!,
+            chunks: [{ id: doc.id + '-chunk', content: doc.content }],
+          })
+        )
+      );
+      const saved = JSON.parse(readFileSync(join(tempDir, 'data', 'documents.json'), 'utf8'));
+      for (const doc of [first, second]) {
+        assert.equal(
+          saved.documents.find((item: { id: string }) => item.id === doc.id).indexStatus,
+          'completed'
+        );
+        assert.equal(saved.chunks[doc.id][0].id, doc.id + '-chunk');
+      }
+    } finally {
+      await service.remove(first.id);
+      await service.remove(second.id);
+      post.mock.restore();
+    }
+  });
+
+  it('preserves the JSON snapshot when publication serialization fails', async () => {
+    const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
+    const doc = await service.create(PROJECT_ID, { title: 'Test', content: 'First' });
+    try {
+      await service.reindex(doc.id);
+      const attempt = { version: doc.indexAttemptVersion!, attemptId: doc.indexAttemptId! };
+      const path = join(tempDir, 'data', 'documents.json');
+      const before = readFileSync(path, 'utf8');
+      await assert.rejects(
+        service.commitIndexResult(doc.id, {
+          status: 'completed',
+          ...attempt,
+          chunks: [{ id: 'new', content: 'First', metadata: { invalid: BigInt(1) } }],
+        })
+      );
+      assert.equal(readFileSync(path, 'utf8'), before);
+      assert.equal(doc.indexAttemptId, attempt.attemptId);
+      assert.equal(service.getChunks(doc.id).length, 0);
+      await service.commitIndexResult(doc.id, {
+        status: 'completed',
+        ...attempt,
+        chunks: [{ id: 'new', content: 'First' }],
+      });
       assert.equal(service.getChunks(doc.id)[0].id, 'new');
     } finally {
       await service.remove(doc.id);
