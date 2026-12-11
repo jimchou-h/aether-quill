@@ -1,0 +1,32 @@
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema: { type: string }
+  - name: chapterNo
+    in: path
+    required: true
+    schema: { type: integer, minimum: 1 }
+post:
+  tags: [Projects]
+  summary: Start or advance a segmented direct rewrite
+  description: Each request generates at most one segment; existing continuous draft SSE is unchanged.
+  security: [{ BearerAuth: [] }]
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [action]
+          properties:
+            action: { type: string, enum: [start, continue] }
+            instruction: { type: string }
+            sessionId: { type: string }
+            text: { type: string }
+            expectedIndex: { type: integer, minimum: 0 }
+  responses:
+    '200':
+      description: Current segment and confirmed preceding segments
+    '400':
+      description: Invalid request or chapter does not require segmentation

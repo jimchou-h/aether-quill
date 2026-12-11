@@ -99,6 +99,15 @@ export class ContinuityStateStore {
   private activeTimeline = 'main';
   private readonly returnTimelines: string[] = [];
 
+  clone(): ContinuityStateStore {
+    const copy = new ContinuityStateStore();
+    for (const [key, value] of this.entries) copy.entries.set(key, { ...value });
+    copy.sequence = this.sequence;
+    copy.activeTimeline = this.activeTimeline;
+    copy.returnTimelines.push(...this.returnTimelines);
+    return copy;
+  }
+
   beginSegment(
     boundaries: ContinuityBoundary[],
     segmentIndex: number,

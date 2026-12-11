@@ -88,6 +88,14 @@ const emit = defineEmits<{
 
 const step = shallowRef<OptimizeStep>('instruction');
 const rewriteMode = shallowRef<WritingOptimizeRewriteMode>('from-plan');
+const directExecution = shallowRef<'continuous' | 'review'>('continuous');
+const segmentReview = shallowRef<{
+  id: string;
+  confirmed: string[];
+  pending: string;
+  segmentTotal: number;
+} | null>(null);
+const pendingSegmentText = shallowRef('');
 const instruction = shallowRef('');
 const plan = shallowRef<ChapterOptimizationPlanResult | null>(null);
 const editablePlanText = shallowRef('');
@@ -295,7 +303,9 @@ const canGenerateDraft = computed(() => {
   }
   return Boolean(editablePlanText.value.trim());
 });
-const canApply = computed(() => Boolean(draftText.value.trim()) && !isBusy.value);
+const canApply = computed(
+  () => Boolean(draftText.value.trim()) && !isBusy.value && !segmentReview.value
+);
 const canUndoFixNow = computed(() =>
   canUndoAiReviewFix({
     fixAfterText: aiReviewFixRecord.value?.afterText,
@@ -762,6 +772,9 @@ function stepVisualFor(stepKey: WritingOptimizeStep) {
 function resetState() {
   step.value = 'instruction';
   rewriteMode.value = 'from-plan';
+  directExecution.value = 'continuous';
+  segmentReview.value = null;
+  pendingSegmentText.value = '';
   refinementOpen.value = false;
   instruction.value = '';
   plan.value = null;
@@ -1299,6 +1312,29 @@ async function generateDraft() {
     return;
   }
 
+  if (isDirect && directExecution.value === 'review') {
+    generatingDraft.value = true;
+    errorMessage.value = '';
+    try {
+      const result = await apiClient.segmentReview(props.projectId, chapter.chapterNo, {
+        action: 'start',
+        instruction: instruction.value.trim(),
+        appearingCharacters: [...selectedPersonaNames.value],
+      });
+      if (!('single' in result)) {
+        segmentReview.value = result;
+        pendingSegmentText.value = result.pending;
+        step.value = 'draft';
+        return;
+      }
+    } catch (error) {
+      errorMessage.value = presentErrorFromCaught(error, '逐段改写失败');
+      return;
+    } finally {
+      generatingDraft.value = false;
+    }
+  }
+
   const progressMessage = isDirect
     ? '正在按要求改写正文…'
     : formatFromPlanClosedRunStatus({ phase: 'draft1' });
@@ -1384,6 +1420,34 @@ async function generateDraft() {
     closedRunStatus.value = '首稿已生成，验收发现缺口；核对后可选择再改一刀';
     statusText.value = closedRunStatus.value;
     completeAiTaskProgress(aiTaskProgress, closedRunStatus.value);
+  } finally {
+    generatingDraft.value = false;
+  }
+}
+
+async function confirmReviewedSegment() {
+  const session = segmentReview.value;
+  if (!session || !props.chapter || !pendingSegmentText.value.trim()) return;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await apiClient.segmentReview(props.projectId, props.chapter.chapterNo, {
+      action: 'continue',
+      sessionId: session.id,
+      text: pendingSegmentText.value,
+      expectedIndex: session.confirmed.length,
+    });
+    if ('single' in result) throw new Error('逐段会话状态异常');
+    if (result.pending) {
+      segmentReview.value = result;
+      pendingSegmentText.value = result.pending;
+    } else {
+      draftText.value = result.confirmed.join('\n\n');
+      segmentReview.value = null;
+      statusText.value = '全部段落已确认，请对比后应用';
+    }
+  } catch (error) {
+    errorMessage.value = presentErrorFromCaught(error, '确认本段失败');
   } finally {
     generatingDraft.value = false;
   }
@@ -1762,6 +1826,13 @@ async function applyDraft() {
 
       <div class="wo-body">
         <section v-if="step === 'instruction'" class="step-section step-section--fill">
+          <label v-if="isDirectMode" class="field-label">
+            生成方式
+            <select v-model="directExecution" :disabled="isBusy">
+              <option value="continuous">连续生成</option>
+              <option value="review">逐段确认</option>
+            </select>
+          </label>
           <label class="field-label" for="writing-optimize-instruction">文笔优化要求</label>
           <textarea
             id="writing-optimize-instruction"
@@ -1876,6 +1947,10 @@ async function applyDraft() {
           </div>
         </section>
 
+        <section v-else-if="segmentReview" class="step-section step-section--fill">
+          <p>已确认 {{ segmentReview.confirmed.length }} 段；请核对本段后继续。</p>
+          <textarea v-model="pendingSegmentText" class="plan-input" rows="14" :disabled="isBusy" />
+        </section>
         <section v-else class="step-section step-section--fill">
           <ChapterOptimizeComparePane
             ref="draftComparePaneRef"
@@ -2071,6 +2146,16 @@ async function applyDraft() {
           </button>
           <button class="primary-button" type="button" :disabled="!canApply" @click="applyDraft">
             {{ applying ? '应用中…' : '应用循环成稿' }}
+          </button>
+        </template>
+        <template v-else-if="segmentReview">
+          <button
+            class="primary-button"
+            type="button"
+            :disabled="isBusy || !pendingSegmentText.trim()"
+            @click="confirmReviewedSegment"
+          >
+            确认本段并继续
           </button>
         </template>
         <template v-else>

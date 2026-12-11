@@ -20,6 +20,7 @@ import {
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { captureChapterHistory } from './chapter-history.util';
+import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
 import {
@@ -163,6 +164,7 @@ import {
 } from './direct-rewrite-continuity-state';
 import {
   CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
+  CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY,
   CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT,
   CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
   CHAPTER_OPTIMIZE_MAX_MAX_TOKENS,
@@ -661,6 +663,201 @@ function guideEvidenceKey(evidence: WritingStyleGuideEvidence): string {
 
 @Injectable()
 export class ProjectsService implements OnModuleInit {
+  private segmentReviews?: Map<
+    string,
+    { projectId: string; chapterNo: number; userId: string; review: ChapterSegmentReview }
+  >;
+
+  async startSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    instruction: string,
+    userId: string,
+    appearingCharacters?: string[],
+    selectedEventIds?: string[]
+  ): Promise<SegmentReviewView | { single: true }> {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    this.getProjectOrThrow(projectId);
+    this.ensureProjectState(projectId);
+    const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
+    const request = assertOptimizeDraftRequest({ rewriteMode: 'direct', instruction });
+    const settings = this.settingsStore.get(projectId)!;
+    const personas = this.personasStore.get(projectId)!;
+    const events = this.resolveSelectedRelationEvents(projectId, selectedEventIds);
+    await this.syncProjectContextToOrchestrator(
+      projectId,
+      settings,
+      personas,
+      knowledge,
+      events,
+      userId
+    );
+    const relationEventRefs = events.map(
+      (event): ChapterOptimizeUsedRelationEvent => ({
+        id: event.id,
+        protagonist: event.protagonist,
+        counterparty: event.counterparty,
+        summary: event.summary,
+        evidenceSnippet: event.evidenceSnippet,
+        chapterNo: event.chapterNo,
+      })
+    );
+    const strategy = resolveChapterOptimizeLengthStrategy(
+      chapter.content.length,
+      this.resolveChapterOptimizeConfig(projectId)
+    );
+    const execution = resolveOptimizeDraftExecution({ rewriteMode: 'direct', strategy });
+    if (execution.optimizationMode !== 'segmented') return { single: true };
+    const segments = splitIntoSegments(chapter.content, '', execution.segmentTotal);
+    if (segments.length < 2) return { single: true };
+    const chapterRef = {
+      chapterNo: chapter.chapterNo,
+      title: chapter.title,
+      content: chapter.content,
+      updatedAt: chapter.updatedAt,
+    };
+    const chapterSummaryForRetrieval =
+      (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160);
+    const traceId = makeOptimizationId('draft');
+    const operationId = this.registerAuthorOperation(projectId, traceId);
+    const plot = await this.preparePlotContext({
+      projectId,
+      chapter: chapterRef,
+      segments,
+      traceId,
+      operationId,
+      chapterSummaryForRetrieval,
+    });
+    if (!plot.ok) throw new BadGatewayException('情节梳理失败');
+    const writingStyleGuide = buildFrozenWritingStyleGuide(
+      sanitizeWritingStyleGuide(settings.writingStyleGuide ?? emptyWritingStyleGuide()),
+      CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY
+    );
+    let continuityState = new ContinuityStateStore();
+    let lastTail:
+      | { raw: string; allowed: Set<string>; timeline: string; requireTimeline: boolean }
+      | undefined;
+    const review = new ChapterSegmentReview(async ({ previousDraft, index }) => {
+      const candidateState = continuityState.clone();
+      if (previousDraft && lastTail)
+        candidateState.apply(
+          lastTail.raw,
+          previousDraft,
+          lastTail.allowed,
+          lastTail.timeline,
+          lastTail.requireTimeline
+        );
+      const segment = segments[index]!;
+      const plotSegment = plot.value.segments.find((item) => item.segmentIndex === index + 1);
+      const boundaries = plotSegment?.continuityBoundaries ?? [];
+      const scope = candidateState.beginSegment(
+        boundaries,
+        index + 1,
+        plotSegment?.continuityBoundaryUncertain
+      );
+      const firstBoundaryAtStart = Boolean(
+        boundaries[0] && segment.originalText.trimStart().startsWith(boundaries[0].anchor)
+      );
+      const prompt = buildSegmentPrompt({
+        segment,
+        chapter: chapterRef,
+        instruction: request.instruction,
+        planText: '',
+        omitOptimizationPlan: true,
+        appearingCharacters,
+        selectedRelationEvents: relationEventRefs,
+        previousSegmentDraft: previousDraft,
+        boundaryAnchors: buildSegmentBoundaryAnchors(segment, segments),
+        plotContext: {
+          chapterSynopsis: plot.value.chapterSynopsis,
+          plotChecklist: plotSegment?.plotChecklist ?? [],
+        },
+        continuityState:
+          candidateState.format(
+            `${segment.originalText}\n${(plotSegment?.plotChecklist ?? []).join('\n')}`,
+            firstBoundaryAtStart ? [scope.endTimeline] : [scope.startTimeline, scope.endTimeline]
+          ) || undefined,
+        continuityStateEnabled: true,
+        continuityBoundaries: boundaries,
+        continuityBoundaryUncertain: plotSegment?.continuityBoundaryUncertain,
+        continuityTimelineGuidance: [
+          `未跨边界或未写 timeline 的变化归入：${scope.endTimeline}。`,
+          ...scope.boundaryScopes.map(
+            (item) =>
+              `锚点「${item.anchor}」之前使用 timeline=${item.beforeTimeline}，之后使用 timeline=${item.afterTimeline}。`
+          ),
+        ].join('\n'),
+        totalSegments: segments.length,
+      });
+      const systemPromptOverride = `${this.taskPromptsService?.resolveTaskSystemPrompt(projectId, CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY) || CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT}\n\n${DIRECT_REWRITE_CONTINUITY_SYSTEM_SUFFIX}`;
+      const result = await this.generateOptimizeDraftSegment({
+        projectId,
+        operationId,
+        prompt,
+        chapterNo: normalizedChapterNo,
+        chapterTitle: chapter.title,
+        chapterSummaryForRetrieval,
+        instruction: request.instruction,
+        optimizationMode: 'segmented',
+        segmentIndex: index,
+        segmentTotal: segments.length,
+        inputSegmentChars: segment.originalText.length,
+        maxTokens: calculateSegmentMaxTokensForIndex(
+          segment.originalText,
+          index,
+          segments.length,
+          'direct'
+        ),
+        appearingCharacters,
+        streamToClient: false,
+        templateKey: CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY,
+        continuityStateMode: true,
+        systemPromptOverride,
+        writingStyleGuide,
+      });
+      if (!result.ok) throw new BadGatewayException(result.errorMessage || '分段正文生成失败');
+      continuityState = candidateState;
+      lastTail = {
+        raw: result.continuityStateTail ?? '',
+        allowed: scope.allowedTimelines,
+        timeline: scope.endTimeline,
+        requireTimeline: scope.boundaryScopes.length > 0,
+      };
+      return result.segmentText;
+    });
+    const view = await review.start(segments.map((segment) => segment.originalText));
+    (this.segmentReviews ??= new Map()).set(view.id, {
+      projectId,
+      chapterNo: normalizedChapterNo,
+      userId,
+      review,
+    });
+    return view;
+  }
+
+  async confirmSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    sessionId: string,
+    text: string,
+    expectedIndex: number,
+    userId: string
+  ): Promise<SegmentReviewView> {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const session = this.segmentReviews?.get(sessionId);
+    if (
+      !session ||
+      session.projectId !== projectId ||
+      session.chapterNo !== this.normalizeChapterNo(chapterNo) ||
+      session.userId !== userId
+    )
+      throw new NotFoundException('未找到逐段改写');
+    return session.review.confirm(sessionId, text, expectedIndex);
+  }
+
   private authorOperations?: Map<string, string>;
 
   private registerAuthorOperation(projectId: string, operationId: string) {

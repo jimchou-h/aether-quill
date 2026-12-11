@@ -407,6 +407,26 @@ http.interceptors.response.use(
 
 // Legacy API methods for backward compatibility
 export const apiClient = {
+  async segmentReview(
+    projectId: string,
+    chapterNo: number,
+    payload: {
+      action: 'start' | 'continue';
+      instruction?: string;
+      sessionId?: string;
+      text?: string;
+      expectedIndex?: number;
+      appearingCharacters?: string[];
+    }
+  ) {
+    const response = await http.post(
+      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
+      payload
+    );
+    return this.unwrapPayload<
+      { id: string; confirmed: string[]; pending: string; segmentTotal: number } | { single: true }
+    >(response.data);
+  },
   async getAuthorOperationUsage(projectId: string, operationId: string) {
     const response = await http.get(
       `/api/projects/${encodeURIComponent(projectId)}/author-operations/${encodeURIComponent(operationId)}/usage`

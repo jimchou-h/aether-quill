@@ -474,6 +474,53 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Post(':id/knowledge/chapters/:chapterNo/optimize/segment-review')
+  async segmentReview(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Body()
+    data: {
+      action?: string;
+      instruction?: string;
+      sessionId?: string;
+      text?: string;
+      expectedIndex?: number;
+      appearingCharacters?: string[];
+      selectedEventIds?: string[];
+    },
+    @Request() req: AuthenticatedRequest
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) throw new BadRequestException('缺少作者身份');
+    if (data.action === 'start') {
+      return this.projectsService.startSegmentReview(
+        id,
+        Number(chapterNo),
+        data.instruction ?? '',
+        userId,
+        data.appearingCharacters,
+        data.selectedEventIds
+      );
+    }
+    if (
+      data.action === 'continue' &&
+      data.sessionId &&
+      typeof data.text === 'string' &&
+      Number.isInteger(data.expectedIndex)
+    ) {
+      return this.projectsService.confirmSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.text,
+        data.expectedIndex!,
+        userId
+      );
+    }
+    throw new BadRequestException('无效的逐段改写请求');
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/:chapterNo/optimize/draft')
   async optimizeChapterDraft(
     @Param('id') id: string,
