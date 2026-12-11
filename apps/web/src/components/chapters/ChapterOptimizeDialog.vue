@@ -1636,11 +1636,21 @@ async function applySegmentSession() {
       revision: session.revision,
     });
     if ('single' in result || result.status !== 'applied') throw new Error('应用未完成');
-    const updated =
-      result.chapter ??
-      (await apiClient.getWorkspace(project)).knowledge.chapters.find(
-        (item) => item.chapterNo === chapter.chapterNo
-      );
+    segmentReview.value = null;
+    const warning = result.postprocessWarning?.trim();
+    statusText.value = warning
+      ? presentInfo(`逐段改写已应用；${warning}`)
+      : presentSuccess('逐段改写已应用');
+    let updated = result.chapter;
+    if (!updated) {
+      try {
+        updated = (await apiClient.getWorkspace(project)).knowledge.chapters.find(
+          (item) => item.chapterNo === chapter.chapterNo
+        );
+      } catch {
+        presentInfo('正文已应用，但刷新章节失败，请稍后重新加载');
+      }
+    }
     if (
       !props.visible ||
       props.projectId !== project ||
@@ -1648,8 +1658,6 @@ async function applySegmentSession() {
     )
       return;
     if (updated) emit('applied', updated);
-    segmentReview.value = null;
-    statusText.value = '逐段改写已应用';
   } catch (error) {
     if (!(error instanceof StaleSegmentRequest))
       errorMessage.value = presentErrorFromCaught(error, '应用失败，草稿已保留');

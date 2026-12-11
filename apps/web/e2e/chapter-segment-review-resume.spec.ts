@@ -40,7 +40,10 @@ test('逐段会话重新打开可恢复；重试幂等、冲突保留草稿并�
               {
                 chapterNo: 1,
                 title: '第一章',
-                content: '原文第一段\n\n原文第二段',
+                content:
+                  applyAttempts >= 2
+                    ? '已确认第一段\n\n修改后的第二段'
+                    : '原文第一段\n\n原文第二段',
                 summary: '',
                 updatedAt: '2026-01-01T00:00:00Z',
               },
@@ -82,7 +85,21 @@ test('逐段会话重新打开可恢复；重试幂等、冲突保留草稿并�
       };
     }
     if (body.action === 'cancel') session = { ...waiting, revision: 5, status: 'cancelled' };
-    return route.fulfill({ json: { code: 0, data: session } });
+    const data =
+      body.action === 'apply' && applyAttempts >= 2
+        ? {
+            ...session,
+            postprocessWarning: '人物状态同步失败',
+            chapter: {
+              chapterNo: 1,
+              title: '第一章',
+              content: '已确认第一段\n\n修改后的第二段',
+              summary: '',
+              updatedAt: '2026-01-02T00:00:00Z',
+            },
+          }
+        : session;
+    return route.fulfill({ json: { code: 0, data } });
   });
   await page.goto(`/projects/${projectId}/chapters`);
   const open = async () => {
@@ -115,6 +132,9 @@ test('逐段会话重新打开可恢复；重试幂等、冲突保留草稿并�
   await expect(dialog.getByText('修改后的第二段')).toBeVisible();
   await dialog.getByRole('button', { name: '应用优化正文' }).click();
   await expect.poll(() => calls.filter((x) => x.action === 'apply').length).toBe(2);
+  await expect(page.getByText(/逐段改写已应用.*人物状态同步失败/).first()).toBeVisible();
+  await expect(page.locator('pre.content-text')).toContainText('修改后的第二段');
+  await expect(page.getByText('应用失败，草稿已保留')).toHaveCount(0);
 });
 
 test('逐段取消后不再恢复旧会话', async ({ page }) => {
@@ -486,4 +506,76 @@ test('服务未确认旧请求结束时不可恢复，允许等待或取消', as
   await expect(dialog.getByRole('button', { name: '恢复上次检查点' })).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: '取消逐段改写' })).toBeEnabled();
   expect(posts).toBe(0);
+});
+
+test('无后处理警示时正常应用并显示正式章节', async ({ page }) => {
+  const project = 'apply-clean';
+  const base = `**/api/projects/${project}`;
+  let applied = false;
+  const chapter = {
+    chapterNo: 1,
+    title: '第一章',
+    content: '原正文',
+    summary: '',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const session = {
+    id: 's',
+    revision: 3,
+    status: 'complete',
+    baseUpdatedAt: chapter.updatedAt,
+    operationId: 'op',
+    confirmed: ['正式正文'],
+    pending: '',
+    changes: [],
+    stateKnown: true,
+    inheritedState: '',
+    segmentTotal: 1,
+  };
+  await page.addInitScript(() => localStorage.setItem('token', 'fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`${base}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '测试' },
+          settings: {},
+          personas: [],
+          knowledge: {
+            outlineSummary: '',
+            chapters: [{ ...chapter, content: applied ? '正式正文' : chapter.content }],
+          },
+        },
+      },
+    })
+  );
+  await page.route(`${base}/knowledge/chapters/1/optimize/segment-review`, (route) => {
+    if (route.request().method() === 'GET')
+      return route.fulfill({ json: { code: 0, data: session } });
+    applied = true;
+    return route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          ...session,
+          revision: 4,
+          status: 'applied',
+          chapter: { ...chapter, content: '正式正文' },
+        },
+      },
+    });
+  });
+  await page.goto(`/projects/${project}/chapters`);
+  await page
+    .getByRole('button', { name: /章节优化|文笔优化/ })
+    .first()
+    .click();
+  const dialog = page.locator('.ant-modal').filter({ hasText: /文笔优化/ });
+  await dialog.getByRole('button', { name: '应用优化正文' }).click();
+  await expect(page.getByText('逐段改写已应用').first()).toBeVisible();
+  await expect(page.locator('pre.content-text')).toHaveText('正式正文');
 });

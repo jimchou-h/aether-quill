@@ -447,6 +447,7 @@ export interface SegmentReviewSession {
   status: 'waiting' | 'generating' | 'complete' | 'cancelled' | 'failed' | 'applied';
   canRetry?: boolean;
   chapter?: ChapterItem;
+  postprocessWarning?: string;
   baseUpdatedAt: string;
   operationId: string;
   confirmed: string[];
