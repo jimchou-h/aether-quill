@@ -73,6 +73,7 @@ async function loadPersonas() {
   personasError.value = false;
   try {
     const result = await apiClient.getPersonas(project);
+    if (!Array.isArray(result)) throw new Error('无效的人物数据');
     if (read === personaRead && project === projectId.value) personas.value = result;
   } catch {
     if (read === personaRead && project === projectId.value) personasError.value = true;

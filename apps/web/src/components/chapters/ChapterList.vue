@@ -855,10 +855,10 @@ defineExpose({ clearEditing, getPendingEdit });
         <ChapterPersonaStates
           :chapter-no="selectedChapter.chapterNo"
           :content-hash="selectedChapter.contentHash"
-          :personas="personas"
+          :personas="Array.isArray(personas) ? personas : []"
           :loading="personasLoading"
           :error="personasError"
-          :updating="updatingPersonaChapterNo !== null"
+          :updating="updatingPersonaChapterNo != null"
           @update="emit('updatePersonaStates', $event)"
           @retry="emit('retryPersonas')"
         />
