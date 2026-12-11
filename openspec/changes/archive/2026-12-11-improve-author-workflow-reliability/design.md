@@ -4,7 +4,7 @@
 
 工作台生成大纲经业务 API 转发，正文经编排器流式接入。文档索引由 BullMQ、Worker、Qdrant 与 API 分块持久化共同提供。章节保存已返回章节记录和待执行动作；当前页面还会等待动作完成并重拉工作区。工作区支持 PostgreSQL 与本地 JSON。分段改写与批量摘要各有业务运行标识，编排器的单次调用 trace 无法直接覆盖父操作。
 
-已有依据见 [索引诊断与选材缺陷](../streamline-author-tools/design.md)、[AQ-402 保存基准](../improve-writing-workspace-continuity/design.md)、[讨论选章与回执](../../specs/next-chapter-discussion/spec.md)、[章节摘要保留规则](../../specs/chapter-summary-on-save/spec.md) 和 [人物状态保存规则](../../specs/persona-state-snapshot-on-save/spec.md)。
+已有依据见 「作者工具」的索引诊断与选材缺陷记录、[AQ-402 保存基准](../../improve-writing-workspace-continuity/design.md)、[讨论选章与回执](../../../specs/next-chapter-discussion/spec.md)、[章节摘要保留规则](../../../specs/chapter-summary-on-save/spec.md) 和 [人物状态保存规则](../../../specs/persona-state-snapshot-on-save/spec.md)。
 
 ## Goals / Non-Goals
 
