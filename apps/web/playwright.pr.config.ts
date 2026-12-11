@@ -18,6 +18,7 @@ export default defineConfig({
     'knowledge-index-version.spec.ts',
     'chapter-draft-recovery.spec.ts',
     'chapter-persona-states.spec.ts',
+    'chapter-scene-usage.spec.ts',
     'author-operation-usage.spec.ts',
     'project-token-usage.spec.ts',
   ],

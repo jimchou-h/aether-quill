@@ -186,14 +186,6 @@ const CHAPTER_SUMMARY_FIELD_LABELS: Record<keyof typeof CHAPTER_SUMMARY_FIELD_LI
 
 export class GenerationService {
   private readonly plotContextCache = createPlotContextRedisCache(process.env.REDIS_URL).cache;
-  /** Integration seam for the author-operation ledger; does not record provider usage. */
-  onPlotContextReused?: (event: {
-    projectId: string;
-    operationId: string;
-    eventId: string;
-    phase: 'plot-context';
-    result: 'reused';
-  }) => void;
   readonly authorOperationUsage: AuthorOperationUsage;
 
   constructor(usageJournalPath?: string) {
@@ -483,15 +475,7 @@ export class GenerationService {
     if (cacheInput && !signal?.aborted) {
       const cached = await this.plotContextCache.read(cacheInput, validatePlot);
       if (cached && !signal?.aborted) {
-        const scope = this.authorOperationScope.getStore();
-        if (scope)
-          this.onPlotContextReused?.({
-            projectId: scope.projectId,
-            operationId: scope.operationId,
-            eventId: trace.id,
-            phase: 'plot-context',
-            result: 'reused',
-          });
+        this.recordAuthorPhaseEvent({ eventId: trace.id, phase: 'plot-context', result: 'reused' });
         this.updateTrace(trace.id, {
           status: 'completed',
           result: cached,

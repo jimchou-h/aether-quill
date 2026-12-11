@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import axios from 'axios';
 import { PlotContextCache, plotContextCacheKey } from './plot-context-cache';
 
 test('same effective input hits without extending fixed TTL; scope and input changes miss', async () => {
@@ -294,5 +295,91 @@ test('missing provider terminal and consumer cancellation never prepare cache wr
   } finally {
     if (previous === undefined) delete process.env.PROVIDER_API_KEY;
     else process.env.PROVIDER_API_KEY = previous;
+  }
+});
+test('cache reuse and new draft keep independent operation receipts', async () => {
+  const { GenerationService } = await import('./generation.service');
+  const { Readable } = await import('node:stream');
+  const oldKey = process.env.PROVIDER_API_KEY;
+  process.env.PROVIDER_API_KEY = 'test';
+  const original = axios.post;
+  let calls = 0;
+  axios.post = (async () => {
+    calls++;
+    const content =
+      calls === 1
+        ? JSON.stringify({
+            chapterSynopsis: '概述',
+            segments: [{ segmentIndex: 1, plotChecklist: ['保留'] }],
+          })
+        : '正文';
+    return {
+      status: 200,
+      data: Readable.from([
+        `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 60 } } })}\n\ndata: [DONE]\n\n`,
+      ]),
+    };
+  }) as typeof axios.post;
+  const service = new GenerationService();
+  const entries = new Map<string, string>();
+  (service as unknown as { plotContextCache: PlotContextCache }).plotContextCache =
+    new PlotContextCache({
+      get: async (key) => entries.get(key) ?? null,
+      set: async (key, value) => {
+        entries.set(key, value);
+        return 'OK';
+      },
+    });
+  const context = {
+    systemPromptText: '',
+    taskSystemPrompt: '',
+    narrativeContext: '',
+    retrievedEvidence: '',
+  };
+  const prompt =
+    '<chapter-original-with-segments>\n<segment index="1" paragraphs="1-1">\n原文\n</segment>\n</chapter-original-with-segments>';
+  const run = async (operationId: string, phase: string, plot: boolean) =>
+    service.runWithAuthorOperation(
+      { projectId: 'p', operationId, phase, chapterNo: 1 },
+      async () => {
+        const trace = await service.createTrace({
+          projectId: 'p',
+          prompt: plot ? prompt : '生成正文',
+          context: plot
+            ? { templateKey: 'chapter.optimize.plot-context', chapterNo: 1, segmentTotal: 1 }
+            : { templateKey: 'chapter.optimize.direct-draft', chapterNo: 1 },
+          model: 'm',
+        });
+        let ready: (() => Promise<void>) | undefined;
+        for await (const chunk of service.generateStream(trace, context, undefined, {
+          onPlotContextReady: (callback) => {
+            ready = callback;
+          },
+        }))
+          assert.ok(chunk);
+        if (ready) await ready();
+      }
+    );
+  try {
+    await run('old', 'plot-context', true);
+    await run('new', 'plot-context', true);
+    await run('new', 'draft', false);
+    assert.equal(calls, 2);
+    assert.deepEqual(
+      service.authorOperationUsage
+        .events('p', 'new')
+        .map((event) => ({ phase: event.phase, result: event.result })),
+      [{ phase: 'plot-context', result: 'reused' }]
+    );
+    const usage = service.authorOperationUsage.snapshot('p', 'new');
+    assert.equal(usage.attempts, 1);
+    assert.equal(usage.input.tokens, 100);
+    assert.equal(usage.output.tokens, 20);
+    assert.equal(usage.cache.tokens, 60);
+    assert.equal(service.authorOperationUsage.snapshot('p', 'old').attempts, 1);
+  } finally {
+    axios.post = original;
+    if (oldKey === undefined) delete process.env.PROVIDER_API_KEY;
+    else process.env.PROVIDER_API_KEY = oldKey;
   }
 });
