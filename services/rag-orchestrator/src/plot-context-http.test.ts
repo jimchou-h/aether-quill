@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import express from 'express';
 import axios from 'axios';
 import { Readable } from 'node:stream';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
 import { GenerationService } from './generation/generation.service';
@@ -109,7 +110,7 @@ test(
       process.chdir(cwd);
       for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key];
       Object.assign(process.env, oldEnv);
-      rmSync(temp, { recursive: true, force: true });
+      await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 );
