@@ -17,6 +17,7 @@ export default defineConfig({
     'workbench-writing-session.spec.ts',
     'knowledge-index-version.spec.ts',
     'chapter-draft-recovery.spec.ts',
+    'chapter-persona-states.spec.ts',
     'author-operation-usage.spec.ts',
   ],
   forbidOnly: !!process.env.CI,
