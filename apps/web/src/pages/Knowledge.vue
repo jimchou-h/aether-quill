@@ -27,7 +27,7 @@ const projectId = computed(() => String(route.params.id || ''));
 const documents = ref<DocumentItem[]>([]);
 const loading = ref(false);
 const submitting = ref(false);
-const indexing = ref(false);
+const reindexingDocId = ref<string | null>(null);
 const message = ref('');
 const errorMessage = ref('');
 const shortcutOrigin = ref<{ projectId: string; personaId: string } | null>(null);
@@ -93,7 +93,9 @@ function personaNameById(personaId?: string | null): string {
   return personas.value.find((p) => p.id === personaId)?.name ?? personaId.slice(0, 8);
 }
 
-const selectedDoc = ref<DocumentItem | null>(null);
+const selectedDocId = ref<string | null>(null);
+const selectedDoc = computed(() => documents.value.find((doc) => doc.id === selectedDocId.value));
+let detailLoadRequest = 0;
 const chunks = ref<ChunkItem[]>([]);
 const versions = ref<DocumentVersionItem[]>([]);
 const showChunks = ref(false);
@@ -335,10 +337,9 @@ async function handleDelete(doc: DocumentItem) {
   try {
     await apiClient.deleteDocument(doc.id);
     message.value = presentSuccess('文档已删除');
-    if (selectedDoc.value?.id === doc.id) {
-      selectedDoc.value = null;
-      chunks.value = [];
-      versions.value = [];
+    if (selectedDocId.value === doc.id) {
+      selectedDocId.value = null;
+      resetDetails();
     }
     await loadDocuments();
   } catch (error) {
@@ -347,56 +348,76 @@ async function handleDelete(doc: DocumentItem) {
 }
 
 async function handleReindex(doc: DocumentItem) {
-  indexing.value = true;
+  if (reindexingDocId.value !== null) return;
+  const epoch = pageEpoch;
+  reindexingDocId.value = doc.id;
   errorMessage.value = '';
   message.value = '';
   try {
-    const result = (await apiClient.documents.reindex(doc.id)) as any;
-    const data = result?.data ?? result;
-    message.value = presentInfo(`索引任务已提交（${data.indexStatus || 'processing'}）`);
+    await apiClient.documents.reindex(doc.id);
+    if (epoch !== pageEpoch) return;
+    message.value = presentInfo('索引任务已提交');
     await loadDocuments();
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '启动索引失败');
+    if (epoch === pageEpoch) {
+      errorMessage.value = presentErrorFromCaught(error, '启动索引失败');
+    }
   } finally {
-    indexing.value = false;
+    if (epoch === pageEpoch) reindexingDocId.value = null;
   }
 }
 
-async function viewDetails(doc: DocumentItem) {
-  selectedDoc.value = doc;
+function resetDetails() {
+  detailLoadRequest++;
   showChunks.value = false;
   showVersions.value = false;
+  loadingDetails.value = false;
   chunks.value = [];
   versions.value = [];
 }
 
+function viewDetails(doc: DocumentItem) {
+  selectedDocId.value = doc.id;
+  resetDetails();
+}
+
 async function loadChunks(doc: DocumentItem) {
+  const request = ++detailLoadRequest;
   loadingDetails.value = true;
   showVersions.value = false;
   showChunks.value = true;
   try {
-    const response = (await apiClient.documents.getChunks(doc.id)) as any;
-    chunks.value = response?.data ?? (Array.isArray(response) ? response : []);
+    const response = (await apiClient.documents.getChunks(doc.id)) as
+      | ChunkItem[]
+      | { data?: ChunkItem[] };
+    if (request !== detailLoadRequest) return;
+    chunks.value = Array.isArray(response) ? response : (response?.data ?? []);
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载 chunks 失败');
+    if (request !== detailLoadRequest) return;
+    errorMessage.value = presentErrorFromCaught(error, '加载分块失败');
     chunks.value = [];
   } finally {
-    loadingDetails.value = false;
+    if (request === detailLoadRequest) loadingDetails.value = false;
   }
 }
 
 async function loadVersions(doc: DocumentItem) {
+  const request = ++detailLoadRequest;
   loadingDetails.value = true;
   showChunks.value = false;
   showVersions.value = true;
   try {
-    const response = (await apiClient.getDocumentVersions(doc.id)) as any;
-    versions.value = response?.data ?? (Array.isArray(response) ? response : []);
+    const response = (await apiClient.getDocumentVersions(doc.id)) as
+      | DocumentVersionItem[]
+      | { data?: DocumentVersionItem[] };
+    if (request !== detailLoadRequest) return;
+    versions.value = Array.isArray(response) ? response : (response?.data ?? []);
   } catch (error) {
+    if (request !== detailLoadRequest) return;
     errorMessage.value = presentErrorFromCaught(error, '加载版本历史失败');
     versions.value = [];
   } finally {
-    loadingDetails.value = false;
+    if (request === detailLoadRequest) loadingDetails.value = false;
   }
 }
 
@@ -434,11 +455,11 @@ function resetProjectView() {
   pageEpoch++;
   documents.value = [];
   personas.value = [];
-  selectedDoc.value = null;
-  chunks.value = [];
-  versions.value = [];
+  selectedDocId.value = null;
+  resetDetails();
   showDocModal.value = false;
   submitting.value = false;
+  reindexingDocId.value = null;
   message.value = '';
   resetDocForm();
   if (auth.isAuthenticated) void loadDocuments();
@@ -462,6 +483,7 @@ watch(
 );
 onBeforeUnmount(() => {
   pageEpoch++;
+  detailLoadRequest++;
 });
 </script>
 
@@ -471,7 +493,7 @@ onBeforeUnmount(() => {
       <div>
         <h2 class="page-title">知识库</h2>
         <p class="page-subtitle">
-          管理项目文档。保存后会自动排队分块索引；失败或过期状态会在列表中显示，也可手动点「索引」重跑。
+          保存文档后自动排队索引。索引失败或过期时可在列表重试，也可从文档详情手动重建。
         </p>
       </div>
     </header>
@@ -559,12 +581,13 @@ onBeforeUnmount(() => {
               编辑
             </button>
             <button
+              v-if="doc.indexStatus === 'failed' || doc.indexStatus === 'stale'"
               class="action-button"
-              :disabled="indexing"
-              title="索引"
+              type="button"
+              :disabled="reindexingDocId !== null"
               @click="handleReindex(doc)"
             >
-              {{ indexing ? '索引中...' : '索引' }}
+              {{ reindexingDocId === doc.id ? '提交中…' : '重试索引' }}
             </button>
             <button
               class="action-button action-danger"
@@ -589,6 +612,14 @@ onBeforeUnmount(() => {
           <button class="secondary-button" type="button" @click="loadVersions(selectedDoc)">
             查看版本历史
           </button>
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="reindexingDocId !== null"
+            @click="handleReindex(selectedDoc)"
+          >
+            {{ reindexingDocId === selectedDoc.id ? '提交中…' : '手动重建' }}
+          </button>
         </div>
       </div>
 
@@ -601,7 +632,7 @@ onBeforeUnmount(() => {
         · 已发布分块版本：{{ displayedChunkVersion == null ? '未知' : `v${displayedChunkVersion}` }}
       </p>
 
-      <div v-if="showChunks && chunks.length > 0" class="detail-section">
+      <div v-if="showChunks && !loadingDetails && chunks.length > 0" class="detail-section">
         <h4>Chunks（{{ chunks.length }}）</h4>
         <div v-for="chunk in chunks" :key="chunk.id" class="chunk-card">
           <p class="chunk-content">{{ chunk.content }}</p>
@@ -609,7 +640,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="showVersions && versions.length > 0" class="detail-section">
+      <div v-if="showVersions && !loadingDetails && versions.length > 0" class="detail-section">
         <h4>版本历史（{{ versions.length }}）</h4>
         <div v-for="ver in versions" :key="ver.version" class="version-card">
           <div class="version-header">
@@ -624,7 +655,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="showChunks && chunks.length === 0 && !loadingDetails" class="empty-state">
-        <p>该文档尚未分块，请先点击「索引」按钮。</p>
+        <p>该文档尚无已发布分块。</p>
       </div>
     </section>
 
