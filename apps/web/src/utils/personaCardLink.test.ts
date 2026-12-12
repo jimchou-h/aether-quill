@@ -16,9 +16,11 @@ test('normalizeDocumentList unwraps nested data envelope', () => {
   assert.deepEqual(normalizeDocumentList({ data: docs }), docs);
 });
 
-test('normalizeDocumentList returns empty array for invalid payload', () => {
-  assert.deepEqual(normalizeDocumentList(null), []);
-  assert.deepEqual(normalizeDocumentList({}), []);
+test('only a valid empty payload confirms the absence of cards', () => {
+  assert.deepEqual(normalizeDocumentList({ data: [] }), []);
+  assert.equal(normalizeDocumentList(null), null);
+  assert.equal(normalizeDocumentList({}), null);
+  assert.equal(normalizeDocumentList([{ docType: 'persona_card' }]), null);
 });
 
 test('linked map and title: bound card shows title, unbound shows 未关联', () => {
@@ -26,6 +28,7 @@ test('linked map and title: bound card shows title, unbound shows 未关联', ()
     { id: 'd1', title: '林默角色卡', docType: 'persona_card', personaId: 'p1' },
     { id: 'd2', title: '世界观', docType: 'worldview' },
   ]);
+  assert.ok(docs);
   const map = buildLinkedPersonaCardMap(docs);
   assert.equal(linkedPersonaCardTitle(map, 'p1'), '林默角色卡');
   assert.equal(linkedPersonaCardTitle(map, 'p-missing'), '未关联');

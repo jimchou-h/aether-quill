@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { useRoute } from 'vue-router';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import AppModal from '../components/common/AppModal.vue';
 import { confirmAction } from '../composables/useAppConfirm';
+import { useAuthStore } from '../stores/auth';
+import { buildLinkedPersonaCardMap, normalizeDocumentList } from '../utils/personaCardLink';
 import {
   apiClient,
   type DocType,
@@ -18,6 +20,8 @@ import {
 } from '../utils/pageFeedback';
 
 const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
 const projectId = computed(() => String(route.params.id || ''));
 
 const documents = ref<DocumentItem[]>([]);
@@ -26,6 +30,10 @@ const submitting = ref(false);
 const indexing = ref(false);
 const message = ref('');
 const errorMessage = ref('');
+const shortcutOrigin = ref<{ projectId: string; personaId: string } | null>(null);
+const hasPersonaShortcut = computed(() => route.query.from === 'personas');
+let pageEpoch = 0;
+let documentLoadRequest = 0;
 
 const showDocModal = ref(false);
 const editingDocId = ref<string | null>(null);
@@ -59,11 +67,13 @@ const filteredDocuments = computed(() => {
 
 const docModalTitle = computed(() => (editingDocId.value ? '编辑文档' : '新建文档'));
 
-const docModalSubtitle = computed(() =>
-  editingDocId.value
+const docModalSubtitle = computed(() => {
+  if (editingDocId.value && shortcutOrigin.value)
+    return '保存角色卡的标题和正文；内容变更会自动排队重新索引。';
+  return editingDocId.value
     ? '修改标题、类型或正文后保存即可；内容变更会自动排队重新索引。'
-    : '填写文档信息，创建后会自动排队分块索引供检索使用。'
-);
+    : '填写文档信息，创建后会自动排队分块索引供检索使用。';
+});
 
 const docModalSubmitLabel = computed(() => {
   if (submitting.value) {
@@ -122,6 +132,7 @@ function previewContent(content?: string): string {
 }
 
 function resetDocForm() {
+  shortcutOrigin.value = null;
   editingDocId.value = null;
   formTitle.value = '';
   formContent.value = '';
@@ -145,38 +156,106 @@ function openEditModal(doc: DocumentItem) {
   showDocModal.value = true;
 }
 
+function returnToPersona(origin: { projectId: string; personaId: string }) {
+  return router.replace({
+    name: 'personas',
+    params: { id: origin.projectId },
+    query: { personaId: origin.personaId },
+  });
+}
+
 function closeDocModal() {
   if (submitting.value) {
     return;
   }
+  const origin = shortcutOrigin.value;
   showDocModal.value = false;
   resetDocForm();
+  if (origin?.projectId === projectId.value) void returnToPersona(origin);
+}
+
+function openPersonaShortcut(id: string, personaListAvailable: boolean) {
+  const { personaId, documentId } = route.query;
+  if (!personaListAvailable) {
+    errorMessage.value = presentError('无法确认角色卡与人物的关联，请重试');
+    return;
+  }
+  if (
+    typeof personaId !== 'string' ||
+    !personas.value.some((persona) => persona.id === personaId) ||
+    (documentId !== undefined && (typeof documentId !== 'string' || !documentId.trim()))
+  ) {
+    errorMessage.value = presentError('当前项目无法找到该角色卡对应的人物');
+    return;
+  }
+
+  const linkedId = documentId ?? buildLinkedPersonaCardMap(documents.value).get(personaId)?.id;
+  if (linkedId) {
+    const doc = documents.value.find(
+      (item) =>
+        item.id === linkedId &&
+        item.docType === 'persona_card' &&
+        item.personaId === personaId &&
+        typeof item.content === 'string'
+    );
+    if (!doc) {
+      errorMessage.value = presentError('无法确认角色卡与人物的关联，请重试');
+      return;
+    }
+    openEditModal(doc);
+  } else {
+    openCreateModal();
+    formDocType.value = 'persona_card';
+    formPersonaId.value = personaId;
+  }
+  shortcutOrigin.value = { projectId: id, personaId };
+  const query = { ...route.query };
+  delete query.from;
+  delete query.personaId;
+  delete query.documentId;
+  void router.replace({ query });
 }
 
 async function loadDocuments() {
+  const id = projectId.value;
+  const epoch = pageEpoch;
+  const request = ++documentLoadRequest;
+  const current = () =>
+    epoch === pageEpoch && request === documentLoadRequest && id === projectId.value;
   loading.value = true;
   errorMessage.value = '';
   try {
     const [response, personaList] = await Promise.all([
-      apiClient.documents.list(projectId.value) as Promise<
-        { data?: DocumentItem[] } | DocumentItem[]
-      >,
-      apiClient
-        .getPersonas(projectId.value)
-        .catch(() => [] as Array<{ id: string; name: string; status: string }>),
+      apiClient.documents.list(id),
+      apiClient.getPersonas(id).catch(() => null),
     ]);
-    documents.value = Array.isArray(response)
-      ? response
-      : ((response as { data?: DocumentItem[] })?.data ?? []);
+    if (!current()) return;
     personas.value = Array.isArray(personaList) ? personaList : [];
+    if (hasPersonaShortcut.value) {
+      const loaded = normalizeDocumentList(response) as DocumentItem[] | null;
+      if (!loaded || loaded.some((doc) => doc.projectId !== id)) {
+        throw new Error('文档列表无法核对，请重试');
+      }
+      documents.value = loaded;
+      openPersonaShortcut(id, Array.isArray(personaList));
+    } else {
+      documents.value = Array.isArray(response)
+        ? response
+        : ((response as { data?: DocumentItem[] })?.data ?? []);
+    }
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载文档失败');
+    if (current()) errorMessage.value = presentErrorFromCaught(error, '加载文档失败');
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
 async function handleSubmitDoc() {
+  const id = projectId.value;
+  const epoch = pageEpoch;
+  const origin = shortcutOrigin.value;
+  const current = () => epoch === pageEpoch && projectId.value === id;
+  if (submitting.value || (origin && origin.projectId !== id)) return;
   if (!formTitle.value.trim()) {
     errorMessage.value = presentError('请填写文档标题');
     return;
@@ -189,7 +268,7 @@ async function handleSubmitDoc() {
         '角色卡尚未关联人物。生成时将无法按人物 ID 精确注入静态卡，建议先选择关联人物。仍要保存吗？',
       okText: '仍要保存',
     });
-    if (!confirmed) {
+    if (!confirmed || !current()) {
       return;
     }
   }
@@ -202,35 +281,41 @@ async function handleSubmitDoc() {
   submitting.value = true;
   errorMessage.value = '';
   message.value = '';
+  const documentId = editingDocId.value;
   try {
-    if (editingDocId.value) {
-      await apiClient.updateDocument(editingDocId.value, {
+    if (documentId) {
+      await apiClient.updateDocument(documentId, {
         title: formTitle.value.trim() || undefined,
         content: formContent.value || undefined,
         docType: formDocType.value,
         ...personaPayload,
       });
-      message.value = presentSuccess('文档已更新');
     } else {
-      await apiClient.documents.create(projectId.value, {
+      await apiClient.documents.create(id, {
         title: formTitle.value.trim(),
         content: formContent.value,
         docType: formDocType.value,
         ...personaPayload,
       });
-      message.value = presentSuccess('文档已创建');
     }
-
+    if (!current()) return;
+    message.value = presentSuccess(documentId ? '文档已更新' : '文档已创建');
     showDocModal.value = false;
     resetDocForm();
-    await loadDocuments();
+    if (origin) {
+      await returnToPersona(origin);
+    } else {
+      await loadDocuments();
+    }
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(
-      error,
-      editingDocId.value ? '更新文档失败' : '创建文档失败'
-    );
+    if (current()) {
+      errorMessage.value = presentErrorFromCaught(
+        error,
+        documentId ? '更新文档失败' : '创建文档失败'
+      );
+    }
   } finally {
-    submitting.value = false;
+    if (current()) submitting.value = false;
   }
 }
 
@@ -345,8 +430,38 @@ function indexStatusLabel(status: string) {
   }
 }
 
-onMounted(() => {
-  void loadDocuments();
+function resetProjectView() {
+  pageEpoch++;
+  documents.value = [];
+  personas.value = [];
+  selectedDoc.value = null;
+  chunks.value = [];
+  versions.value = [];
+  showDocModal.value = false;
+  submitting.value = false;
+  message.value = '';
+  resetDocForm();
+  if (auth.isAuthenticated) void loadDocuments();
+}
+
+watch(projectId, resetProjectView, { immediate: true });
+watch(
+  () => auth.user?.userId,
+  (actor, previous) => {
+    if (previous && actor !== previous) resetProjectView();
+  },
+  { flush: 'sync' }
+);
+watch(
+  () => route.fullPath,
+  () => {
+    if (route.name === 'knowledge' && hasPersonaShortcut.value && !loading.value) {
+      void loadDocuments();
+    }
+  }
+);
+onBeforeUnmount(() => {
+  pageEpoch++;
 });
 </script>
 
@@ -362,6 +477,14 @@ onMounted(() => {
     </header>
 
     <p v-if="errorMessage" class="message message-error">{{ errorMessage }}</p>
+    <button
+      v-if="hasPersonaShortcut && errorMessage && !loading"
+      class="secondary-button"
+      type="button"
+      @click="loadDocuments"
+    >
+      重试关联角色卡
+    </button>
     <p v-if="message" class="message message-ok">{{ message }}</p>
 
     <section class="panel">
@@ -514,6 +637,9 @@ onMounted(() => {
       @close="closeDocModal"
     >
       <div class="modal-form">
+        <p v-if="shortcutOrigin && errorMessage" class="message message-error">
+          {{ errorMessage }}
+        </p>
         <div class="field-group">
           <label class="field-label" for="doc-form-title-input">文档标题</label>
           <input
@@ -525,7 +651,12 @@ onMounted(() => {
         </div>
         <div class="field-group">
           <label class="field-label" for="doc-form-type">文档类型</label>
-          <select id="doc-form-type" v-model="formDocType" class="field-input">
+          <select
+            id="doc-form-type"
+            v-model="formDocType"
+            class="field-input"
+            :disabled="Boolean(shortcutOrigin)"
+          >
             <option v-for="opt in docTypeOptions" :key="opt.value" :value="opt.value">
               {{ opt.label }}
             </option>
@@ -533,7 +664,12 @@ onMounted(() => {
         </div>
         <div v-if="showPersonaLink" class="field-group">
           <label class="field-label" for="doc-form-persona">关联人物</label>
-          <select id="doc-form-persona" v-model="formPersonaId" class="field-input">
+          <select
+            id="doc-form-persona"
+            v-model="formPersonaId"
+            class="field-input"
+            :disabled="Boolean(shortcutOrigin)"
+          >
             <option value="">不关联（孤儿卡）</option>
             <option v-for="persona in personas" :key="persona.id" :value="persona.id">
               {{ persona.name }}（{{ persona.status === 'published' ? '已发布' : '草稿' }}）
