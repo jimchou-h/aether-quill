@@ -103,3 +103,9 @@ GitHub 回读 #97 已为 `ready-for-agent`，开发依赖 #96 在 `1e03b72` 已�
 GitHub #91 已合并到 `main` 的 `bef981a`，带入 33 个前置提交。本地比较确认距离 `6ca3990` 还差 9 个提交。合并预演的 Git 树与 `6ca3990` 一致。
 
 用户在本会话明确回复「授权创建前置同步草稿 PR」。已将 `6ca3990` 推到 `codex/sync-main-to-6ca3990`，并回读 [#98](https://github.com/jimchou-h/aether-quill/pull/98) 为开启的草稿，目标是 `main`，提交数为 9。PR 记录了 AQ-401 事件卡数据库迁移和恢复风险。待前置评审合并并验证 `main` 包含 `6ca3990` 后，继续单独提交 AQ-406。
+
+## 2026-12-12 · AQ-406 提审准备
+
+前置 [#98](https://github.com/jimchou-h/aether-quill/pull/98) 已以 `facf0ce` 合入 `main`。已核对 `main` 包含开发基点 `6ca3990`，且两者文件树一致。AQ-406 合并预演保留整合验收代码 `7352321`，提审范围为六票 Web 实现及本 change 的 OpenSpec 制品，可复用 48 项 PR 浏览器测试和 358 项 Web 单测的本地证据。
+
+`tasks.md` 的六项完成标记随实现一起提审，范围与验收条件原文沿用获批版本。共享交付和关票以 GitHub 合入后的回读为准。
