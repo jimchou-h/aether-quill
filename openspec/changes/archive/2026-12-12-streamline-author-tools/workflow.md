@@ -109,3 +109,49 @@ GitHub #91 已合并到 `main` 的 `bef981a`，带入 33 个前置提交。本�
 前置 [#98](https://github.com/jimchou-h/aether-quill/pull/98) 已以 `facf0ce` 合入 `main`。已核对 `main` 包含开发基点 `6ca3990`，且两者文件树一致。AQ-406 合并预演保留整合验收代码 `7352321`，提审范围为六票 Web 实现及本 change 的 OpenSpec 制品，可复用 48 项 PR 浏览器测试和 358 项 Web 单测的本地证据。
 
 `tasks.md` 的六项完成标记随实现一起提审，范围与验收条件原文沿用获批版本。共享交付和关票以 GitHub 合入后的回读为准。
+
+## 2026-12-12 · 合入版本验收记录
+
+验收候选为 `a2d1b932bd3378a340ec9589ca395b0c8be6e248`，由 [PR #99](https://github.com/jimchou-h/aether-quill/pull/99) 合入 `main`。候选文件树 `4422898ecc82d0b169ecaf257dfda6b25e958702` 与 `de8f789` 相同。规格目录快照为 `44e62fa4d6876a30b838dd93ae7edb049628a9ff`，任务快照为 `c83d3c32841821e80e60fe59ee6bb797bddb99ea`。
+
+### 第一轮规格验收
+
+独立验收者逐项核对六票的规格、代码和界面行为。使用 Chromium 与模拟接口，在 4382 独立复跑人物及知识库七项，全部通过（23.3 秒）。其余四项复用同一代码和合入文件树的 48 项整合浏览器记录，逐项核对断言。
+
+| 任务 | 观察结果 | 回归入口 |
+| --- | --- | --- |
+| #92 工作台中断 | 窄屏滚动及切换标签后仍有唯一键盘入口，只取消一次，零章节写入。成功流可接受、编辑、保存和重新生成，保存沿用原章号。 | `workbench-writing-session.spec.ts` |
+| #93 改稿用途 | 四种用途说明选择前可见，默认项与原请求路径可用。按场确认前零写入，应用后选区外正文逐字保留。 | `author-operation-usage.spec.ts`、`chapter-scene-usage.spec.ts` |
+| #94 人物角色卡 | 同名、已有多卡和旧未关联卡按项目、人物和文档 ID 处理。查询失败可重试且零建卡，保存失败保留输入，保存或取消回到原人物。 | `chapter-persona-states.spec.ts` |
+| #95 索引诊断 | 五种状态的入口、请求次数、只读详情和 V2 期间的 V1 已发布分块均符合预期。保留分块原文、ID 和 200 字历史预览，普通保存走原接口。 | `knowledge-index-version.spec.ts` |
+| #96 高级设置 | 同项目折叠保留草稿且零写入，切换后隔离草稿和迟到响应。已保存配置、两种 Prompt 的发布回滚和文风指南定位均通过。 | `project-settings-navigation.spec.ts` |
+| #97 禁用词 | 删除前后同一回归覆盖已有规则、扫描开关、批量导入、修改、删除、首次保存和刷新读回。合入树中已无旧组件引用。 | `project-settings-navigation.spec.ts` |
+
+### 第二轮独立对抗验收
+
+另一位独立验收者在端口 4383 复跑两个反例，均通过。使用 Chromium 390 × 540 模拟视口与模拟 API/SSE。
+
+- 原缺陷回归。正文流未完成时滚动并切到「章节大纲」，全页仍只有一个键盘中断入口。触发后 AbortSignal 计数为 1，章节和后处理写入均为 0。证据为 `workbench-writing-session.spec.ts` 的窄屏跨标签用例。
+- 相邻标签反例。用 SSE `sources_changed` 使「引用与告警」可用，保持 32 段正文的生成流。从引用标签用 Tab 和 Enter 中断，且能继续阅读引用和告警。回到正文可见原中断反馈。实测一次取消和零写入。证据为 `apps/web/test-results-pr/4383/aq406-r2-evidence.scratch--ffcc2-llows-keyboard-interruption/trace.zip`。
+
+### 最终复验与 OpenSpec 核查
+
+预验收时在 `5a1a1c5` 复现大纲标签无中断入口，修复在 `7352321`。合入候选与已通过的 [48 项 PR 浏览器回归](https://github.com/jimchou-h/aether-quill/actions/runs/48963337999) 同树，原缺陷及受影响的原验收条件均已复验。`main` 的 [CI Pipeline](https://github.com/jimchou-h/aether-quill/actions/runs/48964267664) 通过。已有 358 项 Web 单测、lint、类型检查及生产构建的本地记录可复用。
+
+`openspec validate streamline-author-tools --strict` 通过。OpenSpec 制品完整，任务 6/6，五项需求的 16 个场景均已对照代码和回归证据核查。两轮未发现新的验收缺陷或待决产品口径。浏览器证据来自模拟 API/SSE 以及模拟窄屏。自动索引的核查覆盖浏览器原保存接口和未变更的后端调度逻辑。等待作者对 `a2d1b93` 的明确人工验收结论。
+
+## 2026-12-12 · 人工验收通过
+
+用户在本会话明确确认「行，验收通过吧，看起来都是小改动，没啥问题」。确认对象为 [PR #99](https://github.com/jimchou-h/aether-quill/pull/99) 合入 `main` 的 `a2d1b932bd3378a340ec9589ca395b0c8be6e248`，覆盖已交付的六项任务及上文验收结论。规格目录快照 `44e62fa4d6876a30b838dd93ae7edb049628a9ff`，任务快照 `c83d3c32841821e80e60fe59ee6bb797bddb99ea`。
+
+人工验收期间恢复了本地 5173 的 AQ-406 入口并核对代理。隔离测试项目通过实际章节保存与正文回读，`POST /knowledge/chapters` 返回 201，`PUT .../after-save` 返回 200 并完成 SSE。测试使用隔离数据与模拟索引服务。
+
+AQ-406 已交付 6/6，#92 至 #97 均已关闭，人工验收通过。OpenSpec 变更待归档。
+
+## 2026-12-12 · 归档记录
+
+用户在本会话明确回复「归档」。归档前对账确认 [#99](https://github.com/jimchou-h/aether-quill/pull/99) 已合入，受验收的 `a2d1b93` 及规格快照一致，任务 6/6，#92 至 #97 已关闭。
+
+五条获批要求及十六个场景同步到五份主规格。新增知识库索引诊断和本书设置导航主规格，为工作台 AI 活动、章节改稿入口和人物角色卡规格分别补充要求，并补全人物角色卡规格的原用途占位。五份主规格均通过严格校验。
+
+`streamline-author-tools` 已移动到 `openspec/changes/archive/2026-12-12-streamline-author-tools`。保留原任务、增量规格、制品配置与验收证据，按归档位置调整提案和设计的相对引用。

@@ -4,7 +4,7 @@
 
 本次覆盖五条作者路径，每条可独立实施和撤回。以现有页面、API 请求及用户已保存的值为兼容基线。使用匿名测试项目和模拟接口验证，避免触碰作者的章节和资料。
 
-选材沿用 AQ-404 已交付行为，本次保留原入口和交互。工作台确认后把 `selectedEvidenceIds` 传给大纲和正文生成。[工作台入口](../../../apps/web/src/pages/Workbench.vue) · [AQ-404 归档验收](../archive/2026-12-11-improve-author-workflow-reliability/evaluation.md#aq-404-收尾复验)
+选材沿用 AQ-404 已交付行为，本次保留原入口和交互。工作台确认后把 `selectedEvidenceIds` 传给大纲和正文生成。[工作台入口](../../../../apps/web/src/pages/Workbench.vue) · [AQ-404 归档验收](../2026-12-11-improve-author-workflow-reliability/evaluation.md#aq-404-收尾复验)
 
 ## Decisions
 
