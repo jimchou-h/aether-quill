@@ -311,7 +311,11 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
     await system.fill('b 要发布的系统提示词');
     await systemPanel.getByRole('button', { name: '发布', exact: true }).click();
     await expect(systemPanel.getByText('v3', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: '回滚到此版本', exact: true }).click();
+    await page
+      .locator('.version-entry')
+      .filter({ has: page.getByText('b 的旧系统提示词', { exact: true }) })
+      .getByRole('button', { name: '回滚到此版本', exact: true })
+      .click();
     await page.getByRole('button', { name: '确认回滚', exact: true }).click();
     await expect(system).toHaveValue('b 的旧系统提示词');
 
@@ -398,4 +402,83 @@ test('文风指南迟到的规则回执不跳转到其他项目，回到原项�
   } finally {
     ruleWrite.release();
   }
+});
+
+test('现行禁用词设置可读取、批量校验、修改和删除，保存后可重新读回', async ({ page }) => {
+  let stored = {
+    contentSafetyScanEnabled: true,
+    contentSafetyCustomRules: [
+      { id: 'keep-word', pattern: '旧塔代号', severity: 'high', enabled: false },
+      { id: 'remove-word', pattern: '废弃暗语', severity: 'medium', enabled: true },
+    ],
+  };
+  const writes = await mockSettings(page, async (request) => {
+    if (request.project !== 'a' || request.path !== 'settings') return;
+    if (request.method === 'PUT') {
+      const changes = request.body as typeof stored;
+      stored = {
+        contentSafetyScanEnabled: changes.contentSafetyScanEnabled,
+        contentSafetyCustomRules: changes.contentSafetyCustomRules,
+      };
+    }
+    return { ...settingsResponse(request), ...stored };
+  });
+
+  await page.goto('/projects/a/settings');
+  const scan = page.getByLabel('AI 正文生成后执行内容安全扫描');
+  const ruleEditor = page.locator('.content-safety-rules-block');
+  const patterns = ruleEditor.getByPlaceholder('禁用词或短语');
+  await expect(patterns).toHaveCount(2);
+  await expect(patterns.nth(0)).toHaveValue('旧塔代号');
+  await expect(patterns.nth(1)).toHaveValue('废弃暗语');
+  await expect(scan).toBeChecked();
+  await scan.uncheck();
+
+  await ruleEditor
+    .getByLabel('批量添加（逗号分隔）')
+    .fill('旧塔代号, 邻镇代号，高塔试读词, 邻镇代号, ' + '长'.repeat(65));
+  await ruleEditor.getByRole('button', { name: '批量引入', exact: true }).click();
+  await expect(ruleEditor.getByText(/已添加 2 条，跳过 3 个/)).toBeVisible();
+  await expect(patterns).toHaveCount(4);
+  await patterns.nth(0).fill('南塔代号');
+  await ruleEditor.getByRole('button', { name: '删除', exact: true }).nth(1).click();
+  await expect(patterns).toHaveCount(3);
+  expect(writes).toEqual([]);
+
+  await page.getByRole('button', { name: '保存生成偏好', exact: true }).click();
+  await expect(
+    page.getByText('生成偏好已保存（含 3 条禁用词）', { exact: true }).first()
+  ).toBeVisible();
+  expect(writes).toEqual([
+    {
+      project: 'a',
+      path: 'settings',
+      method: 'PUT',
+      body: expect.objectContaining({
+        contentSafetyScanEnabled: false,
+        contentSafetyCustomRules: [
+          { id: 'keep-word', pattern: '南塔代号', severity: 'high', enabled: false },
+          { id: expect.stringMatching(/\S/), pattern: '邻镇代号', severity: 'low', enabled: true },
+          {
+            id: expect.stringMatching(/\S/),
+            pattern: '高塔试读词',
+            severity: 'low',
+            enabled: true,
+          },
+        ],
+      }),
+    },
+  ]);
+
+  const readback = page.waitForResponse(
+    (response) => response.request().method() === 'GET' && response.url().endsWith('/a/settings')
+  );
+  await page.reload();
+  await readback;
+  await expect(patterns).toHaveCount(3);
+  await expect(patterns.nth(0)).toHaveValue('南塔代号');
+  await expect(patterns.nth(1)).toHaveValue('邻镇代号');
+  await expect(patterns.nth(2)).toHaveValue('高塔试读词');
+  await expect(scan).not.toBeChecked();
+  expect(writes).toHaveLength(1);
 });
