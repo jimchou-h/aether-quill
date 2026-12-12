@@ -5,6 +5,7 @@ import { presentErrorFromCaught, presentSuccess } from '../utils/pageFeedback';
 import { groupTaskPromptItems, TASK_PROMPT_GROUP_DEFINITIONS } from '../utils/taskPromptGroups';
 
 export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
+  let projectVisit = { id: '' };
   const items = ref<TaskPromptListItem[]>([]);
   const drafts = ref<Record<string, string>>({});
   const status = ref<'idle' | 'loading' | 'error'>('idle');
@@ -60,11 +61,26 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
     drafts.value = { ...drafts.value, [templateKey]: text };
   }
 
+  function selectProject(projectId: string) {
+    if (projectVisit.id === projectId) return;
+    projectVisit = { id: projectId };
+    items.value = [];
+    drafts.value = {};
+    status.value = 'idle';
+    savingKey.value = '';
+    publishingKey.value = '';
+    rollingBackKey.value = '';
+    clearMessages();
+  }
+
   async function loadList(projectId: string) {
+    selectProject(projectId);
+    const visit = projectVisit;
     status.value = 'loading';
     errorMessage.value = '';
     try {
       const list = await apiClient.taskPrompts.list(projectId);
+      if (visit !== projectVisit) return;
       items.value = list;
       const nextDrafts: Record<string, string> = {};
       for (const item of list) {
@@ -73,12 +89,15 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
       drafts.value = nextDrafts;
       status.value = 'idle';
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '加载任务 Prompt 失败');
       status.value = 'error';
     }
   }
 
   async function saveDraft(projectId: string, templateKey: string) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     savingKey.value = templateKey;
     errorMessage.value = '';
     message.value = '';
@@ -88,17 +107,21 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
         templateKey,
         draftFor(templateKey)
       );
+      if (visit !== projectVisit) return;
       items.value = items.value.map((item) => (item.templateKey === templateKey ? updated : item));
       setDraft(templateKey, updated.draftText);
       message.value = presentSuccess(`${updated.name} 草稿已保存`);
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '保存任务 Prompt 草稿失败');
     } finally {
-      savingKey.value = '';
+      if (visit === projectVisit) savingKey.value = '';
     }
   }
 
   async function publish(projectId: string, templateKey: string) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     publishingKey.value = templateKey;
     errorMessage.value = '';
     message.value = '';
@@ -107,7 +130,9 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
         await apiClient.taskPrompts.saveDraft(projectId, templateKey, draftFor(templateKey));
       }
       const result = await apiClient.taskPrompts.publish(projectId, templateKey);
+      if (visit !== projectVisit) return;
       const refreshed = await apiClient.taskPrompts.get(projectId, templateKey);
+      if (visit !== projectVisit) return;
       items.value = items.value.map((item) =>
         item.templateKey === templateKey ? refreshed : item
       );
@@ -116,19 +141,24 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
         `${refreshed.name} 已发布（v${result.version || refreshed.version}）`
       );
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '发布任务 Prompt 失败');
     } finally {
-      publishingKey.value = '';
+      if (visit === projectVisit) publishingKey.value = '';
     }
   }
 
   async function rollback(projectId: string, templateKey: string) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     rollingBackKey.value = templateKey;
     errorMessage.value = '';
     message.value = '';
     try {
       const result = await apiClient.taskPrompts.rollback(projectId, templateKey);
+      if (visit !== projectVisit) return;
       const refreshed = await apiClient.taskPrompts.get(projectId, templateKey);
+      if (visit !== projectVisit) return;
       items.value = items.value.map((item) =>
         item.templateKey === templateKey ? refreshed : item
       );
@@ -137,13 +167,15 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
         `${refreshed.name} 已回滚（v${result.version || refreshed.version}）`
       );
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '回滚任务 Prompt 失败');
     } finally {
-      rollingBackKey.value = '';
+      if (visit === projectVisit) rollingBackKey.value = '';
     }
   }
 
   async function restoreWarehouseDefault(projectId: string, templateKey: string) {
+    if (projectVisit.id !== projectId) return;
     const item = itemFor(templateKey);
     if (!item) {
       return;
@@ -176,6 +208,7 @@ export const useTaskPromptConfigStore = defineStore('taskPromptConfig', () => {
     canPublish,
     canRollback,
     setDraft,
+    selectProject,
     loadList,
     saveDraft,
     publish,

@@ -225,8 +225,15 @@ async function focusRule(ruleId: string, rule?: ReviewRulePayload) {
 }
 
 function handleReviewRulesFocus(event: Event) {
-  const detail = (event as CustomEvent<{ ruleId?: string; rule?: ReviewRulePayload }>).detail;
-  if (detail?.ruleId) {
+  const detail = (
+    event as CustomEvent<{
+      projectId: string;
+      ruleId?: string;
+      rule?: ReviewRulePayload;
+    }>
+  ).detail;
+  if (detail?.projectId !== props.projectId) return;
+  if (detail.ruleId) {
     void focusRule(detail.ruleId, detail.rule);
     return;
   }
