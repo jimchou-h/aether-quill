@@ -74,7 +74,11 @@ test('按场操作贯穿生成检查修复，下一场独立并保持选区外�
   });
   await page.goto(`/projects/${projectId}/chapters`);
   await page.getByRole('button', { name: '更多', exact: true }).click();
-  await page.getByRole('button', { name: '按场成稿' }).first().click();
+  const sceneAction = page.getByRole('button', { name: '按场成稿', exact: true });
+  const purpose = '划选一场生成成稿，保留选区外原文。';
+  await expect(page.getByText(purpose, { exact: true })).toBeVisible();
+  await expect(sceneAction).toHaveAccessibleDescription(purpose);
+  await sceneAction.click();
   const dialog = page.locator('.ant-modal').filter({ hasText: '冻结正文（划选范围）' });
   await dialog.getByRole('radio', { name: '按场创编', exact: true }).check();
   await expect(dialog.getByRole('button', { name: '生成创编方案', exact: true })).toBeVisible();
@@ -208,7 +212,10 @@ test('按场操作贯穿生成检查修复，下一场独立并保持选区外�
     [sceneStart, sceneEnd]
   );
   await dialog.getByRole('button', { name: '替换本场正文' }).click();
-  await page.getByRole('button', { name: '确认应用', exact: true }).click();
+  const confirmApply = page.getByRole('button', { name: '确认应用', exact: true });
+  await expect(confirmApply).toBeVisible();
+  expect(applications).toBe(0);
+  await confirmApply.click();
   await expect.poll(() => applied).toBeDefined();
   expect(applied!.draftText).toBe(prefix + scene + draft);
   expect(applied!.expectedChapterUpdatedAt).toBe(chapter.updatedAt);

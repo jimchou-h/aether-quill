@@ -55,6 +55,7 @@ test('刷新后查询对应章节的上次改写用量，不重新生成', async
     })
   );
   await page.route(`${base}/knowledge/chapters/*/optimize/draft`, async (route) => {
+    expect(route.request().postDataJSON().rewriteMode).toBe('direct');
     generations++;
     if (generations > 1) {
       await pendingDraft;
@@ -129,6 +130,21 @@ test('刷新后查询对应章节的上次改写用量，不重新生成', async
   const queryUsage = dialog.getByRole('button', { name: '查上次改写用量' });
   await expect(queryUsage).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: '生成优化方案', exact: true })).toBeVisible();
+  const modeChoices = dialog.getByRole('group', { name: '文笔优化模式' });
+  await expect(modeChoices.getByRole('button', { name: '方案改写', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  );
+  for (const [label, purpose] of [
+    ['方案改写', '先审方案，再按确认的方案改写整章。'],
+    ['直接改写', '按要求直接改写整章，支持连续生成或逐段核对。'],
+    ['自动循环', '反复检查并改写有缺口的段落，可随时停下。'],
+  ]) {
+    await expect(modeChoices.getByText(purpose, { exact: true })).toBeVisible();
+    await expect(
+      modeChoices.getByRole('button', { name: label, exact: true })
+    ).toHaveAccessibleDescription(purpose);
+  }
   await dialog.getByRole('button', { name: '自动循环', exact: true }).click();
   await expect(dialog.getByRole('button', { name: '开始自动循环', exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: '方案改写', exact: true }).click();

@@ -767,10 +767,15 @@ defineExpose({ clearEditing, getPendingEdit });
                   </button>
                   <button
                     class="dropdown-item"
+                    aria-labelledby="scene-workbench-action-label"
+                    aria-describedby="scene-workbench-action-purpose"
                     :disabled="isBusy(selectedChapter.chapterNo)"
                     @click="emit('sceneWorkbench', selectedChapter)"
                   >
-                    按场成稿
+                    <span id="scene-workbench-action-label">按场成稿</span>
+                    <span id="scene-workbench-action-purpose" class="dropdown-item-purpose">
+                      划选一场生成成稿，保留选区外原文。
+                    </span>
                   </button>
                   <button
                     class="dropdown-item"
@@ -1458,6 +1463,16 @@ defineExpose({ clearEditing, getPendingEdit });
   cursor: pointer;
   border-radius: 6px;
   white-space: nowrap;
+}
+
+.dropdown-item-purpose {
+  display: block;
+  max-width: 13rem;
+  margin-top: 2px;
+  color: var(--aq-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  white-space: normal;
 }
 
 .dropdown-item:hover:not(:disabled) {
