@@ -43,7 +43,6 @@ interface ServiceInternals {
   identityRelationsStore: Map<string, unknown[]>;
   lastActingUserIdByProject: Map<string, string>;
   reservedProjectRouteNames: Set<string>;
-  eventCardsService: { ensureProject: (projectId: string) => void };
   persistStateAndAwaitPgSync: (scope: PersistScope) => Promise<void>;
   persistState: () => void;
   indexChapterSummaryVector: (projectId: string, chapter: ChapterRecord) => Promise<void>;
@@ -109,7 +108,6 @@ function createHarness() {
   internals.identityRelationsStore = new Map();
   internals.lastActingUserIdByProject = new Map();
   internals.reservedProjectRouteNames = new Set(['new']);
-  internals.eventCardsService = { ensureProject: () => {} };
   internals.persistStateAndAwaitPgSync = async (scope) => {
     persistCalls.push(scope);
     if (flags.failPersist) {
@@ -385,7 +383,6 @@ test('旧 JSON 缺字段默认未锁定，已有标记恢复保留', () => {
     indexJobs: {},
     summarizeJobs: {},
     relationEvents: {},
-    eventCards: {},
     identityRelations: {},
   } as unknown as PersistedProjectState;
 

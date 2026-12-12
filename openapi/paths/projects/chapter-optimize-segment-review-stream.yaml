@@ -1,0 +1,32 @@
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema: { type: string }
+  - name: chapterNo
+    in: path
+    required: true
+    schema: { type: integer, minimum: 1 }
+post:
+  tags: [Projects]
+  summary: Stream one segment of a direct rewrite in review mode
+  description: >-
+    Supports start, continue and rewrite. Uses the same session, idempotency and
+    cancellation rules as the JSON endpoint. A disconnected preview can be
+    restored after completion. Only end carries a saved result.
+  security: [{ BearerAuth: [] }]
+  requestBody:
+    $ref: './chapter-optimize-segment-review.yaml#/post/requestBody'
+  responses:
+    '200':
+      description: >-
+        SSE data events. segment_start carries pendingOriginal, 1-based
+        segmentIndex, segmentTotal and operationId. stage carries draft or
+        continuity in stage. content carries the plain prose chunk in data. end
+        carries the saved session or single fallback in data. error carries a
+        message in data and optional status.
+      content:
+        text/event-stream:
+          schema: { type: string }
+    '401':
+      description: Authentication required

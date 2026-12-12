@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { apiClient, type ProjectWritingStats, type ProjectTokenUsage } from '../../services/api';
 import { presentErrorFromCaught } from '../../utils/pageFeedback';
+import ProjectTokenUsageDialog from './ProjectTokenUsageDialog.vue';
 
 const props = defineProps<{
   projectId: string;
@@ -13,33 +14,14 @@ const stats = ref<ProjectWritingStats | null>(null);
 const usage = ref<ProjectTokenUsage | null>(null);
 const usageError = ref('');
 const usageOpen = ref(false);
+const usageLoading = ref(false);
 
-type UsageOperation = ProjectTokenUsage['operations'][number];
-function operationSummary(operation: UsageOperation, phase?: string) {
-  const attempts = phase
-    ? operation.attempts.filter((attempt) => attempt.phase === phase)
-    : operation.attempts;
-  const input = attempts.filter((attempt) => attempt.usage?.inputTokens !== undefined);
-  const output = attempts.filter((attempt) => attempt.usage?.outputTokens !== undefined);
-  const total = [
-    ...input.map((attempt) => attempt.usage!.inputTokens!),
-    ...output.map((attempt) => attempt.usage!.outputTokens!),
-  ];
-  return {
-    count: attempts.length,
-    received: attempts.filter((attempt) => attempt.usage !== undefined).length,
-    tokens: total.length ? total.reduce((sum, value) => sum + value, 0) : undefined,
-  };
-}
-function operationLabel(type?: string) {
-  if (type === 'new-chapter') return '新章写作';
-  if (type === 'scene-draft') return '按场成稿';
-  if (type === 'post-processing') return '独立后处理';
-  return type || '类型未知';
-}
-function phases(operation: UsageOperation) {
-  return [...new Set(operation.attempts.map((attempt) => attempt.phase))];
-}
+const usageValue = computed(() => {
+  if (!usage.value) return usageLoading.value ? '加载中' : '不可用';
+  const { attempts, input, output } = usage.value.total;
+  if (attempts > 0 && input.tokens === undefined && output.tokens === undefined) return '未知';
+  return ((input.tokens ?? 0) + (output.tokens ?? 0)).toLocaleString();
+});
 
 let statsRead = 0;
 let usageRead = 0;
@@ -47,15 +29,19 @@ let mounted = true;
 async function loadUsage(page = 1, cutoff?: string) {
   const read = ++usageRead;
   const project = props.projectId;
+  const isCurrent = () => mounted && read === usageRead && project === props.projectId;
   usageError.value = '';
+  usageLoading.value = true;
   try {
     const result = await apiClient.getProjectTokenUsage(project, page, cutoff);
-    if (mounted && read === usageRead && project === props.projectId) usage.value = result;
+    if (isCurrent()) usage.value = result;
   } catch {
-    if (mounted && read === usageRead && project === props.projectId) {
+    if (isCurrent()) {
       usageError.value = '用量暂不可用，请重试';
       usage.value = null;
     }
+  } finally {
+    if (isCurrent()) usageLoading.value = false;
   }
 }
 async function loadStats() {
@@ -75,10 +61,19 @@ async function loadStats() {
     if (mounted && read === statsRead && project === props.projectId) loading.value = false;
   }
 }
-function toggleUsage() {
-  usageOpen.value = !usageOpen.value;
-  if (!usageOpen.value) usageRead++;
-  else if (!usage.value && !usageError.value) void loadUsage();
+function openUsage() {
+  usageOpen.value = true;
+  if (!usage.value && !usageError.value && !usageLoading.value) void loadUsage();
+}
+
+function closeUsage() {
+  usageOpen.value = false;
+  usageLoading.value = false;
+  usageRead++;
+}
+
+function changeUsagePage(page: number) {
+  if (usage.value) void loadUsage(page, usage.value.cutoff);
 }
 watch(
   () => props.projectId,
@@ -105,7 +100,7 @@ onBeforeUnmount(() => {
   <section class="panel">
     <div class="panel-header">
       <h3 class="panel-title">写作统计</h3>
-      <button class="secondary-button" type="button" :disabled="loading" @click="loadStats">
+      <button class="aq-btn aq-btn-secondary" type="button" :disabled="loading" @click="loadStats">
         {{ loading ? '刷新中...' : '刷新' }}
       </button>
     </div>
@@ -119,21 +114,15 @@ onBeforeUnmount(() => {
           <span class="stat-label">项目总字数</span>
           <strong class="stat-value">{{ stats.totalCharCount.toLocaleString() }}</strong>
         </div>
-        <button class="stat-card" type="button" @click="toggleUsage">
-          <span class="stat-label">AI 消耗 Token</span>
-          <strong class="stat-value">{{
-            !usage
-              ? '不可用'
-              : usage.total.attempts &&
-                  usage.total.input.tokens === undefined &&
-                  usage.total.output.tokens === undefined
-                ? '未知'
-                : (
-                    (usage.total.input.tokens ?? 0) + (usage.total.output.tokens ?? 0)
-                  ).toLocaleString()
-          }}</strong>
-          <span>查看明细</span>
-        </button>
+        <div class="stat-card stat-card-usage">
+          <div class="stat-heading">
+            <span class="stat-label">AI 消耗 Token</span>
+            <button class="usage-link" type="button" aria-haspopup="dialog" @click="openUsage">
+              查看明细
+            </button>
+          </div>
+          <strong class="stat-value">{{ usageValue }}</strong>
+        </div>
         <div class="stat-card">
           <span class="stat-label">生成次数</span>
           <strong class="stat-value">{{ stats.generationTotal }}</strong>
@@ -146,80 +135,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <section v-if="usageOpen" aria-label="Token 用量明细">
-        <p v-if="usageError">
-          {{ usageError }} <button type="button" @click="loadUsage()">重试</button>
-        </p>
-        <template v-else-if="usage">
-          <p>
-            采集起点：{{ usage.capturedSince }}；仅包含已接入的文本模型操作，可核实的切点前 trace
-            以未归类历史用量列示；其他历史和未接入调用不在此范围。
-          </p>
-          <p>
-            请求 {{ usage.total.attempts }} 次；输入回执 {{ usage.total.input.covered }} /
-            {{ usage.total.attempts }}，输出回执 {{ usage.total.output.covered }} /
-            {{ usage.total.attempts }}
-          </p>
-          <p v-if="!usage.operations.length">暂无用量记录。</p>
-          <details v-for="operation in usage.operations" :key="operation.operationId">
-            <summary>
-              {{ operation.history ? '时间未知' : operation.createdAt }} ·
-              {{
-                operation.history
-                  ? '未归类历史用量'
-                  : operationLabel(operation.attempts[0]?.operationType)
-              }}
-              ·
-              {{
-                operation.attempts[0]?.chapterNo
-                  ? `第 ${operation.attempts[0].chapterNo} 章`
-                  : '章节未知'
-              }}
-              · {{ operation.history ? '调用数未知' : `${operation.attempts.length} 次调用` }}
-            </summary>
-            <p v-if="!operation.history">
-              已知 Token {{ operationSummary(operation).tokens ?? '未知' }} · 回执
-              {{ operationSummary(operation).received }} / {{ operationSummary(operation).count }}
-            </p>
-            <p v-for="phase in phases(operation)" :key="phase">
-              {{ phase }}：已知 Token {{ operationSummary(operation, phase).tokens ?? '未知' }} ·
-              回执 {{ operationSummary(operation, phase).received }} /
-              {{ operationSummary(operation, phase).count }}
-            </p>
-            <p v-if="operation.history">
-              已知输入 {{ operation.history.input }} · 输出
-              {{ operation.history.output }}；章节、阶段及调用数未知。
-            </p>
-            <ul>
-              <li v-for="attempt in operation.attempts" :key="attempt.attemptId">
-                {{ attempt.phase }} · {{ attempt.segmentNo ? `第 ${attempt.segmentNo} 段 · ` : ''
-                }}{{ attempt.model }} · {{ attempt.status || '进行中' }} · 输入
-                {{ attempt.usage?.inputTokens ?? '未知' }} · 输出
-                {{ attempt.usage?.outputTokens ?? '未知' }} · 缓存
-                {{ attempt.usage?.cacheTokens ?? '未知' }}
-              </li>
-              <li v-for="event in operation.events" :key="event.eventId">
-                {{ event.phase }} · 复用 · 无模型调用
-              </li>
-            </ul>
-          </details>
-          <button
-            type="button"
-            :disabled="usage.page <= 1"
-            @click="loadUsage(usage.page - 1, usage.cutoff)"
-          >
-            上一页
-          </button>
-          <span> {{ usage.page }} / {{ Math.max(usage.pages, 1) }} </span>
-          <button
-            type="button"
-            :disabled="usage.page >= usage.pages"
-            @click="loadUsage(usage.page + 1, usage.cutoff)"
-          >
-            下一页
-          </button>
-        </template>
-      </section>
+      <ProjectTokenUsageDialog
+        :open="usageOpen"
+        :usage="usage"
+        :loading="usageLoading"
+        :error="usageError"
+        @close="closeUsage"
+        @refresh="loadUsage()"
+        @page="changeUsagePage"
+      />
 
       <div v-if="stats.chapterCharCounts.length > 0" class="chapter-stats">
         <h4 class="sub-title">各章字数</h4>
@@ -237,11 +161,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .panel {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius);
   padding: 1rem;
   margin-bottom: 1rem;
-  background: #fff;
+  background: var(--aq-surface);
 }
 
 .panel-header {
@@ -258,38 +182,72 @@ onBeforeUnmount(() => {
 .sub-title {
   margin: 0 0 0.5rem;
   font-size: 0.9rem;
-  color: #374151;
+  color: var(--aq-text);
 }
 
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
   gap: 0.75rem;
   margin-bottom: 1rem;
 }
 
 .stat-card {
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
   padding: 0.75rem;
-  background: #f9fafb;
+  background: var(--aq-surface-muted);
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  overflow-wrap: anywhere;
+}
+
+.stat-card-usage {
+  border-color: var(--aq-border-strong);
+  background: var(--aq-primary-soft);
 }
 
 .stat-label {
   font-size: 0.82rem;
-  color: #6b7280;
+  line-height: 1.25rem;
+  color: var(--aq-text-secondary);
+}
+
+.stat-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+}
+
+.usage-link {
+  margin: -0.125rem -0.25rem;
+  padding: 0.25rem;
+  min-height: 24px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--aq-primary-hover);
+  font: inherit;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.usage-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }
 
 .stat-value {
   font-size: 1.15rem;
-  color: #111827;
+  font-variant-numeric: tabular-nums;
+  color: var(--aq-text);
 }
 
 .chapter-stats {
-  border-top: 1px solid #e5e7eb;
+  border-top: 1px solid var(--aq-border);
   padding-top: 0.75rem;
 }
 
@@ -308,15 +266,15 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   font-size: 0.88rem;
-  color: #4b5563;
+  color: var(--aq-text-secondary);
   padding: 0.35rem 0.5rem;
-  border-radius: 6px;
-  background: #f9fafb;
+  border-radius: var(--aq-radius-xs);
+  background: var(--aq-surface-muted);
 }
 
 .empty-hint {
   margin: 0;
-  color: #9ca3af;
+  color: var(--aq-text-secondary);
   font-size: 0.88rem;
 }
 
@@ -326,21 +284,6 @@ onBeforeUnmount(() => {
 }
 
 .message-error {
-  color: #b42318;
-}
-
-.secondary-button {
-  border: 1px solid #d1d5db;
-  background: #fff;
-  color: #374151;
-  border-radius: 6px;
-  padding: 0.4rem 0.75rem;
-  cursor: pointer;
-  font-size: 0.85rem;
-}
-
-.secondary-button:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
+  color: var(--aq-danger);
 }
 </style>

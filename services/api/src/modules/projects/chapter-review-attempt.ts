@@ -47,22 +47,23 @@ export async function runReviewAttempt<
     },
   });
   if (!claimed) throw new ConflictException('会话已变更');
-  let checkpoint: C;
+  let result: ReviewSessionRecord<S, C> | null;
   try {
-    checkpoint = await generate(claimed);
+    const checkpoint = await generate(claimed);
+    result = await repository.save(key, claimed.revision, {
+      status: 'waiting',
+      checkpoint: {
+        ...checkpoint,
+        attemptId,
+        activeRevision: revision,
+        attemptFingerprint: fingerprint,
+      },
+    });
   } catch (error) {
-    await repository.save(key, claimed.revision, { status: 'failed' });
+    // Keep the prepared checkpoint if either generation or its final write fails.
+    await repository.save(key, claimed.revision, { status: 'failed' }).catch(() => undefined);
     throw error;
   }
-  const result = await repository.save(key, claimed.revision, {
-    status: 'waiting',
-    checkpoint: {
-      ...checkpoint,
-      attemptId,
-      activeRevision: revision,
-      attemptFingerprint: fingerprint,
-    },
-  });
   if (!result) throw new ConflictException('会话已变更，迟到结果已丢弃');
   return result;
 }

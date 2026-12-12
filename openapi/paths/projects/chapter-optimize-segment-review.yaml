@@ -25,6 +25,11 @@ get:
                     type: object
                     nullable: true
                     properties:
+                      pendingOriginal:
+                        type: string
+                        description: Exact original text from the saved split at the current pending index. Omitted when there is no pending segment.
+                      chapterOriginal: { type: string, description: Original chapter snapshot for a complete review. }
+                      completedDraft: { type: string, description: Merged confirmed segments for a complete review. }
                       timelineOptions:
                         type: array
                         items:
@@ -36,7 +41,7 @@ get:
 post:
   tags: [Projects]
   summary: Start or advance a segmented direct rewrite
-  description: Each request generates at most one segment; existing continuous draft SSE is unchanged.
+  description: Each generation request generates at most one segment. Use cancel-start with the original start request ID while preparation or the first segment is pending. Established sessions use cancel with their session ID and revision.
   security: [{ BearerAuth: [] }]
   requestBody:
     required: true
@@ -46,12 +51,18 @@ post:
           type: object
           required: [action]
           properties:
-            action: { type: string, enum: [start, continue, rewrite, cancel, apply, retry] }
+            action: { type: string, enum: [start, continue, rewrite, cancel, cancel-start, apply, retry] }
             revision: { type: integer, minimum: 0 }
             clientRequestId: { type: string, minLength: 1 }
+            startRequestId:
+              type: string
+              minLength: 1
+              description: Required for cancel-start. The clientRequestId of the exact start request to cancel, scoped to the authenticated author and chapter. No session ID or revision is required.
             instruction: { type: string }
             sessionId: { type: string }
-            text: { type: string }
+            text:
+              type: string
+              description: Current segment text for continue. Optional final edited chapter text for apply after all segments are confirmed.
             expectedIndex: { type: integer, minimum: 0 }
             stateUnknown: { type: boolean }
             appearingCharacters: { type: array, items: { type: string } }
@@ -69,7 +80,7 @@ post:
                   timeline: { type: string }
   responses:
     '200':
-      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies. An applied result may include postprocessWarning when chapter persistence succeeded but a later operation failed.
+      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments. Cancel-start returns the cancelled state and invalidates any late start result. Single is true when the original single-segment flow applies. An applied result may include postprocessWarning when chapter persistence succeeded but a later operation failed.
       content:
         application/json:
           schema:
@@ -80,6 +91,11 @@ post:
                   data:
                     type: object
                     properties:
+                      pendingOriginal:
+                        type: string
+                        description: Exact original text from the saved split at the current pending index. Omitted when there is no pending segment.
+                      chapterOriginal: { type: string, description: Original chapter snapshot for a complete review. }
+                      completedDraft: { type: string, description: Merged confirmed segments for a complete review. }
                       postprocessWarning: { type: string }
     '400':
       description: Invalid request or chapter does not require segmentation

@@ -19,7 +19,6 @@ interface ServiceInternals {
   relationEventsStore: Map<string, unknown>;
   identityRelationsStore: Map<string, unknown>;
   reservedProjectRouteNames: Set<string>;
-  eventCardsService: { ensureProject: (projectId: string) => void };
   persistStateAndAwaitPgSync: (scope: unknown) => Promise<void>;
   indexChapterSummaryVector: (projectId: string, chapter: ChapterRecord) => Promise<void>;
 }
@@ -37,7 +36,6 @@ function makeService(chapters: ChapterRecord[]) {
   internals.relationEventsStore = new Map();
   internals.identityRelationsStore = new Map();
   internals.reservedProjectRouteNames = new Set();
-  internals.eventCardsService = { ensureProject: () => {} };
   internals.persistStateAndAwaitPgSync = async () => {};
   internals.indexChapterSummaryVector = async () => {};
   return { service, chapters };

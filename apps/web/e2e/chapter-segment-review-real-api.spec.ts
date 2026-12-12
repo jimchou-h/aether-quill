@@ -105,6 +105,18 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
   };
   const post = async (data: Record<string, unknown>) =>
     fixture.api.post(endpoint, { data: { clientRequestId: randomUUID(), ...data } });
+  const stream = async (data: Record<string, unknown>) =>
+    fixture.api.post(`${endpoint}/stream`, { data: { clientRequestId: randomUUID(), ...data } });
+  const streamSession = async (response: Awaited<ReturnType<typeof stream>>): Promise<Session> => {
+    expect(response.ok()).toBeTruthy();
+    const events = (await response.text())
+      .split('\n')
+      .filter((line) => line.startsWith('data: '))
+      .map((line) => JSON.parse(line.slice(6)) as { event: string; data?: Session });
+    const end = events.find((event) => event.event === 'end');
+    expect(end?.data).toBeTruthy();
+    return end!.data!;
+  };
   try {
     const source = Array.from(
       { length: 12 },
@@ -126,10 +138,11 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       .click();
     const dialog = page.locator('.ant-modal').filter({ hasText: /文笔优化/ });
     await dialog.getByRole('button', { name: '直接改写', exact: true }).click();
-    await dialog.getByLabel('生成方式').selectOption('review');
+    await dialog.getByRole('radio', { name: '逐段确认', exact: true }).check();
     await dialog.getByLabel('文笔优化要求').fill('保持情节并收紧节奏');
-    await dialog.getByRole('button', { name: '直接生成正文' }).click();
-    await expect(dialog.locator('textarea').last()).toHaveValue(/作者可核对/);
+    await dialog.getByRole('button', { name: '开始逐段确认' }).click();
+    await expect(dialog.getByRole('textbox', { name: '优化正文（可编辑）' })).toHaveValue(/作者可核对/);
+    await expect(dialog.locator('.original-text')).toContainText('第1段。');
     const firstResponse = await fixture.api.get(endpoint);
     expect(firstResponse.ok(), `恢复接口应返回成功，实际 HTTP ${firstResponse.status()}`).toBe(
       true
@@ -143,7 +156,8 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       .getByRole('button', { name: /章节优化|文笔优化/ })
       .first()
       .click();
-    await expect(dialog.locator('textarea').last()).toHaveValue(/作者可核对/);
+    await expect(dialog.getByRole('textbox', { name: '优化正文（可编辑）' })).toHaveValue(/作者可核对/);
+    await expect(dialog.locator('.original-text')).toContainText('第1段。');
     const apiRoot = path.resolve(import.meta.dirname, '../../../services/api');
     const apiPort = Number(new URL(api2).port);
     if (!Number.isInteger(apiPort) || apiPort < 1 || new URL(api2).hostname !== '127.0.0.1')
@@ -182,7 +196,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
     expect(restored.pending).toBe(first.pending);
     expect(calls.filter((c) => c === 'chapter.optimize.direct-draft')).toHaveLength(1);
     hangNext = true;
-    const pending = post({
+    const pending = stream({
       action: 'continue',
       sessionId: restored.id,
       revision: restored.revision,
@@ -207,11 +221,10 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
     expect(after?.status === 'cancelled' || after === null).toBeTruthy();
     expect(calls.filter((c) => c === 'chapter.optimize.plot-context')).toHaveLength(1);
     // A separate run completes before a concurrent chapter edit. The apply must not overwrite it.
-    const start = await post({ action: 'start', instruction: '保持情节' });
-    expect(start.ok()).toBeTruthy();
-    let current = unwrap<Session>(await start.json());
+    const start = await stream({ action: 'start', instruction: '保持情节' });
+    let current = await streamSession(start);
     while (current.status !== 'complete') {
-      const next = await post({
+      const next = await stream({
         action: 'continue',
         sessionId: current.id,
         revision: current.revision,
@@ -220,8 +233,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
         changes: [],
         stateUnknown: !current.stateKnown,
       });
-      expect(next.ok()).toBeTruthy();
-      current = unwrap<Session>(await next.json());
+      current = await streamSession(next);
     }
     await seedChapter(fixture, `${source}\n\n另一窗口的新正文`);
     const before = await readChapter(fixture);
@@ -229,6 +241,7 @@ test('真实 API 恢复逐段、取消在途并拒绝原章冲突', async ({ pag
       action: 'apply',
       sessionId: current.id,
       revision: current.revision,
+      text: current.confirmed.join('\n\n'),
     });
     expect(conflict.status()).toBe(409);
     expect((await readChapter(fixture)).content).toBe(before.content);

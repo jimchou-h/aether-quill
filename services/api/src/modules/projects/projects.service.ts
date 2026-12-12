@@ -27,7 +27,9 @@ import {
   type SegmentReviewSession,
 } from './chapter-segment-review';
 import {
+  REVIEW_CANCELLED_BEFORE_START,
   createReviewSessionRepository,
+  type ReviewKey,
   type ReviewSessionRepository,
   type ReviewSessionRecord,
 } from './chapter-review-session.repository';
@@ -87,8 +89,6 @@ import {
   resolveChapterSummaryOnOptimizeApply,
   type ChapterSummarySource,
 } from './chapter-summary.util';
-import { EventCardsService } from './event-cards.service';
-import { isEventCardKind, isEventCardStatus } from './event-card.util';
 import {
   isRetryableChapterSummaryIndexError,
   resolveChapterSummaryIndexDelayMs,
@@ -172,6 +172,9 @@ import { previewChapterImport, parseNovelContent } from './chapter-import.util';
 import {
   ContinuityStateStore,
   ContinuityStateStreamFilter,
+  CONTINUITY_STATE_FIELD_LABELS,
+  recoverContinuityStateTail,
+  repairMissingContinuityTimelines,
   validateContinuityStateTail,
   type ContinuityStateChange,
   type ContinuityStateSnapshot,
@@ -275,6 +278,7 @@ import {
 } from './write-chapter.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { usePostgresPersistence } from '../../persistence/use-postgres';
+import { removeLegacyEventCardsFromJson } from '../../persistence/remove-legacy-event-cards';
 import { createAsyncSerialQueue } from '../../persistence/async-serial-queue';
 import {
   loadWorkspaceFromPostgres,
@@ -382,13 +386,6 @@ export interface ProjectSettings {
   updatePersonaOnSave: boolean;
   /** 保存章节时自动生成关系事件 */
   generateRelationEventsOnSave: boolean;
-  /**
-   * 事件卡跨章记忆注入开关（默认 false）。
-   * 关闭时文笔优化/续写行为与现网一致，仅不注入【跨章记忆】。
-   */
-  eventCardMemoryEnabled: boolean;
-  /** 保存/应用改写后自动抽取事件卡（建议与 eventCardMemoryEnabled 同开） */
-  generateEventCardsOnSave: boolean;
   /** 保存章节时自动解析结构化信息（matchingText） */
   parseStructuredInfoOnSave: boolean;
   /** 章节优化方案分段字数；0 表示不按字数分段 */
@@ -616,7 +613,6 @@ type RestoredWorkspace = {
   indexJobs: Record<string, IndexJobRecord[]>;
   summarizeJobs: Record<string, SummaryJobRecord[]>;
   relationEvents: Record<string, RelationEventRecord[]>;
-  eventCards: Record<string, import('./event-card.util').EventCardRecord[]>;
   identityRelations: Record<string, PersonaIdentityRelationRecord[]>;
 };
 
@@ -686,6 +682,17 @@ function resolveSceneOperationId(value?: string): string {
   return value.toLowerCase();
 }
 
+export interface SegmentReviewCallbacks {
+  onSegmentStart: (info: {
+    pendingOriginal: string;
+    segmentIndex: number;
+    segmentTotal: number;
+    operationId: string;
+  }) => void;
+  onContent: (text: string) => void;
+  onStage?: (stage: 'draft' | 'continuity') => void;
+}
+
 interface SegmentReviewSnapshot {
   projectId: string;
   normalizedChapterNo: number;
@@ -711,6 +718,7 @@ interface PersistedSegmentReviewCheckpoint {
   attemptId?: string;
   activeRevision?: number;
   attemptFingerprint?: string;
+  applyFingerprint?: string;
   activeKind?: string;
   cancelId?: string;
   cancelRevision?: number;
@@ -735,6 +743,7 @@ export class ProjectsService implements OnModuleInit {
     }
   >;
   private reviewRepository?: ReviewSessionRepository<null, PersistedSegmentReviewCheckpoint>;
+  private segmentReviewControllers?: Map<string, AbortController>;
 
   private getReviewRepository() {
     return (this.reviewRepository ??= createReviewSessionRepository<
@@ -745,23 +754,68 @@ export class ProjectsService implements OnModuleInit {
 
   private reviewView(record: ReviewSessionRecord<null, PersistedSegmentReviewCheckpoint>) {
     const session = record.checkpoint.session;
+    const pendingOriginal =
+      session?.pending && Array.isArray(session.segments) && Array.isArray(session.confirmed)
+        ? session.segments[session.confirmed.length]
+        : undefined;
+    let status = record.status;
+    if (status === REVIEW_CANCELLED_BEFORE_START) status = 'cancelled';
+    else if (status === 'waiting' && session && !session.pending) status = 'complete';
     return {
       id: record.id,
       revision: record.revision,
-      status:
-        record.status === 'waiting' && session && !session.pending ? 'complete' : record.status,
+      status,
       baseUpdatedAt: record.baseUpdatedAt,
       operationId: record.checkpoint.snapshot?.traceId ?? record.operationId,
       confirmed: session?.confirmed ?? [],
       pending: session?.pending ?? '',
+      ...(typeof pendingOriginal === 'string' && pendingOriginal ? { pendingOriginal } : {}),
       changes: session?.changes ?? [],
       stateKnown: session?.stateKnown ?? false,
       inheritedState: session?.inheritedState ?? '',
       timelineOptions: session?.timelineOptions ?? [],
       segmentTotal: session?.segmentTotal ?? 0,
+      ...(status === 'complete' && session
+        ? {
+            chapterOriginal: record.checkpoint.snapshot?.chapterRef?.content,
+            completedDraft: mergeSegmentDraftTexts(session.confirmed),
+          }
+        : {}),
       canRetry:
         record.status === 'failed' && record.checkpoint.activeKind !== 'apply' && Boolean(session),
     };
+  }
+
+  private segmentReviewStartKey(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    startRequestId: string
+  ): ReviewKey {
+    const id = createHash('sha256')
+      .update(JSON.stringify([projectId, chapterNo, userId, startRequestId]))
+      .digest('hex');
+    return { id, projectId, chapterNo, userId };
+  }
+
+  private async generateSegmentReviewCheckpoint(
+    record: ReviewSessionRecord<null, PersistedSegmentReviewCheckpoint>,
+    generate: (signal: AbortSignal) => Promise<PersistedSegmentReviewCheckpoint>
+  ) {
+    const { id, projectId, chapterNo, userId } = record;
+    const controller = new AbortController();
+    const controllers = (this.segmentReviewControllers ??= new Map());
+    controllers.set(id, controller);
+    try {
+      // A cancel can commit after the generation claim but before this process registers its signal.
+      const current = await this.getReviewRepository().get({ id, projectId, chapterNo, userId });
+      if (!current || current.revision !== record.revision || current.status !== 'generating')
+        throw new ConflictException('会话已变更');
+      controller.signal.throwIfAborted();
+      return await generate(controller.signal);
+    } finally {
+      if (controllers.get(id) === controller) controllers.delete(id);
+    }
   }
 
   async startSegmentReview(
@@ -771,7 +825,8 @@ export class ProjectsService implements OnModuleInit {
     userId: string,
     appearingCharacters?: string[],
     selectedEventIds?: string[],
-    clientRequestId?: string
+    clientRequestId?: string,
+    callbacks?: SegmentReviewCallbacks
   ) {
     if (!clientRequestId)
       return this.startSegmentReviewInMemory(
@@ -789,16 +844,15 @@ export class ProjectsService implements OnModuleInit {
       .get(projectId)
       ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
+    const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
     const execution = resolveOptimizeDraftExecution({
       rewriteMode: 'direct',
-      strategy: resolveChapterOptimizeLengthStrategy(
-        chapter.content.length,
-        this.resolveChapterOptimizeConfig(projectId)
-      ),
+      strategy: resolveChapterOptimizeLengthStrategy(chapter.content.length, optimizeConfig),
     });
     if (
       execution.optimizationMode !== 'segmented' ||
-      splitIntoSegments(chapter.content, '', execution.segmentTotal).length < 2
+      splitIntoSegments(chapter.content, '', execution.segmentTotal, optimizeConfig.segmentCharSize)
+        .length < 2
     )
       return { single: true as const };
     const requestHash = createHash('sha256')
@@ -812,13 +866,11 @@ export class ProjectsService implements OnModuleInit {
         })
       )
       .digest('hex');
-    const id = createHash('sha256')
-      .update(JSON.stringify([projectId, normalizedChapterNo, userId, clientRequestId]))
-      .digest('hex');
-    const key = { id, projectId, chapterNo: normalizedChapterNo, userId };
+    const key = this.segmentReviewStartKey(projectId, normalizedChapterNo, userId, clientRequestId);
     const repository = this.getReviewRepository();
     let record = await repository.get(key);
     if (record) {
+      if (record.status === REVIEW_CANCELLED_BEFORE_START) return this.reviewView(record);
       if (record.checkpoint.requestHash !== requestHash)
         throw new ConflictException('操作标识已用于其他请求');
       if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
@@ -842,6 +894,7 @@ export class ProjectsService implements OnModuleInit {
       }
     } catch (error) {
       const existing = await repository.get(key);
+      if (existing?.status === REVIEW_CANCELLED_BEFORE_START) return this.reviewView(existing);
       if (!existing || existing.checkpoint.requestHash !== requestHash) throw error;
       return this.reviewView(existing);
     }
@@ -850,25 +903,28 @@ export class ProjectsService implements OnModuleInit {
       key,
       record.revision,
       clientRequestId,
-      async () => {
-        const view = await this.startSegmentReviewInMemory(
-          projectId,
-          chapterNo,
-          instruction,
-          userId,
-          appearingCharacters,
-          selectedEventIds,
-          id
-        );
-        if ('single' in view) throw new BadRequestException('章节分段已变化');
-        const runtime = this.segmentReviews!.get(id)!;
-        return {
-          requestHash,
-          snapshot: runtime.snapshot,
-          runtime: runtime.runtime(),
-          session: runtime.review.snapshot(id),
-        };
-      },
+      (claimed) =>
+        this.generateSegmentReviewCheckpoint(claimed, async (signal) => {
+          const view = await this.startSegmentReviewInMemory(
+            projectId,
+            chapterNo,
+            instruction,
+            userId,
+            appearingCharacters,
+            selectedEventIds,
+            key.id,
+            signal,
+            callbacks
+          );
+          if ('single' in view) throw new BadRequestException('章节分段已变化');
+          const runtime = this.segmentReviews!.get(key.id)!;
+          return {
+            requestHash,
+            snapshot: runtime.snapshot,
+            runtime: runtime.runtime(),
+            session: runtime.review.snapshot(key.id),
+          };
+        }),
       requestHash
     );
     return this.reviewView(result);
@@ -881,7 +937,9 @@ export class ProjectsService implements OnModuleInit {
     userId: string,
     appearingCharacters?: string[],
     selectedEventIds?: string[],
-    sessionId?: string
+    sessionId?: string,
+    signal?: AbortSignal,
+    callbacks?: SegmentReviewCallbacks
   ): Promise<SegmentReviewView | { single: true }> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
@@ -900,8 +958,10 @@ export class ProjectsService implements OnModuleInit {
       personas,
       knowledge,
       events,
-      userId
+      userId,
+      signal
     );
+    signal?.throwIfAborted();
     const relationEventRefs = events.map(
       (event): ChapterOptimizeUsedRelationEvent => ({
         id: event.id,
@@ -912,13 +972,16 @@ export class ProjectsService implements OnModuleInit {
         chapterNo: event.chapterNo,
       })
     );
-    const strategy = resolveChapterOptimizeLengthStrategy(
-      chapter.content.length,
-      this.resolveChapterOptimizeConfig(projectId)
-    );
+    const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
+    const strategy = resolveChapterOptimizeLengthStrategy(chapter.content.length, optimizeConfig);
     const execution = resolveOptimizeDraftExecution({ rewriteMode: 'direct', strategy });
     if (execution.optimizationMode !== 'segmented') return { single: true };
-    const segments = splitIntoSegments(chapter.content, '', execution.segmentTotal);
+    const segments = splitIntoSegments(
+      chapter.content,
+      '',
+      execution.segmentTotal,
+      optimizeConfig.segmentCharSize
+    );
     if (segments.length < 2) return { single: true };
     const chapterRef = {
       chapterNo: chapter.chapterNo,
@@ -930,6 +993,12 @@ export class ProjectsService implements OnModuleInit {
       (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160);
     const traceId = makeOptimizationId('draft');
     const operationId = this.registerAuthorOperation(projectId, traceId);
+    callbacks?.onSegmentStart({
+      pendingOriginal: segments[0]!.originalText,
+      segmentIndex: 1,
+      segmentTotal: segments.length,
+      operationId: traceId,
+    });
     const plot = await this.preparePlotContext({
       projectId,
       chapter: chapterRef,
@@ -937,6 +1006,7 @@ export class ProjectsService implements OnModuleInit {
       traceId,
       operationId,
       chapterSummaryForRetrieval,
+      signal,
     });
     if (!plot.ok) throw new BadGatewayException('情节梳理失败');
     const writingStyleGuide = buildFrozenWritingStyleGuide(
@@ -957,12 +1027,19 @@ export class ProjectsService implements OnModuleInit {
       chapterSummaryForRetrieval,
       writingStyleGuide,
     };
-    const runtime = this.createSegmentReviewRunner(snapshot, { states: [], tails: [] });
+    const runtime = this.createSegmentReviewRunner(
+      snapshot,
+      { states: [], tails: [] },
+      signal,
+      callbacks,
+      true
+    );
     const review = runtime.review;
     const view = await review.start(
       segments.map((segment) => segment.originalText),
       sessionId
     );
+    signal?.throwIfAborted();
     (this.segmentReviews ??= new Map()).set(view.id, {
       projectId,
       chapterNo: normalizedChapterNo,
@@ -976,7 +1053,10 @@ export class ProjectsService implements OnModuleInit {
 
   private createSegmentReviewRunner(
     snapshot: SegmentReviewSnapshot,
-    checkpoint: SegmentReviewRuntimeCheckpoint
+    checkpoint: SegmentReviewRuntimeCheckpoint,
+    signal?: AbortSignal,
+    callbacks?: SegmentReviewCallbacks,
+    startAlreadyEmitted = false
   ) {
     const {
       projectId,
@@ -1003,6 +1083,7 @@ export class ProjectsService implements OnModuleInit {
     }> = checkpoint.tails.map((tail) => ({ ...tail, allowed: new Set(tail.allowed) }));
     const review = new ChapterSegmentReview(
       async ({ previousDraft, previousChanges, previousStateUnknown, index }) => {
+        signal?.throwIfAborted();
         const candidateState = index > 0 ? states[index - 1]!.clone() : new ContinuityStateStore();
         const lastTail = tails[index - 1];
         if (previousDraft && lastTail) {
@@ -1033,6 +1114,13 @@ export class ProjectsService implements OnModuleInit {
           );
         }
         const segment = segments[index]!;
+        if (!startAlreadyEmitted)
+          callbacks?.onSegmentStart({
+            pendingOriginal: segment.originalText,
+            segmentIndex: index + 1,
+            segmentTotal: segments.length,
+            operationId: snapshot.traceId,
+          });
         const plotSegment = plot.segments.find((item) => item.segmentIndex === index + 1);
         const boundaries = plotSegment?.continuityBoundaries ?? [];
         const scope = candidateState.beginSegment(
@@ -1086,12 +1174,15 @@ export class ProjectsService implements OnModuleInit {
                 `锚点「${item.anchor}」之前使用 timeline=${item.beforeTimeline}，之后使用 timeline=${item.afterTimeline}。`
             ),
           ].join('\n'),
+          continuityExampleTimeline: scope.boundaryScopes.length ? scope.endTimeline : undefined,
           totalSegments: segments.length,
         });
         const systemPromptOverride = `${this.taskPromptsService?.resolveTaskSystemPrompt(projectId, CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY) || CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT}\n\n${DIRECT_REWRITE_CONTINUITY_SYSTEM_SUFFIX}`;
+        callbacks?.onStage?.('draft');
         const result = await this.generateOptimizeDraftSegment({
           projectId,
           operationId,
+          signal,
           prompt,
           chapterNo: normalizedChapterNo,
           chapterTitle: chapterRef.title,
@@ -1108,12 +1199,14 @@ export class ProjectsService implements OnModuleInit {
             'direct'
           ),
           appearingCharacters,
-          streamToClient: false,
+          streamToClient: Boolean(callbacks),
+          onContent: callbacks?.onContent,
           templateKey: CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY,
           continuityStateMode: true,
           systemPromptOverride,
           writingStyleGuide,
         });
+        signal?.throwIfAborted();
         if (!result.ok) throw new BadGatewayException(result.errorMessage || '分段正文生成失败');
         states[index] = candidateState;
         const currentTail = {
@@ -1122,14 +1215,67 @@ export class ProjectsService implements OnModuleInit {
           timeline: scope.endTimeline,
           requireTimeline: scope.boundaryScopes.length > 0,
         };
+        const repairedTail = repairMissingContinuityTimelines({
+          raw: currentTail.raw,
+          prose: result.segmentText,
+          scopes: scope.boundaryScopes,
+          allowedTimelines: scope.allowedTimelines,
+          defaultTimeline: scope.endTimeline,
+        });
+        const recovered = await recoverContinuityStateTail({
+          raw: repairedTail ?? currentTail.raw,
+          prose: result.segmentText,
+          allowedTimelines: scope.allowedTimelines,
+          defaultTimeline: scope.endTimeline,
+          requireTimeline: currentTail.requireTimeline,
+          establishFacts: index === 0 || scope.boundaryScopes.length > 0 || !inheritedState,
+          extract: async () => {
+            callbacks?.onStage?.('continuity');
+            const extraction = await this.callOrchestratorGeneratePlainTextDetailed({
+              projectId,
+              operationId,
+              phase: 'continuity-state-recovery',
+              signal,
+              templateKey: CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY,
+              maxTokens: 1024,
+              systemPromptOverride: '你是小说衔接事实提取器。只输出 JSON，不续写或改写正文。',
+              prompt: [
+                '从以下正文提取后续段需要承接的明确人物或物品状态；没有可靠事实时返回空数组。',
+                '仅返回 {"changes":[{"subject":"主体","field":"字段","value":"状态","evidence":"正文逐字原句","timeline":"时间线"}]}。',
+                `field 只允许：${Object.entries(CONTINUITY_STATE_FIELD_LABELS)
+                  .map(([field, label]) => `${field}（${label}）`)
+                  .join('、')}。`,
+                'evidence 必须是正文中连续的原文，最多 120 字；不得推测或编造。',
+                `可用时间线：${[...scope.allowedTimelines].join('、')}。默认时间线：${scope.endTimeline}。`,
+                '以下转场锚点来自原文，成稿可能改写了措辞；仅当成稿中的场景先后足以明确判断时分配时间线，无法确定的事实不要输出。',
+                ...scope.boundaryScopes.map(
+                  (item) =>
+                    `锚点「${item.anchor}」之前为 ${item.beforeTimeline}，之后为 ${item.afterTimeline}。`
+                ),
+                `正文：\n${result.segmentText}`,
+              ].join('\n'),
+              context: {
+                task: 'chapter.optimize.continuity-state-recovery',
+                chapterNo: normalizedChapterNo,
+                frozenRetrievedEvidence: '',
+              },
+            });
+            if (!extraction.completed || !extraction.sawEnd) return '';
+            return (
+              repairMissingContinuityTimelines({
+                raw: extraction.text,
+                prose: result.segmentText,
+                scopes: scope.boundaryScopes,
+                allowedTimelines: scope.allowedTimelines,
+                defaultTimeline: scope.endTimeline,
+              }) ?? extraction.text
+            );
+          },
+        });
+        signal?.throwIfAborted();
+        currentTail.raw = recovered.raw;
         tails[index] = currentTail;
-        const parsed = validateContinuityStateTail(
-          currentTail.raw,
-          result.segmentText,
-          scope.allowedTimelines,
-          scope.endTimeline,
-          scope.boundaryScopes.length > 0
-        );
+        const parsed = recovered.validation;
         return {
           text: result.segmentText,
           changes: parsed.changes,
@@ -1180,7 +1326,8 @@ export class ProjectsService implements OnModuleInit {
     changes?: ContinuityStateChange[],
     stateUnknown = false,
     revision?: number,
-    clientRequestId?: string
+    clientRequestId?: string,
+    callbacks?: SegmentReviewCallbacks
   ) {
     if (revision === undefined || !clientRequestId)
       return this.confirmSegmentReviewInMemory(
@@ -1203,23 +1350,24 @@ export class ProjectsService implements OnModuleInit {
       key,
       revision,
       clientRequestId,
-      async (record) => {
-        const { snapshot, runtime, session } = record.checkpoint;
-        if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
-        (this.authorOperations ??= new Map()).set(
-          JSON.stringify([projectId, snapshot.traceId]),
-          snapshot.operationId
-        );
-        const runner = this.createSegmentReviewRunner(snapshot, runtime);
-        runner.review.restore(session);
-        await runner.review.confirm(sessionId, text, expectedIndex, changes, stateUnknown);
-        return {
-          ...record.checkpoint,
-          snapshot,
-          runtime: runner.checkpoint(),
-          session: runner.review.snapshot(sessionId),
-        };
-      },
+      (record) =>
+        this.generateSegmentReviewCheckpoint(record, async (signal) => {
+          const { snapshot, runtime, session } = record.checkpoint;
+          if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
+          (this.authorOperations ??= new Map()).set(
+            JSON.stringify([projectId, snapshot.traceId]),
+            snapshot.operationId
+          );
+          const runner = this.createSegmentReviewRunner(snapshot, runtime, signal, callbacks);
+          runner.review.restore(session);
+          await runner.review.confirm(sessionId, text, expectedIndex, changes, stateUnknown);
+          return {
+            ...record.checkpoint,
+            snapshot,
+            runtime: runner.checkpoint(),
+            session: runner.review.snapshot(sessionId),
+          };
+        }),
       fingerprint,
       (record) => {
         const { snapshot, runtime, session } = record.checkpoint;
@@ -1250,6 +1398,66 @@ export class ProjectsService implements OnModuleInit {
     return record ? this.reviewView(record) : null;
   }
 
+  async cancelSegmentReviewStart(
+    projectId: string,
+    chapterNo: number,
+    startRequestId: string,
+    userId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const key = this.segmentReviewStartKey(
+      projectId,
+      this.normalizeChapterNo(chapterNo),
+      userId,
+      startRequestId
+    );
+    const repository = this.getReviewRepository();
+    let record = await repository.get(key);
+    if (!record) {
+      const now = new Date().toISOString();
+      try {
+        const cancelled = await repository.create({
+          ...key,
+          revision: 0,
+          status: REVIEW_CANCELLED_BEFORE_START,
+          baseUpdatedAt: now,
+          baseContentHash: '',
+          operationId: '',
+          snapshot: null,
+          checkpoint: {},
+          createdAt: now,
+          updatedAt: now,
+        });
+        return this.reviewView(cancelled);
+      } catch (error) {
+        record = await repository.get(key);
+        if (!record) throw error;
+      }
+    }
+
+    // The start claim and its first result are the only revisions this request may race.
+    for (let attempt = 0; record && attempt < 3; attempt++) {
+      if (record.status === 'cancelled' || record.status === REVIEW_CANCELLED_BEFORE_START)
+        return this.reviewView(record);
+      const unclaimed = record.status === 'waiting' && record.revision === 0;
+      const stillFirstAttempt =
+        ['waiting', 'generating', 'failed'].includes(record.status) &&
+        record.checkpoint.attemptId === startRequestId &&
+        record.checkpoint.activeRevision === 0 &&
+        record.checkpoint.activeKind !== 'apply';
+      if (!unclaimed && !stillFirstAttempt) break;
+      const cancelled = await repository.save(key, record.revision, {
+        status: unclaimed ? REVIEW_CANCELLED_BEFORE_START : 'cancelled',
+      });
+      if (cancelled) {
+        this.segmentReviewControllers?.get(key.id)?.abort();
+        return this.reviewView(cancelled);
+      }
+      record = await repository.get(key);
+    }
+    throw new ConflictException('逐段改写已进入后续步骤，请重新读取会话');
+  }
+
   async cancelSegmentReview(
     projectId: string,
     chapterNo: number,
@@ -1265,6 +1473,7 @@ export class ProjectsService implements OnModuleInit {
       revision,
       clientRequestId
     );
+    this.segmentReviewControllers?.get(sessionId)?.abort();
     return this.reviewView(result);
   }
 
@@ -1308,7 +1517,8 @@ export class ProjectsService implements OnModuleInit {
     sessionId: string,
     revision: number,
     clientRequestId: string,
-    userId: string
+    userId: string,
+    text?: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
@@ -1319,7 +1529,13 @@ export class ProjectsService implements OnModuleInit {
     const session = record.checkpoint.session;
     if (!session || session.pending || session.confirmed.length !== session.segmentTotal)
       throw new BadRequestException('请先确认全部段落');
-    const target = mergeSegmentDraftTexts(session.confirmed);
+    if (text !== undefined && typeof text !== 'string')
+      throw new BadRequestException('正文必须是文本');
+    const target = text ?? mergeSegmentDraftTexts(session.confirmed);
+    if (!target.trim()) throw new BadRequestException('正文不能为空');
+    const applyFingerprint = createHash('sha256')
+      .update(JSON.stringify({ action: 'apply', text: target }))
+      .digest('hex');
     let chapter = this.knowledgeStore
       .get(projectId)
       ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
@@ -1327,6 +1543,12 @@ export class ProjectsService implements OnModuleInit {
     const sameAttempt =
       record.checkpoint.attemptId === clientRequestId &&
       record.checkpoint.activeRevision === revision;
+    if (
+      sameAttempt &&
+      record.checkpoint.applyFingerprint &&
+      record.checkpoint.applyFingerprint !== applyFingerprint
+    )
+      throw new ConflictException('操作标识已用于其他请求');
     if (record.status === 'applied' && sameAttempt)
       return {
         ...this.reviewView(record),
@@ -1369,6 +1591,7 @@ export class ProjectsService implements OnModuleInit {
         attemptId: clientRequestId,
         activeRevision: revision,
         activeKind: 'apply',
+        applyFingerprint,
       },
     });
     if (!claimed) throw new ConflictException('会话已变更');
@@ -1483,7 +1706,8 @@ export class ProjectsService implements OnModuleInit {
     expectedIndex: number,
     userId: string,
     revision?: number,
-    clientRequestId?: string
+    clientRequestId?: string,
+    callbacks?: SegmentReviewCallbacks
   ): Promise<SegmentReviewView> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     if (revision !== undefined && clientRequestId) {
@@ -1501,19 +1725,21 @@ export class ProjectsService implements OnModuleInit {
         key,
         revision,
         clientRequestId,
-        async (record) => {
-          const { snapshot, runtime, session } = record.checkpoint;
-          if (!snapshot || !runtime || !session) throw new BadRequestException('会话尚未准备完成');
-          const runner = this.createSegmentReviewRunner(snapshot, runtime);
-          runner.review.restore(session);
-          await runner.review.rewrite(sessionId, expectedIndex);
-          return {
-            ...record.checkpoint,
-            snapshot,
-            runtime: runner.checkpoint(),
-            session: runner.review.snapshot(sessionId),
-          };
-        },
+        (record) =>
+          this.generateSegmentReviewCheckpoint(record, async (signal) => {
+            const { snapshot, runtime, session } = record.checkpoint;
+            if (!snapshot || !runtime || !session)
+              throw new BadRequestException('会话尚未准备完成');
+            const runner = this.createSegmentReviewRunner(snapshot, runtime, signal, callbacks);
+            runner.review.restore(session);
+            await runner.review.rewrite(sessionId, expectedIndex);
+            return {
+              ...record.checkpoint,
+              snapshot,
+              runtime: runner.checkpoint(),
+              session: runner.review.snapshot(sessionId),
+            };
+          }),
         fingerprint
       );
       return this.reviewView(result);
@@ -1655,13 +1881,13 @@ export class ProjectsService implements OnModuleInit {
     private readonly promptTemplatesService: PromptTemplatesService,
     @Inject(forwardRef(() => TaskPromptsService))
     private readonly taskPromptsService: TaskPromptsService,
-    private readonly authService: AuthService,
-    private readonly eventCardsService: EventCardsService
+    private readonly authService: AuthService
   ) {
     this.persistenceReady = new Promise<void>((resolve) => {
       this.persistenceResolve = resolve;
     });
 
+    removeLegacyEventCardsFromJson(this.storagePath);
     if (usePostgresPersistence()) {
       return;
     }
@@ -1676,8 +1902,6 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (!restored) {
-      this.persistState();
-    } else if (this.jsonMirrorNeedsExtensionBackfill()) {
       this.persistState();
     }
     this.persistenceResolve();
@@ -1921,8 +2145,6 @@ export class ProjectsService implements OnModuleInit {
       generationTemperature?: number;
       updatePersonaOnSave?: boolean;
       generateRelationEventsOnSave?: boolean;
-      eventCardMemoryEnabled?: boolean;
-      generateEventCardsOnSave?: boolean;
       parseStructuredInfoOnSave?: boolean;
       chapterOptimizeSegmentCharSize?: number;
       contentSafetyScanEnabled?: boolean;
@@ -2041,14 +2263,6 @@ export class ProjectsService implements OnModuleInit {
 
     if (payload.generateRelationEventsOnSave !== undefined) {
       settings.generateRelationEventsOnSave = payload.generateRelationEventsOnSave;
-    }
-
-    if (payload.eventCardMemoryEnabled !== undefined) {
-      settings.eventCardMemoryEnabled = payload.eventCardMemoryEnabled;
-    }
-
-    if (payload.generateEventCardsOnSave !== undefined) {
-      settings.generateEventCardsOnSave = payload.generateEventCardsOnSave;
     }
 
     if (payload.parseStructuredInfoOnSave !== undefined) {
@@ -2878,7 +3092,6 @@ export class ProjectsService implements OnModuleInit {
           structuredInfo: settings.parseStructuredInfoOnSave !== false,
           persona: settings.updatePersonaOnSave !== false,
           relationEvents: settings.generateRelationEventsOnSave !== false,
-          eventCards: settings.generateEventCardsOnSave === true,
         }
       );
       this.relinkRelationEventsForProject(projectId);
@@ -3184,7 +3397,6 @@ export class ProjectsService implements OnModuleInit {
       persona: boolean;
       relationEvents: boolean;
       structuredInfo: boolean;
-      eventCards?: boolean;
     }
   ) {
     if (selected.structuredInfo) {
@@ -3203,13 +3415,6 @@ export class ProjectsService implements OnModuleInit {
         await this.generateChapterRelationEvents(projectId, chapterNo);
       } catch {
         // 自动生成失败不影响章节保存
-      }
-    }
-    if (selected.eventCards) {
-      try {
-        await this.generateChapterEventCards(projectId, chapterNo);
-      } catch {
-        // 自动抽卡失败不影响章节保存
       }
     }
   }
@@ -4019,79 +4224,6 @@ export class ProjectsService implements OnModuleInit {
       skippedCount,
       events: createdEvents,
     };
-  }
-
-  async generateChapterEventCards(projectId: string, chapterNo: number, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const normalizedChapterNo = Number(chapterNo);
-    if (!Number.isFinite(normalizedChapterNo) || normalizedChapterNo <= 0) {
-      throw new BadRequestException('chapterNo 必须为正整数');
-    }
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
-    if (!chapter) {
-      throw new NotFoundException(`未找到章节: ${normalizedChapterNo}`);
-    }
-
-    const personas = this.personasStore.get(projectId)!;
-    const cards = await this.eventCardsService.generateForChapter({
-      projectId,
-      chapterNo: normalizedChapterNo,
-      title: chapter.title,
-      content: chapter.content,
-      personaNames: personas.map((item) => item.name).filter(Boolean),
-      orchestratorUrl: this.getRagOrchestratorUrl(),
-    });
-    this.persistState();
-    return { chapterNo: normalizedChapterNo, cards };
-  }
-
-  listEventCards(projectId: string, chapterNo?: number, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-    return this.eventCardsService.list(projectId, chapterNo);
-  }
-
-  updateEventCard(
-    projectId: string,
-    cardId: string,
-    payload: {
-      beat?: string;
-      entities?: string[];
-      kind?: string;
-      status?: string;
-      evidence?: string;
-    },
-    userId?: string
-  ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-    const card = this.eventCardsService.update(projectId, cardId, payload);
-    this.persistState();
-    return card;
-  }
-
-  deleteEventCard(projectId: string, cardId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-    this.eventCardsService.softDelete(projectId, cardId);
-    this.persistState();
-    return { id: cardId, deleted: true };
   }
 
   getRelationEvents(
@@ -4958,10 +5090,17 @@ export class ProjectsService implements OnModuleInit {
       throw new BadRequestException(`第${normalizedChapterNo}章正文为空，无法优化`);
     }
 
-    const strategy = resolveChapterOptimizeLengthStrategy(
-      chapter.content.length,
-      this.resolveChapterOptimizeConfig(projectId)
-    );
+    const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
+    const strategy = resolveChapterOptimizeLengthStrategy(chapter.content.length, optimizeConfig);
+    const segments =
+      strategy.mode === 'segmented'
+        ? splitIntoSegments(
+            chapter.content,
+            '',
+            strategy.segmentCount,
+            optimizeConfig.segmentCharSize
+          )
+        : [];
 
     let instruction = normalizeInstruction(payload.instruction);
     assertInstruction(instruction);
@@ -5030,16 +5169,15 @@ export class ProjectsService implements OnModuleInit {
     const chapterSummaryForRetrieval =
       (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160);
 
-    const optimizationMode = strategy.mode === 'segmented' ? 'segmented' : 'single';
+    const optimizationMode = segments.length > 1 ? 'segmented' : 'single';
     const planStrategyLabel =
-      strategy.mode === 'segmented'
-        ? `分 ${strategy.segmentCount} 段扫描后整章统筹`
+      optimizationMode === 'segmented'
+        ? `分 ${segments.length} 段扫描后整章统筹`
         : '整章诊断生成方案';
     let traceId = '';
     let segmentDiagnoses: string[] | undefined;
 
-    if (strategy.mode === 'segmented') {
-      const segments = splitIntoSegments(chapter.content, '', strategy.segmentCount);
+    if (optimizationMode === 'segmented') {
       segmentDiagnoses = (
         Array.isArray(payload.existingSegmentDiagnoses) ? payload.existingSegmentDiagnoses : []
       )
@@ -5358,16 +5496,31 @@ export class ProjectsService implements OnModuleInit {
     );
 
     const draftSplitSource = resolveDraftSplitSource(chapter.content, sourceText);
+    const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
     const planStrategy = resolveChapterOptimizeLengthStrategy(
       draftSplitSource.length,
-      this.resolveChapterOptimizeConfig(projectId)
+      optimizeConfig
     );
+    const injectPlan = rewriteMode === 'from-plan';
+    const segments =
+      planStrategy.mode === 'segmented'
+        ? splitIntoSegments(
+            draftSplitSource,
+            injectPlan ? planText : '',
+            planStrategy.segmentCount,
+            optimizeConfig.segmentCharSize
+          )
+        : [];
     const chapterSummaryForRetrieval =
       (chapter.summary && chapter.summary.trim()) || chapter.content.slice(0, 160);
 
     const execution = resolveOptimizeDraftExecution({
       rewriteMode,
-      strategy: planStrategy,
+      strategy: {
+        ...planStrategy,
+        mode: segments.length > 1 ? 'segmented' : 'single',
+        segmentCount: Math.max(1, segments.length),
+      },
     });
     const templateKey = resolveOptimizeDraftTemplateKey(rewriteMode);
     // 一次改写任务使用任务开始时的指南版本，后续段落不跟随设置变化
@@ -5393,12 +5546,6 @@ export class ProjectsService implements OnModuleInit {
 
     const draftParts: string[] = [];
     if (execution.optimizationMode === 'segmented') {
-      const injectPlan = rewriteMode === 'from-plan';
-      const segments = splitIntoSegments(
-        draftSplitSource,
-        injectPlan ? planText : '',
-        execution.segmentTotal
-      );
       let plotContext: PlotContextResult | undefined;
       if (!injectPlan && segments.length >= 2) {
         callbacks.onStage?.({ stage: 'preparing_plot_context' });
@@ -6699,13 +6846,6 @@ export class ProjectsService implements OnModuleInit {
       );
       await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
     }
-    if (settingsForApply.generateEventCardsOnSave === true) {
-      try {
-        await this.generateChapterEventCards(projectId, normalizedChapterNo);
-      } catch {
-        // 抽卡失败不阻断 apply
-      }
-    }
     this.relinkRelationEventsForProject(projectId);
 
     if (summaryFields.reindexSummaryVector) {
@@ -7004,7 +7144,6 @@ export class ProjectsService implements OnModuleInit {
       indexJobs: {},
       summarizeJobs: {},
       relationEvents: {},
-      eventCards: {},
       identityRelations: {},
     };
 
@@ -7073,8 +7212,6 @@ export class ProjectsService implements OnModuleInit {
       }));
     }
 
-    payload.eventCards = this.eventCardsService.serializeAll();
-
     for (const [projectId, relations] of this.identityRelationsStore.entries()) {
       payload.identityRelations[projectId] = relations.map((relation) => ({
         ...relation,
@@ -7141,8 +7278,6 @@ export class ProjectsService implements OnModuleInit {
             generationTemperature: clampGenerationTemperature(value.generationTemperature),
             updatePersonaOnSave: value.updatePersonaOnSave ?? true,
             generateRelationEventsOnSave: value.generateRelationEventsOnSave ?? true,
-            eventCardMemoryEnabled: value.eventCardMemoryEnabled ?? false,
-            generateEventCardsOnSave: value.generateEventCardsOnSave ?? false,
             parseStructuredInfoOnSave: value.parseStructuredInfoOnSave ?? true,
             chapterOptimizeSegmentCharSize: clampChapterOptimizeSegmentCharSize(
               value.chapterOptimizeSegmentCharSize ?? DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE
@@ -7288,25 +7423,6 @@ export class ProjectsService implements OnModuleInit {
           }),
         ])
       ),
-      eventCards: Object.fromEntries(
-        Object.entries(parsed.eventCards || {}).map(([projectId, cards]) => [
-          projectId,
-          (cards || []).map((card) => ({
-            id: card.id,
-            projectId: card.projectId,
-            chapterNo: card.chapterNo,
-            beat: card.beat,
-            entities: Array.isArray(card.entities) ? card.entities.map(String) : [],
-            kind: isEventCardKind(card.kind) ? card.kind : 'other',
-            status: isEventCardStatus(card.status) ? card.status : 'fact',
-            evidence: typeof card.evidence === 'string' ? card.evidence : '',
-            source: card.source === 'user_edit' ? 'user_edit' : 'auto',
-            createdAt: new Date(card.createdAt),
-            updatedAt: new Date(card.updatedAt),
-            deletedAt: card.deletedAt ? new Date(card.deletedAt) : null,
-          })),
-        ])
-      ),
       identityRelations: Object.fromEntries(
         Object.entries(parsed.identityRelations || {}).map(([projectId, relations]) => [
           projectId,
@@ -7340,7 +7456,6 @@ export class ProjectsService implements OnModuleInit {
     this.summarizeJobsStore.clear();
     this.relationEventsStore.clear();
     this.identityRelationsStore.clear();
-    this.eventCardsService.clearAll();
     this.hydrateMap(this.settingsStore, restored.settings);
     this.hydrateMap(this.personasStore, restored.personas);
     this.hydrateMap(this.knowledgeStore, restored.knowledge);
@@ -7348,9 +7463,6 @@ export class ProjectsService implements OnModuleInit {
     this.hydrateMap(this.summarizeJobsStore, restored.summarizeJobs);
     this.hydrateMap(this.relationEventsStore, restored.relationEvents);
     this.hydrateMap(this.identityRelationsStore, restored.identityRelations ?? {});
-    for (const [projectId, cards] of Object.entries(restored.eventCards ?? {})) {
-      this.eventCardsService.hydrate(projectId, cards);
-    }
   }
 
   private hydrateMap<T>(target: Map<string, T>, source: Record<string, T>) {
@@ -8155,8 +8267,6 @@ export class ProjectsService implements OnModuleInit {
         generationTemperature: DEFAULT_GENERATION_TEMPERATURE,
         updatePersonaOnSave: true,
         generateRelationEventsOnSave: true,
-        eventCardMemoryEnabled: false,
-        generateEventCardsOnSave: false,
         parseStructuredInfoOnSave: true,
         chapterOptimizeSegmentCharSize: DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE,
         contentSafetyScanEnabled: true,
@@ -8200,8 +8310,6 @@ export class ProjectsService implements OnModuleInit {
       this.relationEventsStore.set(projectId, []);
     }
 
-    this.eventCardsService.ensureProject(projectId);
-
     if (!this.identityRelationsStore.has(projectId)) {
       this.identityRelationsStore.set(projectId, []);
     }
@@ -8235,12 +8343,6 @@ export class ProjectsService implements OnModuleInit {
     }
     if (settings.generateRelationEventsOnSave === undefined) {
       settings.generateRelationEventsOnSave = true;
-    }
-    if (settings.eventCardMemoryEnabled === undefined) {
-      settings.eventCardMemoryEnabled = false;
-    }
-    if (settings.generateEventCardsOnSave === undefined) {
-      settings.generateEventCardsOnSave = false;
     }
     if (settings.parseStructuredInfoOnSave === undefined) {
       settings.parseStructuredInfoOnSave = true;
@@ -8289,8 +8391,6 @@ export class ProjectsService implements OnModuleInit {
       generationTemperature: settings.generationTemperature,
       updatePersonaOnSave: settings.updatePersonaOnSave,
       generateRelationEventsOnSave: settings.generateRelationEventsOnSave,
-      eventCardMemoryEnabled: settings.eventCardMemoryEnabled,
-      generateEventCardsOnSave: settings.generateEventCardsOnSave,
       parseStructuredInfoOnSave: settings.parseStructuredInfoOnSave,
       chapterOptimizeSegmentCharSize: settings.chapterOptimizeSegmentCharSize,
       contentSafetyScanEnabled: settings.contentSafetyScanEnabled,
@@ -8308,24 +8408,6 @@ export class ProjectsService implements OnModuleInit {
       writingGenerationTemperature: settings.writingGenerationTemperature ?? null,
       updatedAt: settings.updatedAt,
     };
-  }
-
-  private jsonMirrorNeedsExtensionBackfill(): boolean {
-    if (!existsSync(this.storagePath)) {
-      return false;
-    }
-    try {
-      const raw = readFileSync(this.storagePath, 'utf8');
-      const parsed = JSON.parse(raw) as PersistedProjectState;
-      for (const jsonSettings of Object.values(parsed.settings || {})) {
-        if (!Array.isArray(jsonSettings.contentSafetyCustomRules)) {
-          return true;
-        }
-      }
-    } catch {
-      return false;
-    }
-    return false;
   }
 
   private buildContentSafetyRules(projectId: string) {
@@ -9197,7 +9279,8 @@ export class ProjectsService implements OnModuleInit {
     personas: PersonaRecord[],
     knowledge: KnowledgeRecord,
     usedRelationEvents: UsedRelationEventRecord[] = [],
-    actingUserId?: string
+    actingUserId?: string,
+    signal?: AbortSignal
   ) {
     const activePersona =
       personas.find((item) => item.id === settings.activePersonaId) ||
@@ -9281,10 +9364,8 @@ export class ProjectsService implements OnModuleInit {
           writingStyleGuide: sanitizeWritingStyleGuide(
             settings.writingStyleGuide ?? emptyWritingStyleGuide()
           ),
-          eventCardMemoryEnabled: settings.eventCardMemoryEnabled === true,
-          eventCards: this.eventCardsService.listForContext(projectId),
         },
-        { timeout: 120_000 }
+        { timeout: 120_000, ...(signal ? { signal } : {}) }
       );
     } catch (error) {
       const code = axios.isAxiosError(error) ? error.code : undefined;

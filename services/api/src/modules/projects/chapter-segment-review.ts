@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import type { ContinuityStateChange } from './direct-rewrite-continuity-state';
+import {
+  isContinuityStateField,
+  type ContinuityStateChange,
+} from './direct-rewrite-continuity-state';
 
 export interface SegmentReviewView {
   id: string;
   confirmed: string[];
   pending: string;
+  pendingOriginal?: string;
   segmentTotal: number;
   changes: ContinuityStateChange[];
   stateKnown: boolean;
@@ -12,7 +16,7 @@ export interface SegmentReviewView {
   timelineOptions: Array<{ id: string; label: string }>;
 }
 
-export interface SegmentReviewSession extends SegmentReviewView {
+export interface SegmentReviewSession extends Omit<SegmentReviewView, 'pendingOriginal'> {
   segments: string[];
   busy: boolean;
   confirmedChanges: ContinuityStateChange[][];
@@ -107,17 +111,6 @@ export class ChapterSegmentReview {
     )
       throw new Error('无法确认当前段');
     const acceptedChanges = changes ?? session.changes;
-    const fields = new Set([
-      'presence',
-      'location',
-      'posture',
-      'body',
-      'clothing',
-      'holder',
-      'object_location',
-      'object_state',
-      'unfinished_action',
-    ]);
     if (
       !Array.isArray(acceptedChanges) ||
       acceptedChanges.some(
@@ -127,7 +120,7 @@ export class ChapterSegmentReview {
           !change.subject.trim() ||
           typeof change.value !== 'string' ||
           !change.value.trim() ||
-          !fields.has(change.field) ||
+          !isContinuityStateField(change.field) ||
           typeof change.evidence !== 'string' ||
           !change.evidence ||
           change.evidence.length > 120 ||
@@ -221,10 +214,14 @@ export class ChapterSegmentReview {
   }
 
   private view(session: SegmentReviewSession): SegmentReviewView {
+    const pendingOriginal = session.pending
+      ? session.segments[session.confirmed.length]
+      : undefined;
     return {
       id: session.id,
       confirmed: [...session.confirmed],
       pending: session.pending,
+      ...(pendingOriginal ? { pendingOriginal } : {}),
       segmentTotal: session.segmentTotal,
       changes: session.changes.map((change) => ({ ...change })),
       stateKnown: session.stateKnown,

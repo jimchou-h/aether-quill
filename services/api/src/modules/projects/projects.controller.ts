@@ -14,11 +14,16 @@ import {
   UseGuards,
   Request,
   BadRequestException,
+  HttpException,
   forwardRef,
 } from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { DocumentsService } from '../documents/documents.service';
-import { ProjectsService, type ChapterUpsertPayload } from './projects.service';
+import {
+  ProjectsService,
+  type ChapterUpsertPayload,
+  type SegmentReviewCallbacks,
+} from './projects.service';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import type { ProjectChapterReviewRule, ProjectContentSafetyRule } from '@aether-quill/config';
@@ -169,8 +174,6 @@ export class ProjectsController {
       generationTemperature?: number;
       updatePersonaOnSave?: boolean;
       generateRelationEventsOnSave?: boolean;
-      eventCardMemoryEnabled?: boolean;
-      generateEventCardsOnSave?: boolean;
       parseStructuredInfoOnSave?: boolean;
       chapterOptimizeSegmentCharSize?: number;
       contentSafetyScanEnabled?: boolean;
@@ -396,17 +399,6 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
-  @Post(':id/knowledge/chapters/:chapterNo/event-cards/generate')
-  generateChapterEventCards(
-    @Param('id') id: string,
-    @Param('chapterNo') chapterNo: string,
-    @Request() req: AuthenticatedRequest
-  ) {
-    const userId = req.user?.userId;
-    return this.projectsService.generateChapterEventCards(id, Number(chapterNo), userId);
-  }
-
-  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/:chapterNo/optimize/plan')
   async optimizeChapterPlan(
     @Param('id') id: string,
@@ -512,13 +504,25 @@ export class ProjectsController {
       stateUnknown?: boolean;
       revision?: number;
       clientRequestId?: string;
+      startRequestId?: string;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
     },
-    @Request() req: AuthenticatedRequest
+    @Request() req: AuthenticatedRequest,
+    callbacks?: SegmentReviewCallbacks
   ) {
     const userId = req.user?.userId;
     if (!userId) throw new BadRequestException('缺少作者身份');
+    if (data.action === 'cancel-start') {
+      if (typeof data.startRequestId !== 'string' || !data.startRequestId.trim())
+        throw new BadRequestException('缺少逐段改写启动标识');
+      return this.projectsService.cancelSegmentReviewStart(
+        id,
+        Number(chapterNo),
+        data.startRequestId,
+        userId
+      );
+    }
     if (
       !data.clientRequestId?.trim() ||
       (data.action !== 'start' && !Number.isInteger(data.revision))
@@ -532,7 +536,8 @@ export class ProjectsController {
         userId,
         data.appearingCharacters,
         data.selectedEventIds,
-        data.clientRequestId
+        data.clientRequestId,
+        callbacks
       );
     }
     if (data.action === 'rewrite' && data.sessionId && Number.isInteger(data.expectedIndex)) {
@@ -543,7 +548,8 @@ export class ProjectsController {
         data.expectedIndex!,
         userId,
         data.revision,
-        data.clientRequestId
+        data.clientRequestId,
+        callbacks
       );
     }
     if (
@@ -562,7 +568,8 @@ export class ProjectsController {
         data.changes,
         data.stateUnknown === true,
         data.revision,
-        data.clientRequestId
+        data.clientRequestId,
+        callbacks
       );
     }
     if (data.action === 'cancel' && data.sessionId && Number.isInteger(data.revision)) {
@@ -582,7 +589,8 @@ export class ProjectsController {
         data.sessionId,
         data.revision!,
         data.clientRequestId,
-        userId
+        userId,
+        data.text
       );
     }
     if (data.action === 'retry' && data.sessionId && Number.isInteger(data.revision)) {
@@ -596,6 +604,44 @@ export class ProjectsController {
       );
     }
     throw new BadRequestException('无效的逐段改写请求');
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/knowledge/chapters/:chapterNo/optimize/segment-review/stream')
+  async segmentReviewStream(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Body() data: Parameters<ProjectsController['segmentReview']>[2],
+    @Request() req: AuthenticatedRequest,
+    @Res() res: ExpressResponse
+  ) {
+    const sse = createSseStreamContext(req, res);
+    try {
+      if (!['start', 'continue', 'rewrite'].includes(data.action ?? ''))
+        throw new BadRequestException('无效的流式逐段改写请求');
+      const result = await this.segmentReview(id, chapterNo, data, req, {
+        onSegmentStart: (info) => {
+          sse.writeEvent({ event: 'segment_start', ...info });
+        },
+        onContent: (chunk) => {
+          sse.writeEvent({ event: 'content', data: chunk });
+        },
+        onStage: (stage) => {
+          sse.writeEvent({ event: 'stage', stage });
+        },
+      });
+      if ('status' in result && (result.status === 'generating' || result.status === 'failed'))
+        throw new BadRequestException('会话尚未生成完成，请重新读取状态');
+      sse.writeEvent({ event: 'end', data: result });
+    } catch (error) {
+      sse.writeEvent({
+        event: 'error',
+        data: error instanceof Error ? error.message : '逐段改写失败',
+        ...(error instanceof HttpException ? { status: error.getStatus() } : {}),
+      });
+    } finally {
+      sse.end();
+    }
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1423,49 +1469,6 @@ export class ProjectsController {
   ) {
     const userId = req.user?.userId;
     return this.projectsService.deleteRelationEvent(id, eventId, userId);
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Get(':id/event-cards')
-  listEventCards(
-    @Param('id') id: string,
-    @Query('chapterNo') chapterNo: string | undefined,
-    @Request() req: AuthenticatedRequest
-  ) {
-    const parsed = Number(chapterNo);
-    return this.projectsService.listEventCards(
-      id,
-      Number.isFinite(parsed) && parsed > 0 ? parsed : undefined,
-      req.user?.userId
-    );
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Put(':id/event-cards/:cardId')
-  updateEventCard(
-    @Param('id') id: string,
-    @Param('cardId') cardId: string,
-    @Body()
-    data: {
-      beat?: string;
-      entities?: string[];
-      kind?: string;
-      status?: string;
-      evidence?: string;
-    },
-    @Request() req: AuthenticatedRequest
-  ) {
-    return this.projectsService.updateEventCard(id, cardId, data, req.user?.userId);
-  }
-
-  @UseGuards(JwtAuthGuard)
-  @Delete(':id/event-cards/:cardId')
-  deleteEventCard(
-    @Param('id') id: string,
-    @Param('cardId') cardId: string,
-    @Request() req: AuthenticatedRequest
-  ) {
-    return this.projectsService.deleteEventCard(id, cardId, req.user?.userId);
   }
 
   @UseGuards(JwtAuthGuard)

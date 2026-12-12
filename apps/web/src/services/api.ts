@@ -452,6 +452,9 @@ export interface SegmentReviewSession {
   operationId: string;
   confirmed: string[];
   pending: string;
+  pendingOriginal?: string;
+  chapterOriginal?: string;
+  completedDraft?: string;
   segmentTotal: number;
   changes: SegmentReviewChange[];
   stateKnown: boolean;
@@ -459,9 +462,10 @@ export interface SegmentReviewSession {
   timelineOptions?: Array<{ id: string; label: string }>;
 }
 export interface SegmentReviewRequest {
-  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply' | 'retry';
+  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'cancel-start' | 'apply' | 'retry';
   revision?: number;
   clientRequestId?: string;
+  startRequestId?: string;
   instruction?: string;
   sessionId?: string;
   text?: string;
@@ -469,6 +473,13 @@ export interface SegmentReviewRequest {
   stateUnknown?: boolean;
   appearingCharacters?: string[];
   changes?: SegmentReviewChange[];
+}
+
+export interface SegmentReviewPreview {
+  pendingOriginal: string;
+  segmentIndex: number;
+  segmentTotal: number;
+  operationId: string;
 }
 
 // Legacy API methods for backward compatibility
@@ -479,12 +490,62 @@ export const apiClient = {
     );
     return this.unwrapPayload<SegmentReviewSession | null>(response.data);
   },
-  async segmentReview(projectId: string, chapterNo: number, payload: SegmentReviewRequest) {
+  async segmentReview(
+    projectId: string,
+    chapterNo: number,
+    payload: SegmentReviewRequest,
+    options?: { signal?: AbortSignal; timeout?: number }
+  ) {
     const response = await http.post(
       `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
-      payload
+      payload,
+      options
     );
     return this.unwrapPayload<SegmentReviewSession | { single: true }>(response.data);
+  },
+  async streamSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    payload: SegmentReviewRequest,
+    callbacks: {
+      onSegmentStart: (preview: SegmentReviewPreview) => void;
+      onContent: (text: string) => void;
+      onStage: (stage: 'draft' | 'continuity') => void;
+    },
+    signal: AbortSignal
+  ) {
+    let result: SegmentReviewSession | { single: true } | undefined;
+    const url = `${getApiBaseURL()}/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review/stream`;
+    await requestAuthorizedSse(
+      url,
+      { method: 'POST', body: JSON.stringify(payload), signal },
+      'segments',
+      (data) => {
+        const event = JSON.parse(data) as
+          | ({ event: 'segment_start' } & SegmentReviewPreview)
+          | { event: 'stage'; stage: 'draft' | 'continuity' }
+          | { event: 'content' | 'error'; data: string }
+          | { event: 'end'; data: SegmentReviewSession | { single: true } };
+        switch (event.event) {
+          case 'segment_start':
+            callbacks.onSegmentStart(event);
+            break;
+          case 'content':
+            callbacks.onContent(event.data);
+            break;
+          case 'stage':
+            callbacks.onStage(event.stage);
+            break;
+          case 'end':
+            result = event.data;
+            return true;
+          case 'error':
+            throw new Error(event.data);
+        }
+      }
+    );
+    if (!result) throw new Error('逐段改写连接已断开，可重新打开以恢复进度');
+    return result;
   },
   async getAuthorOperationUsage(projectId: string, operationId: string) {
     const response = await http.get(
@@ -884,38 +945,6 @@ export const apiClient = {
   async deleteRelationEvent(projectId: string, eventId: string) {
     const response = await http.delete(`/api/projects/${projectId}/relation-events/${eventId}`);
     return this.unwrapPayload<{ id: string }>(response.data);
-  },
-
-  async getEventCards(projectId: string, params: { chapterNo?: number } = {}) {
-    const response = await http.get(`/api/projects/${projectId}/event-cards`, { params });
-    return this.unwrapPayload<EventCardItem[]>(response.data);
-  },
-
-  async updateEventCard(
-    projectId: string,
-    cardId: string,
-    payload: {
-      beat?: string;
-      entities?: string[];
-      kind?: EventCardKind;
-      status?: EventCardStatus;
-      evidence?: string;
-    }
-  ) {
-    const response = await http.put(`/api/projects/${projectId}/event-cards/${cardId}`, payload);
-    return this.unwrapPayload<EventCardItem>(response.data);
-  },
-
-  async deleteEventCard(projectId: string, cardId: string) {
-    const response = await http.delete(`/api/projects/${projectId}/event-cards/${cardId}`);
-    return this.unwrapPayload<{ id: string; deleted: boolean }>(response.data);
-  },
-
-  async generateChapterEventCards(projectId: string, chapterNo: number) {
-    const response = await http.post(
-      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/event-cards/generate`
-    );
-    return this.unwrapPayload<{ chapterNo: number; cards: EventCardItem[] }>(response.data);
   },
 
   async listWritingStyleSamples(projectId: string) {
@@ -1852,6 +1881,7 @@ export const apiClient = {
                 traceId: event.traceId ?? '',
                 chapterNo: event.chapterNo ?? chapterNo,
                 strategyLabel: event.strategyLabel,
+                segmentTotal: event.segmentTotal,
               });
               break;
             case 'stage':
@@ -3071,7 +3101,12 @@ export interface ChapterOptimizePlanCallbacks {
 }
 
 export interface ChapterOptimizeDraftCallbacks {
-  onStart?: (event: { traceId: string; chapterNo: number; strategyLabel?: string }) => void;
+  onStart?: (event: {
+    traceId: string;
+    chapterNo: number;
+    strategyLabel?: string;
+    segmentTotal?: number;
+  }) => void;
   onStage?: (event: {
     stage: ChapterOptimizeStage;
     segmentIndex?: number;
@@ -3514,25 +3549,6 @@ export interface RelationEventItem {
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;
-}
-
-export type EventCardKind = 'foreshadow' | 'relation' | 'ability' | 'promise' | 'object' | 'other';
-export type EventCardStatus = 'open' | 'paid' | 'fact';
-export type EventCardSource = 'auto' | 'user_edit';
-
-export interface EventCardItem {
-  id: string;
-  projectId: string;
-  chapterNo: number;
-  beat: string;
-  entities: string[];
-  kind: EventCardKind;
-  status: EventCardStatus;
-  evidence: string;
-  source: EventCardSource;
-  createdAt: string;
-  updatedAt: string;
-  deletedAt: string | null;
 }
 
 export interface ChapterImportPersonaBootstrap {

@@ -78,7 +78,7 @@ const showDismiss = computed(
       <p v-if="progress.message" class="ai-task-progress__message">
         <span v-if="chapterLabel" class="ai-task-progress__chapter">{{ chapterLabel }}</span>
         <span v-if="stepLabel" class="ai-task-progress__step">{{ stepLabel }}</span>
-        {{ progress.message }}
+        <span>{{ progress.message }}</span>
       </p>
       <div
         v-if="showProgressBar"

@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import axios from 'axios';
 import { runContentSafetyPipeline } from './content-safety.pipeline';
+import { FileReviewSessionRepository } from './chapter-review-session.repository';
 import { ProjectsService } from './projects.service';
 
 const PROJECT_ID = 'paragraph-boundary-test';
 const FIRST_PARAGRAPH = '他放下手机。';
 const SECOND_PARAGRAPH = '“收到消息了。”她说。';
 const ORIGINAL_TEXT = `${FIRST_PARAGRAPH}\n\n${SECOND_PARAGRAPH}`;
+const SINGLE_LINE_CHAPTER = Array.from(
+  { length: 160 },
+  (_, index) => `${'他'.repeat(index < 91 ? 28 : 27)}。`
+).join('\n');
 
 type DraftCallbacks = Parameters<ProjectsService['optimizeChapterDraftStream']>[4];
 type DraftStart = Parameters<DraftCallbacks['onStart']>[0];
@@ -24,7 +32,11 @@ function completedSegment(text: string, traceId: string): OrchestratorEvent[] {
   ];
 }
 
-function createService(segmented: boolean): ProjectsService {
+function createService(
+  segmented: boolean,
+  content = ORIGINAL_TEXT,
+  segmentCharSize = Math.ceil(content.length / 2)
+): ProjectsService {
   // 不运行构造函数或读取业务存储，只保留真实编排、切分和 SSE 解析方法。
   const service = Object.create(ProjectsService.prototype) as ProjectsService;
   Object.assign(service, {
@@ -36,7 +48,7 @@ function createService(segmented: boolean): ProjectsService {
             {
               chapterNo: 1,
               title: '中性样章',
-              content: ORIGINAL_TEXT,
+              content,
               summary: '',
               updatedAt: new Date('2026-11-02T00:00:00.000Z'),
             },
@@ -46,6 +58,7 @@ function createService(segmented: boolean): ProjectsService {
     ]),
     settingsStore: new Map([[PROJECT_ID, {}]]),
     personasStore: new Map([[PROJECT_ID, []]]),
+    checkAccess: () => undefined,
     getProjectOrThrow: () => ({ id: PROJECT_ID }),
     ensureProjectState: () => undefined,
     resolveSelectedRelationEvents: () => [],
@@ -53,7 +66,7 @@ function createService(segmented: boolean): ProjectsService {
     resolveChapterOptimizeConfig: () => ({
       segmentationEnabled: segmented,
       singleSegmentThreshold: 0,
-      segmentCharSize: Math.ceil(ORIGINAL_TEXT.length / 2),
+      segmentCharSize,
     }),
     runContentSafetyForText: (_projectId: string, text: string, traceId: string, taskKey: string) =>
       runContentSafetyPipeline({ text, traceId, taskKey, enabled: false }),
@@ -76,6 +89,8 @@ async function generateDraft(input: {
   streams: OrchestratorEvent[][];
   segmented?: boolean;
   rewriteMode?: 'direct' | 'from-plan';
+  content?: string;
+  segmentCharSize?: number;
 }) {
   const originalPost = axios.post;
   let generationCalls = 0;
@@ -96,7 +111,11 @@ async function generateDraft(input: {
   const rewriteMode = input.rewriteMode ?? 'direct';
 
   try {
-    await createService(input.segmented ?? true).optimizeChapterDraftStream(
+    await createService(
+      input.segmented ?? true,
+      input.content,
+      input.segmentCharSize
+    ).optimizeChapterDraftStream(
       PROJECT_ID,
       1,
       {
@@ -119,6 +138,61 @@ async function generateDraft(input: {
     axios.post = originalPost;
   }
 }
+
+test('direct rewrite generates three segments from an imported 4730-char single-newline chapter', async () => {
+  assert.equal(SINGLE_LINE_CHAPTER.length, 4730);
+  const result = await generateDraft({
+    content: SINGLE_LINE_CHAPTER,
+    segmentCharSize: 2000,
+    streams: [
+      completedSegment('第一段成稿。', 'imported-1'),
+      completedSegment('第二段成稿。', 'imported-2'),
+      completedSegment('第三段成稿。', 'imported-3'),
+    ],
+  });
+
+  assert.equal(result.starts[0]?.segmentTotal, 3);
+  assert.deepEqual(result.segmentStarts, [1, 2, 3]);
+  assert.equal(result.generationCalls, 3);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.ends[0]?.finalDraftText, '第一段成稿。\n\n第二段成稿。\n\n第三段成稿。');
+});
+
+test('segment review starts exactly one of three segments for the same imported chapter', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'aq-single-newline-review-'));
+  try {
+    const service = createService(true, SINGLE_LINE_CHAPTER, 2000);
+    const calls: number[] = [];
+    Object.assign(service, {
+      reviewRepository: new FileReviewSessionRepository(join(directory, 'sessions.json')),
+      generateOptimizeDraftSegment: async ({
+        inputSegmentChars,
+      }: {
+        inputSegmentChars: number;
+      }) => {
+        calls.push(inputSegmentChars);
+        return { ok: true, segmentText: '待确认的首段。', continuityStateTail: '{"changes":[]}' };
+      },
+    });
+    const result = await service.startSegmentReview(
+      PROJECT_ID,
+      1,
+      '保留事件，调整表达。',
+      'author',
+      undefined,
+      undefined,
+      'imported-chapter-start'
+    );
+
+    assert.ok('segmentTotal' in result);
+    assert.equal(result.segmentTotal, 3);
+    assert.equal(result.pending, '待确认的首段。');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]! < 2000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 for (const rewriteMode of ['direct', 'from-plan'] as const) {
   test(`${rewriteMode}: streamed blocks retain paragraph boundaries and end returns the merged draft`, async () => {

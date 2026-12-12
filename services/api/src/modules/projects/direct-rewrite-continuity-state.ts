@@ -1,17 +1,22 @@
 export const CONTINUITY_STATE_OPEN = '<continuity-state>';
 export const CONTINUITY_STATE_CLOSE = '</continuity-state>';
 
-const ALLOWED_FIELDS = new Set([
-  'presence',
-  'location',
-  'posture',
-  'body',
-  'clothing',
-  'holder',
-  'object_location',
-  'object_state',
-  'unfinished_action',
-]);
+export const CONTINUITY_STATE_FIELD_LABELS = {
+  presence: '在场或离场',
+  location: '人物位置',
+  posture: '姿态',
+  body: '身体状况',
+  clothing: '衣着',
+  holder: '物品持有人',
+  object_location: '物品位置',
+  object_state: '物品状态',
+  unfinished_action: '尚未完成的动作',
+} as const;
+const ALLOWED_FIELDS = new Set(Object.keys(CONTINUITY_STATE_FIELD_LABELS));
+
+export function isContinuityStateField(field: string): boolean {
+  return ALLOWED_FIELDS.has(field);
+}
 const VOLATILE_FIELDS = new Set([
   'presence',
   'location',
@@ -47,6 +52,73 @@ export type ContinuityTailValidation =
   | { status: 'valid-empty'; changes: [] }
   | { status: 'valid'; changes: ContinuityStateChange[] }
   | { status: 'invalid'; changes: [] };
+
+/** Fill omitted timelines only when exact anchors and evidence uniquely determine their scope. */
+export function repairMissingContinuityTimelines(input: {
+  raw: string;
+  prose: string;
+  scopes: Array<ContinuityBoundary & { beforeTimeline: string; afterTimeline: string }>;
+  allowedTimelines: ReadonlySet<string>;
+  defaultTimeline: string;
+}): string | undefined {
+  if (!input.scopes.length) return undefined;
+  let parsed: { changes?: unknown };
+  try {
+    parsed = JSON.parse(input.raw) as { changes?: unknown };
+  } catch {
+    return undefined;
+  }
+  if (!parsed || !Array.isArray(parsed.changes) || !parsed.changes.length) return undefined;
+  const uniquePosition = (value: string): number => {
+    const position = input.prose.indexOf(value);
+    return position >= 0 && input.prose.indexOf(value, position + 1) < 0 ? position : -1;
+  };
+  let previousEnd = 0;
+  const anchors: Array<{ start: number; end: number; before: string; after: string }> = [];
+  for (const scope of input.scopes) {
+    if (!scope.anchor) return undefined;
+    if (anchors.length && anchors[anchors.length - 1]!.after !== scope.beforeTimeline)
+      return undefined;
+    const start = uniquePosition(scope.anchor);
+    if (start < previousEnd) return undefined;
+    const end = start + scope.anchor.length;
+    anchors.push({ start, end, before: scope.beforeTimeline, after: scope.afterTimeline });
+    previousEnd = end;
+  }
+  let repaired = false;
+  const changes: unknown[] = [];
+  for (const raw of parsed.changes) {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const item = raw as Record<string, unknown>;
+    if (item.timeline !== undefined && typeof item.timeline !== 'string') return undefined;
+    const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
+    if (!evidence) return undefined;
+    const start = uniquePosition(evidence);
+    if (start < 0) return undefined;
+    const end = start + evidence.length;
+    let timeline = anchors[0]!.before;
+    for (const anchor of anchors) {
+      if (end <= anchor.start) break;
+      if (start < anchor.end) return undefined;
+      timeline = anchor.after;
+    }
+    const explicit = typeof item.timeline === 'string' ? item.timeline.trim() : '';
+    if (explicit && explicit !== timeline) return undefined;
+    changes.push({ ...item, timeline });
+    if (!explicit) repaired = true;
+  }
+  if (!repaired) return undefined;
+  const result = JSON.stringify({ ...parsed, changes });
+  return validateContinuityStateTail(
+    result,
+    input.prose,
+    input.allowedTimelines,
+    input.defaultTimeline,
+    true
+  ).status === 'valid'
+    ? result
+    : undefined;
+}
 
 export function validateContinuityStateTail(
   rawTail: string,
@@ -84,7 +156,7 @@ export function validateContinuityStateTail(
     const timeline = hasTimeline ? String(item.timeline).trim() : defaultTimeline;
     if (
       !subject ||
-      !ALLOWED_FIELDS.has(field) ||
+      !isContinuityStateField(field) ||
       !value ||
       !evidence ||
       evidence.length > 120 ||
@@ -97,6 +169,42 @@ export function validateContinuityStateTail(
     changes.push({ subject, field, value, evidence, timeline });
   }
   return { status: 'valid', changes };
+}
+
+/** Review-only recovery; the original result remains authoritative if extraction fails. */
+export async function recoverContinuityStateTail(input: {
+  raw: string;
+  prose: string;
+  allowedTimelines: ReadonlySet<string>;
+  defaultTimeline: string;
+  requireTimeline: boolean;
+  establishFacts: boolean;
+  extract: () => Promise<string>;
+}): Promise<{ raw: string; validation: ContinuityTailValidation }> {
+  const validate = (raw: string) =>
+    validateContinuityStateTail(
+      raw,
+      input.prose,
+      input.allowedTimelines,
+      input.defaultTimeline,
+      input.requireTimeline
+    );
+  const original = validate(input.raw);
+  if (original.status === 'valid' || (original.status === 'valid-empty' && !input.establishFacts)) {
+    return { raw: input.raw, validation: original };
+  }
+  try {
+    const raw = await input.extract();
+    const validation = validate(raw);
+    if (validation.status !== 'invalid') return { raw, validation };
+  } catch {
+    // The draft remains usable; preserve the original known/unknown state.
+  }
+  return { raw: input.raw, validation: original };
+}
+
+function continuityStateKey(timeline: string, subject: string, field: string): string {
+  return JSON.stringify([timeline, subject, field]);
 }
 
 export class ContinuityStateStore {
@@ -116,7 +224,12 @@ export class ContinuityStateStore {
 
   static restore(snapshot: ContinuityStateSnapshot): ContinuityStateStore {
     const state = new ContinuityStateStore();
-    for (const [key, value] of snapshot.entries) state.entries.set(key, { ...value });
+    // Rebuild keys so older file checkpoints with NUL separators can be saved in PostgreSQL.
+    for (const [, value] of snapshot.entries) {
+      state.entries.set(continuityStateKey(value.timeline, value.subject, value.field), {
+        ...value,
+      });
+    }
     state.sequence = snapshot.sequence;
     state.activeTimeline = snapshot.activeTimeline;
     state.returnTimelines.push(...snapshot.returnTimelines);
@@ -191,7 +304,7 @@ export class ContinuityStateStore {
     }
     for (const change of validation.changes) {
       const timeline = change.timeline ?? this.activeTimeline;
-      this.entries.set(`${timeline}\u0000${change.subject}\u0000${change.field}`, {
+      this.entries.set(continuityStateKey(timeline, change.subject, change.field), {
         ...change,
         timeline,
         certainty: timeline === this.activeTimeline ? 'current' : 'last-known',
@@ -233,7 +346,7 @@ export class ContinuityStateStore {
   private cloneTimelineAsLastKnown(sourceTimeline: string, targetTimeline: string): void {
     for (const entry of [...this.entries.values()]) {
       if (entry.timeline !== sourceTimeline) continue;
-      this.entries.set(`${targetTimeline}\u0000${entry.subject}\u0000${entry.field}`, {
+      this.entries.set(continuityStateKey(targetTimeline, entry.subject, entry.field), {
         ...entry,
         timeline: targetTimeline,
         certainty: 'last-known',

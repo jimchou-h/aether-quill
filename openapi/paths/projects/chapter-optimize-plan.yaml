@@ -7,6 +7,7 @@ post:
     connection active (avoids proxy idle timeouts). Original chapter text is always injected into the prompt.
     When `currentPlanText` and `revisionFeedback` are both provided, the model revises the current
     editable plan instead of starting from the initial plan, allowing repeated adjustment rounds.
+    The reported segment count is the number of source segments used for diagnosis.
 
     SSE event sequence:
       - `data: {"event":"stage","stage":"syncing_context|retrieving|waiting_llm"}` (prep before LLM stream; may arrive before `start`)

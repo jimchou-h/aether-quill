@@ -42,7 +42,6 @@ import {
   buildAppearingPersonaInjection,
   type KnowledgeDocForPersonaInject,
 } from './appearing-persona-injection';
-import { recallCrossChapterMemory, type ContextEventCard } from './cross-chapter-memory';
 
 export type NarrativeContextMeta = {
   included_evidence_ids: string[];
@@ -95,11 +94,6 @@ export type NarrativeContextBuildInput = {
   includeAppearingStaticCards?: boolean;
   evidenceDocumentIds?: string[];
   selectedEvidenceIds?: ReadonlySet<string>;
-  /** 事件卡跨章记忆（开关打开时才应传入） */
-  eventCards?: ContextEventCard[];
-  eventCardMemoryEnabled?: boolean;
-  /** 召回 query（优化要求 / 结构匹配文本等） */
-  eventCardQueryText?: string;
   /** 讨论采纳并已复核的前文依据块（正文生成时与小章节摘要去重） */
   discussionEvidenceText?: string;
   /** 讨论依据已占用的章号：近期摘要中同章情节不再重复注入 */
@@ -215,24 +209,6 @@ export async function buildNarrativeContextText(
     includedEvidenceIds.push(`prior_tail:${priorTail.chapterNo ?? currentChapterNo - 1}`);
   } else if (currentChapterNo && currentChapterNo > 1 && tailChars > 0) {
     priorTail = { ...priorTail, skipped: true };
-  }
-
-  // §1b 跨章事件卡记忆（默认关；打开后才注入，不替换近期摘要）
-  if (
-    input.eventCardMemoryEnabled &&
-    currentChapterNo &&
-    currentChapterNo > 0 &&
-    (input.eventCards?.length ?? 0) > 0
-  ) {
-    const recalled = recallCrossChapterMemory({
-      cards: input.eventCards ?? [],
-      currentChapterNo,
-      appearingCharacters: appearingNames,
-      queryText: input.eventCardQueryText ?? input.outlineMatchingQuery ?? '',
-    });
-    if (recalled.blockText) {
-      sections.push(recalled.blockText);
-    }
   }
 
   // §5 前置：出场人物合并注入（静态卡 + 动态快照），成功则跳过全局快照与单 active 全文
