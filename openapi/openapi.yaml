@@ -43,6 +43,8 @@ paths:
     $ref: './paths/projects/by-id.yaml'
   /api/projects/{id}/author-operations/{operationId}/usage:
     $ref: './paths/projects/author-operation-usage.yaml'
+  /api/projects/{id}/token-usage:
+    $ref: './paths/projects/project-token-usage.yaml'
   /api/projects/{id}/settings:
     $ref: './paths/projects/project-settings.yaml'
   /api/projects/{id}/workspace:
@@ -147,6 +149,8 @@ paths:
     $ref: './paths/projects/chapter-optimize-plan.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/draft:
     $ref: './paths/projects/chapter-optimize-draft.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review:
+    $ref: './paths/projects/chapter-optimize-segment-review.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/review:
     $ref: './paths/projects/chapter-optimize-review.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/continuity-review:
@@ -649,6 +653,8 @@ components:
                 minimum: 0
         totalTokens:
           type: integer
+          nullable: true
+          description: Known text-model usage; null when unavailable or all requests lack receipts.
           minimum: 0
         generationTotal:
           type: integer
@@ -2188,6 +2194,10 @@ components:
         - $ref: '#/components/schemas/WriteChapterTaskFields'
         - type: object
           properties:
+            operationId:
+              type: string
+              format: uuid
+              description: Stable identifier for this author writing operation.
             selectedEvidenceIds:
               type: array
               items:
@@ -2261,6 +2271,10 @@ components:
         - task
         - confirmedOutlineText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Same identifier as the associated outline operation.
         projectId:
           type: string
         task:
@@ -2717,6 +2731,10 @@ components:
         - baseUpdatedAt
         - sourceText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -2780,6 +2798,10 @@ components:
         - baseUpdatedAt
         - sourceText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -2826,6 +2848,10 @@ components:
         - profile
         - rangeText
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         instruction:
           type: string
           minLength: 1
@@ -3094,6 +3120,10 @@ components:
         - instruction
         - profile
       properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Author operation ID shared by scene draft, checks and fixes.
         spanText:
           type: string
           minLength: 1

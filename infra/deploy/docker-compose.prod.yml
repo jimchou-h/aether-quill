@@ -94,10 +94,13 @@ services:
     build: *app-build
     restart: unless-stopped
     working_dir: /app/services/rag-orchestrator
+    volumes:
+      - rag_data:/app/services/rag-orchestrator/data
     command: ["node", "dist/main.js"]
     env_file: ../../.env
     environment:
       NODE_ENV: production
+      REDIS_URL: redis://redis:6379
       API_BASE_URL: http://api:3000
       QDRANT_URL: http://qdrant:6333
     depends_on:
@@ -146,3 +149,4 @@ volumes:
   redis_data:
   qdrant_data:
   api_data:
+  rag_data:

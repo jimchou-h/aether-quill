@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import type { Server } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import axios from 'axios';
 import { VectorStore } from '../retrieval/vector-store';
@@ -302,7 +303,7 @@ test('generate endpoint applies segment anchors to final message and trace', asy
         );
       }
     } finally {
-      rmSync(tempCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm(tempCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 });

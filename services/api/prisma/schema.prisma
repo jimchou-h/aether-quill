@@ -344,3 +344,23 @@ model ChapterRefinementRun {
   @@index([expiresAt], map: "chapter_refinement_runs_expires_at_idx")
   @@map("chapter_refinement_runs")
 }
+
+// AQ-405: durable, author-scoped segmented review draft and CAS checkpoint.
+model ChapterReviewSession {
+  id              String   @id
+  projectId       String   @map("project_id")
+  chapterNo       Int      @map("chapter_no")
+  userId          String   @map("user_id")
+  revision        Int
+  status          String
+  baseUpdatedAt   DateTime @map("base_updated_at")
+  baseContentHash String   @map("base_content_hash")
+  operationId     String   @map("operation_id")
+  snapshotJson    Json     @map("snapshot_json")
+  checkpointJson  Json     @map("checkpoint_json")
+  createdAt       DateTime @map("created_at")
+  updatedAt       DateTime @map("updated_at")
+
+  @@index([projectId, chapterNo, userId, updatedAt], map: "chapter_review_sessions_scope_idx")
+  @@map("chapter_review_sessions")
+}

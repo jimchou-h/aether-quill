@@ -83,6 +83,18 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/token-usage')
+  getProjectTokenUsage(
+    @Param('id') id: string,
+    @Query('page') page: string,
+    @Query('cutoff') cutoff: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    if (!req.user?.userId) throw new Error('User not authenticated');
+    return this.projectsService.getProjectTokenUsage(id, req.user.userId, page, cutoff);
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Get(':id')
   findOne(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
     const userId = req.user?.userId;
@@ -474,6 +486,119 @@ export class ProjectsController {
   }
 
   @UseGuards(JwtAuthGuard)
+  @Get(':id/knowledge/chapters/:chapterNo/optimize/segment-review')
+  async getSegmentReview(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Request() req: AuthenticatedRequest
+  ) {
+    if (!req.user?.userId) throw new BadRequestException('缺少作者身份');
+    return this.projectsService.getSegmentReview(id, Number(chapterNo), req.user.userId);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/knowledge/chapters/:chapterNo/optimize/segment-review')
+  async segmentReview(
+    @Param('id') id: string,
+    @Param('chapterNo') chapterNo: string,
+    @Body()
+    data: {
+      action?: string;
+      instruction?: string;
+      sessionId?: string;
+      text?: string;
+      expectedIndex?: number;
+      changes?: import('./direct-rewrite-continuity-state').ContinuityStateChange[];
+      stateUnknown?: boolean;
+      revision?: number;
+      clientRequestId?: string;
+      appearingCharacters?: string[];
+      selectedEventIds?: string[];
+    },
+    @Request() req: AuthenticatedRequest
+  ) {
+    const userId = req.user?.userId;
+    if (!userId) throw new BadRequestException('缺少作者身份');
+    if (
+      !data.clientRequestId?.trim() ||
+      (data.action !== 'start' && !Number.isInteger(data.revision))
+    )
+      throw new BadRequestException('缺少操作标识或会话版本');
+    if (data.action === 'start') {
+      return this.projectsService.startSegmentReview(
+        id,
+        Number(chapterNo),
+        data.instruction ?? '',
+        userId,
+        data.appearingCharacters,
+        data.selectedEventIds,
+        data.clientRequestId
+      );
+    }
+    if (data.action === 'rewrite' && data.sessionId && Number.isInteger(data.expectedIndex)) {
+      return this.projectsService.rewriteSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.expectedIndex!,
+        userId,
+        data.revision,
+        data.clientRequestId
+      );
+    }
+    if (
+      data.action === 'continue' &&
+      data.sessionId &&
+      typeof data.text === 'string' &&
+      Number.isInteger(data.expectedIndex)
+    ) {
+      return this.projectsService.confirmSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.text,
+        data.expectedIndex!,
+        userId,
+        data.changes,
+        data.stateUnknown === true,
+        data.revision,
+        data.clientRequestId
+      );
+    }
+    if (data.action === 'cancel' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.cancelSegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        userId,
+        data.clientRequestId
+      );
+    }
+    if (data.action === 'apply' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.applySegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        data.clientRequestId,
+        userId
+      );
+    }
+    if (data.action === 'retry' && data.sessionId && Number.isInteger(data.revision)) {
+      return this.projectsService.retrySegmentReview(
+        id,
+        Number(chapterNo),
+        data.sessionId,
+        data.revision!,
+        userId,
+        data.clientRequestId
+      );
+    }
+    throw new BadRequestException('无效的逐段改写请求');
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/:chapterNo/optimize/draft')
   async optimizeChapterDraft(
     @Param('id') id: string,
@@ -583,6 +708,7 @@ export class ProjectsController {
       baseUpdatedAt?: string;
       sourceText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -624,7 +750,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '按场创编方案生成失败';
@@ -648,6 +775,7 @@ export class ProjectsController {
       baseUpdatedAt?: string;
       sourceText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
       mode?: string;
       planText?: string;
     },
@@ -704,7 +832,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '按场成稿生成失败';
@@ -725,6 +854,7 @@ export class ProjectsController {
       profile?: string;
       rangeText?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest
   ) {
@@ -803,6 +933,7 @@ export class ProjectsController {
       beforeContext?: string;
       afterContext?: string;
       appearingCharacters?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -844,7 +975,8 @@ export class ProjectsController {
           onError: (message) => {
             writeEvent({ event: 'error', data: message });
           },
-        }
+        },
+        sse.abortSignal
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : '点句修复失败';
@@ -1446,6 +1578,7 @@ export class ProjectsController {
     body: {
       actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
       expectedContentHash?: string;
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
@@ -1454,16 +1587,22 @@ export class ProjectsController {
     const sse = createSseStreamContext(req, res);
 
     try {
-      const result = await this.projectsService.executeChapterAfterSave(
+      const result = await this.projectsService.runWithAfterSaveUsage(
         id,
         Number(chapterNo),
-        body,
-        userId,
-        (event) => {
-          if (!sse.isAborted()) {
-            sse.writeEvent(event as Record<string, unknown>);
-          }
-        }
+        body?.operationId,
+        () =>
+          this.projectsService.executeChapterAfterSave(
+            id,
+            Number(chapterNo),
+            body,
+            userId,
+            (event) => {
+              if (!sse.isAborted()) {
+                sse.writeEvent(event as Record<string, unknown>);
+              }
+            }
+          )
       );
       if (!sse.isAborted()) {
         sse.writeEvent({ event: 'done', completed: result.completed });
@@ -1552,6 +1691,7 @@ export class ProjectsController {
       appearingCharacters?: string[];
       selectedEventIds?: string[];
       selectedEvidenceIds?: string[];
+      operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse

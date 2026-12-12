@@ -853,6 +853,7 @@ async function handleAcceptDraft() {
   const scopeAtSave = taskScope.value;
   const projectAtSave = projectId.value;
   const chNo = generationStore.chapterNo;
+  const operationId = generationStore.authorOperationId;
   const content = generationStore.draftText;
   const saved = await generationStore.acceptDraft(projectAtSave, chNo);
   if (scopeAtSave !== taskScope.value) return;
@@ -881,20 +882,26 @@ async function handleAcceptDraft() {
     run: async ({ actions, onProgress }) => {
       let lastError: string | null = null;
       let doneCompleted = true;
-      await apiClient.chapterAfterSaveSSE(projectId.value, chNo, actions, {
-        onProgress: (event) => {
-          if (event.status === 'started') {
-            return;
-          }
-          onProgress(event);
+      await apiClient.chapterAfterSaveSSE(
+        projectId.value,
+        chNo,
+        actions,
+        {
+          onProgress: (event) => {
+            if (event.status === 'started') {
+              return;
+            }
+            onProgress(event);
+          },
+          onDone: (result) => {
+            doneCompleted = result.completed;
+          },
+          onError: (message) => {
+            lastError = message;
+          },
         },
-        onDone: (result) => {
-          doneCompleted = result.completed;
-        },
-        onError: (message) => {
-          lastError = message;
-        },
-      });
+        { operationId }
+      );
       if (lastError) {
         throw new Error(lastError);
       }

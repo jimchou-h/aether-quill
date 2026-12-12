@@ -6,6 +6,8 @@ test('retains the form and the submitted outline task across project pages', asy
   const drafts: Array<{ task: Record<string, unknown>; confirmedOutlineText?: string }> = [];
   const outlines: Array<Record<string, unknown>> = [];
   const saved: Array<Record<string, unknown>> = [];
+  const afterSave: Array<Record<string, unknown>> = [];
+  page.on('dialog', (dialog) => dialog.accept());
   await page.addInitScript(() => localStorage.setItem('token', 'writing-session-fixture'));
   await page.route('https://fonts.googleapis.com/**', (route) => route.abort());
   await page.route('**/api/**', (route) => route.abort());
@@ -38,8 +40,20 @@ test('retains the form and the submitted outline task across project pages', asy
     return route.fulfill({
       json: {
         code: 0,
-        data: { chapterNo: 7, title: '第7章', content: '作者修改后的正文\n第二段' },
+        data: {
+          chapterNo: 7,
+          title: '第7章',
+          content: '作者修改后的正文\n第二段',
+          pendingActions: [{ type: 'persona', label: '更新人物', estimatedTokens: 1 }],
+        },
       },
+    });
+  });
+  await page.route(`${base}/knowledge/chapters/7/after-save`, (route) => {
+    afterSave.push(route.request().postDataJSON());
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'data: {"event":"done","completed":true}\n\n',
     });
   });
   await page.route(`${base}/write-context-readiness?*`, (route) =>
@@ -104,7 +118,10 @@ test('retains the form and the submitted outline task across project pages', asy
 
   await page.getByRole('button', { name: /生成章节大纲/ }).click();
   await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
-  await page.getByRole('dialog', { name: '检索预览' }).getByRole('button', { name: /取\s*消/ }).click();
+  await page
+    .getByRole('dialog', { name: '检索预览' })
+    .getByRole('button', { name: /取\s*消/ })
+    .click();
   expect(outlines).toHaveLength(0);
   await page.getByRole('button', { name: /生成章节大纲/ }).click();
   await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
@@ -124,7 +141,10 @@ test('retains the form and the submitted outline task across project pages', asy
   await expect(page.getByRole('textbox', { name: '本章目标' })).toHaveValue('未提交的新目标');
   await page.getByRole('button', { name: '生成正文', exact: true }).click();
   await page.getByRole('checkbox', { name: /证据甲/ }).uncheck();
-  await page.getByRole('dialog', { name: '检索预览' }).getByRole('button', { name: /取\s*消/ }).click();
+  await page
+    .getByRole('dialog', { name: '检索预览' })
+    .getByRole('button', { name: /取\s*消/ })
+    .click();
   expect(drafts).toHaveLength(0);
   await page.getByRole('button', { name: '生成正文', exact: true }).click();
   await page.getByRole('checkbox', { name: /证据甲/ }).uncheck();
@@ -132,7 +152,12 @@ test('retains the form and the submitted outline task across project pages', asy
   await expect
     .poll(() => drafts.at(-1))
     .toMatchObject({
-      task: { chapterNo: 7, goal: '寻找失落的信', pov: '林策第一人称', selectedEvidenceIds: ['doc-b'] },
+      task: {
+        chapterNo: 7,
+        goal: '寻找失落的信',
+        pov: '林策第一人称',
+        selectedEvidenceIds: ['doc-b'],
+      },
       confirmedOutlineText: '作者确认的大纲',
     });
   const editor = page.getByRole('textbox', { name: '编辑正文草稿' });
@@ -159,4 +184,10 @@ test('retains the form and the submitted outline task across project pages', asy
   await expect
     .poll(() => saved.at(-1))
     .toMatchObject({ chapterNo: 7, content: '作者修改后的正文\n第二段' });
+  await expect.poll(() => afterSave.length).toBe(1);
+  expect(outlines[0]?.operationId).toMatch(/^[0-9a-f-]{36}$/);
+  expect((drafts[0] as unknown as { operationId: string }).operationId).toBe(
+    outlines[0]?.operationId
+  );
+  expect(afterSave[0]?.operationId).toBe(outlines[0]?.operationId);
 });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import axios from 'axios';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { ProjectsService, type ChapterRecord, type PersonaRecord } from './projects.service';
 import { hashChapterContent } from './chapter-content-hash.util';
 
@@ -428,4 +429,34 @@ test('回退路径：提取成功写入快照与状态，未见人物章节不�
   ).applyFallbackPersonaChapterSync(PROJECT_ID, absent, roster, 2, '沈砚披着斗篷走进城门。');
   assert.equal(absent.chapterStates, undefined);
   assert.deepEqual(absent.appearedChapterNos, []);
+});
+
+test('新章保存后人物提取沿用作者操作，独立请求不继承', async (t) => {
+  const { service, internals } = createHarness();
+  Reflect.deleteProperty(internals, 'syncPersonaGraphFromChapter');
+  (
+    internals as unknown as { afterSaveUsageScope: AsyncLocalStorage<unknown> }
+  ).afterSaveUsageScope = new AsyncLocalStorage();
+  (internals as unknown as { getRagOrchestratorUrl: () => string }).getRagOrchestratorUrl = () =>
+    'http://mock';
+  const bodies: Array<Record<string, unknown>> = [];
+  t.mock.method(axios, 'post', async (_url: string, data: unknown) => {
+    bodies.push(data as Record<string, unknown>);
+    return {
+      data: { personas: [{ name: '沈砚', appeared: true, snapshot: { clothing: '斗篷' } }] },
+    } as never;
+  });
+  const operationId = 'c22fb843-e3bb-4de4-9a9a-c9a518e717ff';
+  await service.runWithAfterSaveUsage(PROJECT_ID, 2, operationId, () =>
+    service.executeChapterAfterSave(PROJECT_ID, 2, { actions: ['persona'] })
+  );
+  await service.runWithAfterSaveUsage(PROJECT_ID, 2, undefined, () =>
+    service.executeChapterAfterSave(PROJECT_ID, 2, { actions: ['persona'] })
+  );
+  assert.equal(bodies[0]?.operationId, operationId);
+  assert.equal(bodies[0]?.phase, 'persona-state');
+  assert.equal(bodies[0]?.chapterNo, 2);
+  assert.match(String(bodies[1]?.operationId), /^[0-9a-f-]{36}$/);
+  assert.notEqual(bodies[1]?.operationId, operationId);
+  assert.equal(bodies[1]?.operationType, 'post-processing');
 });

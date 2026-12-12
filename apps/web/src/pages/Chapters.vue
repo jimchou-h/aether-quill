@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router';
 import {
   apiClient,
   type ChapterItem,
+  type PersonaItem,
   type ChapterPendingAction,
   type ChapterSummarySource,
   type SummaryJob,
@@ -60,6 +61,34 @@ const draftScope = computed(() =>
 );
 
 const chapters = ref<ChapterItem[]>([]);
+const personas = ref<PersonaItem[]>([]);
+const personasLoading = ref(false);
+const personasError = ref(false);
+const updatingPersonaChapterNo = ref<number | null>(null);
+let personaRead = 0;
+async function loadPersonas() {
+  const read = ++personaRead;
+  const project = projectId.value;
+  personasLoading.value = true;
+  personasError.value = false;
+  try {
+    const result = await apiClient.getPersonas(project);
+    if (!Array.isArray(result)) throw new Error('无效的人物数据');
+    if (read === personaRead && project === projectId.value) personas.value = result;
+  } catch {
+    if (read === personaRead && project === projectId.value) personasError.value = true;
+  } finally {
+    if (read === personaRead && project === projectId.value) personasLoading.value = false;
+  }
+}
+watch(
+  projectId,
+  () => {
+    personas.value = [];
+    void loadPersonas();
+  },
+  { immediate: true }
+);
 const loading = ref(false);
 const submitting = ref(false);
 const savingChapterNo = ref<number | null>(null);
@@ -178,15 +207,25 @@ async function runChapterAfterSaveIfConfirmed(
 }
 
 async function handleUpdatePersonaStates(chapterNo: number) {
+  if (updatingPersonaChapterNo.value !== null) return;
+  const project = projectId.value;
   errorMessage.value = '';
   message.value = '';
-  const outcome = await runChapterAfterSaveIfConfirmed(
-    chapterNo,
-    [{ type: 'persona', label: '更新人物出场与状态', estimatedTokens: 800 }],
-    false
-  );
-  if (outcome === 'ran') {
-    message.value = presentSuccess(`第 ${chapterNo} 章人物状态提取已完成`);
+  updatingPersonaChapterNo.value = chapterNo;
+  try {
+    const outcome = await runChapterAfterSaveIfConfirmed(
+      chapterNo,
+      [{ type: 'persona', label: '更新人物出场与状态', estimatedTokens: 800 }],
+      false,
+      chapters.value.find((chapter) => chapter.chapterNo === chapterNo)?.contentHash
+    );
+    if (project !== projectId.value) return;
+    await loadPersonas();
+    if (project === projectId.value && outcome === 'ran') {
+      message.value = presentSuccess('第 ' + chapterNo + ' 章人物状态提取已完成');
+    }
+  } finally {
+    updatingPersonaChapterNo.value = null;
   }
 }
 
@@ -1048,6 +1087,10 @@ onUnmounted(() => {
       :draft-scope="draftScope"
       :chapters="chapters"
       :loading="loading"
+      :personas="personas"
+      :personas-loading="personasLoading"
+      :personas-error="personasError"
+      :updating-persona-chapter-no="updatingPersonaChapterNo"
       :selected-chapter-no="selectedChapterNo"
       :summarizing-chapter-no="summarizingChapterNo"
       :generating-relation-chapter-no="generatingRelationChapterNo"
@@ -1057,6 +1100,7 @@ onUnmounted(() => {
       :summary-saving-chapter-no="summarySavingChapterNo"
       :summary-editing-chapter-no="summaryEditingChapterNo"
       :summary-form-error="summaryFormError"
+      @retry-personas="loadPersonas"
       @select="selectedChapterNo = $event"
       @summarize="handleSummarizeChapter"
       @update-persona-states="handleUpdatePersonaStates"

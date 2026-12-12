@@ -80,6 +80,22 @@ const emit = defineEmits<{
 }>();
 
 const step = shallowRef<WorkbenchStep>('range');
+const operationId = shallowRef('');
+const draftOperationId = shallowRef('');
+function newSceneOperation() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
 const creationMode = shallowRef<WorkbenchCreationMode>('prose');
 const instruction = shallowRef('');
 const planText = shallowRef('');
@@ -226,6 +242,8 @@ function clearInterruptHandler() {
 
 function resetState() {
   step.value = 'range';
+  operationId.value = '';
+  draftOperationId.value = '';
   creationMode.value = 'prose';
   instruction.value = '';
   planText.value = '';
@@ -266,7 +284,12 @@ watch(
   { immediate: true }
 );
 
+watch([() => props.projectId, () => props.chapter?.chapterNo], () => {
+  if (props.visible) resetState();
+});
+
 watch(creationMode, () => {
+  operationId.value = '';
   planConfirmed.value = false;
   if (step.value === 'plan') {
     step.value = 'range';
@@ -318,6 +341,7 @@ function captureFrozenRange() {
   rangeEnd.value = end;
   hasRange.value = true;
   errorMessage.value = '';
+  if (changed) operationId.value = '';
   if (changed && planConfirmed.value) {
     planConfirmed.value = false;
   }
@@ -375,6 +399,7 @@ async function generateScenePlan() {
     return;
   }
 
+  operationId.value = newSceneOperation();
   planning.value = true;
   errorMessage.value = '';
   statusText.value = '正在生成创编方案…';
@@ -390,6 +415,7 @@ async function generateScenePlan() {
       props.projectId,
       chapter.chapterNo,
       {
+        operationId: operationId.value,
         instruction: instruction.value.trim(),
         profile: draftProfile.value,
         startOffset: rangeStart.value,
@@ -502,6 +528,8 @@ async function generateRangeDraft() {
     return;
   }
 
+  if (!isSceneMode.value || !operationId.value) operationId.value = newSceneOperation();
+  draftOperationId.value = operationId.value;
   generating.value = true;
   errorMessage.value = '';
   statusText.value = '正在生成范围内成稿…';
@@ -523,6 +551,7 @@ async function generateRangeDraft() {
       {
         instruction: instruction.value.trim(),
         profile: draftProfile.value,
+        operationId: operationId.value,
         ...buildWorkbenchDraftModeFields(creationMode.value, planText.value),
         startOffset: rangeStart.value,
         endOffset: rangeEnd.value,
@@ -638,6 +667,7 @@ async function runReview() {
 
   try {
     const result = await apiClient.reviewWorkbenchRange(props.projectId, chapter.chapterNo, {
+      operationId: draftOperationId.value,
       profile: reviewProfile.value,
       rangeText: rangeDraft.value,
       ...(instruction.value.trim() ? { instruction: instruction.value.trim() } : {}),
@@ -707,6 +737,7 @@ async function rewriteSpan(input: {
       props.projectId,
       chapter.chapterNo,
       {
+        operationId: draftOperationId.value,
         spanText,
         instruction: input.instructionText.trim(),
         profile: draftProfile.value,

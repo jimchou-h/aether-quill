@@ -23,12 +23,21 @@ import {
 import { isSseAbortError } from '../utils/sseStream';
 import { presentError, presentErrorFromCaught } from '../utils/pageFeedback';
 
+function newAuthorOperationId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export type GenerationStatus = 'idle' | 'streaming' | 'done' | 'error';
 export type OutlineStatus = 'idle' | 'streaming' | 'done' | 'error';
 
 export const useGenerationStore = defineStore('generation', () => {
   const status = ref<GenerationStatus>('idle');
   const traceId = ref('');
+  const authorOperationId = ref('');
   const chapterNo = ref(1);
   const draftText = ref('');
   const originalDraftText = ref('');
@@ -92,6 +101,7 @@ export const useGenerationStore = defineStore('generation', () => {
   }
 
   function resetOutline() {
+    authorOperationId.value = '';
     outlineEvidenceSelection.value = undefined;
     outlineStreamToken += 1;
     outlineStatus.value = 'idle';
@@ -146,6 +156,7 @@ export const useGenerationStore = defineStore('generation', () => {
     interruptStreaming();
     resetDraft();
     outlineStreamToken += 1;
+    authorOperationId.value = newAuthorOperationId();
     outlineStatus.value = 'done';
     outlineText.value = input.outlineText.trim();
     outlineId.value = input.outlineId || `discussion-${input.chapterNo}`;
@@ -197,6 +208,7 @@ export const useGenerationStore = defineStore('generation', () => {
   async function generateOutline(projectId: string, task: WriteTask) {
     resetOutline();
     resetDraft();
+    authorOperationId.value = newAuthorOperationId();
     outlineStatus.value = 'streaming';
     outlineText.value = '';
     chapterNo.value = task.chapterNo;
@@ -208,7 +220,7 @@ export const useGenerationStore = defineStore('generation', () => {
     try {
       await apiClient.generateWriteOutlineSSE(
         projectId,
-        task,
+        { ...task, operationId: authorOperationId.value },
         {
           onStart: (event) => {
             if (!isCurrent()) return;
@@ -262,6 +274,8 @@ export const useGenerationStore = defineStore('generation', () => {
     }
 
     resetDraft();
+    if (!authorOperationId.value || chapterNo.value !== task.chapterNo)
+      authorOperationId.value = newAuthorOperationId();
     chapterNo.value = task.chapterNo;
     status.value = 'streaming';
     draftText.value = '';
@@ -281,6 +295,7 @@ export const useGenerationStore = defineStore('generation', () => {
         projectId,
         task,
         {
+          operationId: authorOperationId.value,
           confirmedOutlineText: outlineText.value.trim(),
           outlineId: outlineId.value || undefined,
           outlineTraceId: outlineTraceId.value || undefined,
@@ -418,6 +433,7 @@ export const useGenerationStore = defineStore('generation', () => {
     draftEvidenceSelection,
     status,
     traceId,
+    authorOperationId,
     chapterNo,
     draftText,
     draftEdited,

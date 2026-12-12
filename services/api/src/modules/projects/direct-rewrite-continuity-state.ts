@@ -37,6 +37,12 @@ interface ContinuityStateEntry extends ContinuityStateChange {
   sequence: number;
   timeline: string;
 }
+export interface ContinuityStateSnapshot {
+  entries: Array<[string, ContinuityStateEntry]>;
+  sequence: number;
+  activeTimeline: string;
+  returnTimelines: string[];
+}
 export type ContinuityTailValidation =
   | { status: 'valid-empty'; changes: [] }
   | { status: 'valid'; changes: ContinuityStateChange[] }
@@ -98,6 +104,33 @@ export class ContinuityStateStore {
   private sequence = 0;
   private activeTimeline = 'main';
   private readonly returnTimelines: string[] = [];
+
+  snapshot(): ContinuityStateSnapshot {
+    return {
+      entries: [...this.entries].map(([key, value]) => [key, { ...value }]),
+      sequence: this.sequence,
+      activeTimeline: this.activeTimeline,
+      returnTimelines: [...this.returnTimelines],
+    };
+  }
+
+  static restore(snapshot: ContinuityStateSnapshot): ContinuityStateStore {
+    const state = new ContinuityStateStore();
+    for (const [key, value] of snapshot.entries) state.entries.set(key, { ...value });
+    state.sequence = snapshot.sequence;
+    state.activeTimeline = snapshot.activeTimeline;
+    state.returnTimelines.push(...snapshot.returnTimelines);
+    return state;
+  }
+
+  clone(): ContinuityStateStore {
+    const copy = new ContinuityStateStore();
+    for (const [key, value] of this.entries) copy.entries.set(key, { ...value });
+    copy.sequence = this.sequence;
+    copy.activeTimeline = this.activeTimeline;
+    copy.returnTimelines.push(...this.returnTimelines);
+    return copy;
+  }
 
   beginSegment(
     boundaries: ContinuityBoundary[],

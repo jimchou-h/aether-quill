@@ -71,6 +71,7 @@ interface DiscussionDraftBody {
   confirmedOutlineText?: string;
   outlineId?: string;
   outlineTraceId?: string;
+  operationId?: string;
   discussionSources?: DiscussionEvidenceRef[];
   selectedEventIds?: string[];
 }
@@ -231,6 +232,9 @@ export class NextChapterDiscussionController {
             confirmedOutlineText,
             outlineId: body?.outlineId,
             outlineTraceId: body?.outlineTraceId,
+            operationId: body?.operationId,
+            operationType: 'new-chapter',
+            phase: 'draft',
             discussionSources: reconciled.discussionSources,
             discussionStaleChapterNos: reconciled.staleChapterNos,
           }),

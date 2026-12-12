@@ -256,10 +256,39 @@ async function requestAuthorizedSse(
 export interface ProjectWritingStats {
   totalCharCount: number;
   chapterCharCounts: Array<{ chapterNo: number; charCount: number }>;
-  totalTokens: number;
+  totalTokens: number | null;
   generationTotal: number;
   generationCompleted: number;
   generationFailed: number;
+}
+
+export interface ProjectTokenUsage {
+  cutoff: string;
+  capturedSince: string;
+  page: number;
+  pages: number;
+  total: {
+    attempts: number;
+    input: { tokens?: number; covered: number };
+    output: { tokens?: number; covered: number };
+    cache: { tokens?: number; covered: number };
+  };
+  operations: Array<{
+    operationId: string;
+    createdAt: string;
+    history?: { input: number; output: number; count: number };
+    attempts: Array<{
+      attemptId: string;
+      phase: string;
+      model: string;
+      status?: string;
+      chapterNo?: number;
+      segmentNo?: number;
+      operationType?: string;
+      usage?: { inputTokens?: number; outputTokens?: number; cacheTokens?: number };
+    }>;
+    events: Array<{ eventId: string; phase: string; result: string; segmentNo?: number }>;
+  }>;
 }
 
 /**
@@ -405,8 +434,58 @@ http.interceptors.response.use(
   }
 );
 
+export interface SegmentReviewChange {
+  subject: string;
+  field: string;
+  value: string;
+  evidence: string;
+  timeline?: string;
+}
+export interface SegmentReviewSession {
+  id: string;
+  revision: number;
+  status: 'waiting' | 'generating' | 'complete' | 'cancelled' | 'failed' | 'applied';
+  canRetry?: boolean;
+  chapter?: ChapterItem;
+  postprocessWarning?: string;
+  baseUpdatedAt: string;
+  operationId: string;
+  confirmed: string[];
+  pending: string;
+  segmentTotal: number;
+  changes: SegmentReviewChange[];
+  stateKnown: boolean;
+  inheritedState: string;
+  timelineOptions?: Array<{ id: string; label: string }>;
+}
+export interface SegmentReviewRequest {
+  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'apply' | 'retry';
+  revision?: number;
+  clientRequestId?: string;
+  instruction?: string;
+  sessionId?: string;
+  text?: string;
+  expectedIndex?: number;
+  stateUnknown?: boolean;
+  appearingCharacters?: string[];
+  changes?: SegmentReviewChange[];
+}
+
 // Legacy API methods for backward compatibility
 export const apiClient = {
+  async getSegmentReview(projectId: string, chapterNo: number) {
+    const response = await http.get(
+      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`
+    );
+    return this.unwrapPayload<SegmentReviewSession | null>(response.data);
+  },
+  async segmentReview(projectId: string, chapterNo: number, payload: SegmentReviewRequest) {
+    const response = await http.post(
+      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
+      payload
+    );
+    return this.unwrapPayload<SegmentReviewSession | { single: true }>(response.data);
+  },
   async getAuthorOperationUsage(projectId: string, operationId: string) {
     const response = await http.get(
       `/api/projects/${encodeURIComponent(projectId)}/author-operations/${encodeURIComponent(operationId)}/usage`
@@ -481,6 +560,13 @@ export const apiClient = {
   async getProjectStats(projectId: string) {
     const response = await http.get(`/api/projects/${projectId}/stats`);
     return this.unwrapPayload<ProjectWritingStats>(response.data);
+  },
+
+  async getProjectTokenUsage(projectId: string, page = 1, cutoff?: string) {
+    const response = await http.get(`/api/projects/${projectId}/token-usage`, {
+      params: { page, cutoff },
+    });
+    return this.unwrapPayload<ProjectTokenUsage>(response.data);
   },
 
   async updateSettings(projectId: string, payload: components['schemas']['ProjectSettingsUpdate']) {
@@ -594,13 +680,17 @@ export const apiClient = {
       onDone?: (result: { completed: boolean }) => void;
       onError?: (message: string) => void;
     },
-    options?: SseStreamOptions & { expectedContentHash?: string }
+    options?: SseStreamOptions & { expectedContentHash?: string; operationId?: string }
   ): Promise<void> {
     await requestAuthorizedSse(
       `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/after-save`,
       {
         method: 'PUT',
-        body: JSON.stringify({ actions, expectedContentHash: options?.expectedContentHash }),
+        body: JSON.stringify({
+          actions,
+          expectedContentHash: options?.expectedContentHash,
+          operationId: options?.operationId,
+        }),
         signal: options?.signal,
       },
       'lines',
@@ -1247,6 +1337,7 @@ export const apiClient = {
       appearingCharacters?: string[];
       selectedEventIds?: string[];
       selectedEvidenceIds?: string[];
+      operationId?: string;
     },
     callbacks: {
       onStart?: (event: WriteChapterOutlineStartEvent) => void;
@@ -1555,6 +1646,7 @@ export const apiClient = {
       confirmedOutlineText: string;
       outlineId?: string;
       outlineTraceId?: string;
+      operationId?: string;
     },
     citations: CitationItem[],
     callbacks: SseCallbacks,
@@ -1585,6 +1677,9 @@ export const apiClient = {
           projectId,
           task,
           citations,
+          operationId: outline.operationId,
+          operationType: 'new-chapter',
+          phase: 'draft',
           confirmedOutlineText: outline.confirmedOutlineText,
           outlineId: outline.outlineId,
           outlineTraceId: outline.outlineTraceId,
@@ -2784,6 +2879,7 @@ export type ChapterOptimizeWorkbenchProfile = 'sex' | 'prose';
 export type ChapterOptimizeWorkbenchDraftMode = 'direct' | 'from-plan';
 
 export interface ChapterOptimizeWorkbenchDraftRequest {
+  operationId?: string;
   instruction: string;
   profile: ChapterOptimizeWorkbenchProfile;
   mode?: ChapterOptimizeWorkbenchDraftMode;
@@ -2796,6 +2892,7 @@ export interface ChapterOptimizeWorkbenchDraftRequest {
 }
 
 export interface ChapterOptimizeWorkbenchPlanRequest {
+  operationId?: string;
   instruction: string;
   profile?: ChapterOptimizeWorkbenchProfile;
   startOffset: number;
@@ -2806,6 +2903,7 @@ export interface ChapterOptimizeWorkbenchPlanRequest {
 }
 
 export interface ChapterOptimizeWorkbenchReviewRequest {
+  operationId?: string;
   profile: ChapterOptimizeWorkbenchProfile;
   rangeText: string;
   instruction?: string;
@@ -2813,6 +2911,7 @@ export interface ChapterOptimizeWorkbenchReviewRequest {
 }
 
 export interface ChapterOptimizeWorkbenchFixSpanRequest {
+  operationId?: string;
   spanText: string;
   instruction: string;
   profile: ChapterOptimizeWorkbenchProfile;

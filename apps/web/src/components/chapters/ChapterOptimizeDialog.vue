@@ -69,7 +69,11 @@ import ChapterOptimizeComparePane from './ChapterOptimizeComparePane.vue';
 import ChapterAiReviewPanel from './ChapterAiReviewPanel.vue';
 import ChapterRefinementPanel from './ChapterRefinementPanel.vue';
 import SseInterruptButton from '../common/SseInterruptButton.vue';
-import type { AutoLoopPromptLabCall } from '../../services/api';
+import type {
+  AutoLoopPromptLabCall,
+  SegmentReviewSession,
+  SegmentReviewRequest,
+} from '../../services/api';
 import { isChapterRefinementEntryEnabled } from '../../utils/chapterRefinement';
 import { useAuthStore } from '../../stores/auth';
 
@@ -88,6 +92,93 @@ const emit = defineEmits<{
 
 const step = shallowRef<OptimizeStep>('instruction');
 const rewriteMode = shallowRef<WritingOptimizeRewriteMode>('from-plan');
+const directExecution = shallowRef<'continuous' | 'review'>('continuous');
+const segmentReview = shallowRef<SegmentReviewSession | null>(null);
+const pendingSegmentText = shallowRef('');
+const segmentTimelineOptions = computed(() => {
+  const options = segmentReview.value?.timelineOptions;
+  if (!Array.isArray(options)) return [];
+  return options.filter(
+    (option) =>
+      typeof option.id === 'string' &&
+      option.id.trim() &&
+      typeof option.label === 'string' &&
+      option.label.trim()
+  );
+});
+let segmentRead = 0;
+let segmentRequest: { signature: string; id: string } | null = null;
+function requestId(payload: object) {
+  const signature = JSON.stringify(payload);
+  if (!segmentRequest || segmentRequest.signature !== signature)
+    segmentRequest = { signature, id: crypto.randomUUID() };
+  return segmentRequest.id;
+}
+class StaleSegmentRequest extends Error {}
+async function sendSegmentRequest(payload: SegmentReviewRequest) {
+  const chapter = props.chapter;
+  if (!chapter) throw new Error('章节不存在');
+  const epoch = ++segmentRead;
+  const project = props.projectId;
+  const isStale = () =>
+    epoch !== segmentRead ||
+    !props.visible ||
+    project !== props.projectId ||
+    chapter.chapterNo !== props.chapter?.chapterNo;
+  try {
+    const result = await apiClient.segmentReview(project, chapter.chapterNo, {
+      ...payload,
+      clientRequestId: requestId(payload),
+    });
+    if (isStale()) throw new StaleSegmentRequest();
+    segmentRequest = null;
+    return result;
+  } catch (error) {
+    if (isStale()) throw new StaleSegmentRequest();
+    throw error;
+  }
+}
+
+function displaySegmentSession(session: SegmentReviewSession) {
+  segmentReview.value = session;
+  pendingSegmentText.value = session.pending ?? '';
+  pendingChanges.value = structuredClone(session.changes ?? []);
+  acceptUnknownState.value = false;
+  segmentTextEdited.value = false;
+  rewriteMode.value = 'direct';
+  directExecution.value = 'review';
+  step.value = 'draft';
+  if (session.baseUpdatedAt) expectedChapterUpdatedAt.value = session.baseUpdatedAt;
+  if (session.operationId) lastOperationId.value = session.operationId;
+  if (session.status === 'complete') statusText.value = '全部段落已确认，请对比后应用';
+}
+async function restoreSegmentSession() {
+  const chapter = props.chapter;
+  if (!chapter) return;
+  const read = ++segmentRead;
+  const project = props.projectId;
+  const chapterNo = chapter.chapterNo;
+  try {
+    const session = await apiClient.getSegmentReview(project, chapterNo);
+    if (
+      read !== segmentRead ||
+      !props.visible ||
+      props.projectId !== project ||
+      props.chapter?.chapterNo !== chapterNo
+    )
+      return;
+    if (session && !['cancelled', 'applied'].includes(session.status))
+      displaySegmentSession(session);
+  } catch (error) {
+    if (read === segmentRead && props.visible)
+      errorMessage.value = presentErrorFromCaught(error, '读取逐段改写失败');
+  }
+}
+const pendingChanges = ref<
+  Array<{ subject: string; field: string; value: string; evidence: string; timeline?: string }>
+>([]);
+const acceptUnknownState = shallowRef(false);
+const segmentTextEdited = shallowRef(false);
 const instruction = shallowRef('');
 const plan = shallowRef<ChapterOptimizationPlanResult | null>(null);
 const editablePlanText = shallowRef('');
@@ -295,7 +386,9 @@ const canGenerateDraft = computed(() => {
   }
   return Boolean(editablePlanText.value.trim());
 });
-const canApply = computed(() => Boolean(draftText.value.trim()) && !isBusy.value);
+const canApply = computed(
+  () => Boolean(draftText.value.trim()) && !isBusy.value && !segmentReview.value
+);
 const canUndoFixNow = computed(() =>
   canUndoAiReviewFix({
     fixAfterText: aiReviewFixRecord.value?.afterText,
@@ -762,6 +855,14 @@ function stepVisualFor(stepKey: WritingOptimizeStep) {
 function resetState() {
   step.value = 'instruction';
   rewriteMode.value = 'from-plan';
+  directExecution.value = 'continuous';
+  segmentRead++;
+  segmentRequest = null;
+  segmentReview.value = null;
+  pendingSegmentText.value = '';
+  pendingChanges.value = [];
+  acceptUnknownState.value = false;
+  segmentTextEdited.value = false;
   refinementOpen.value = false;
   instruction.value = '';
   plan.value = null;
@@ -804,12 +905,21 @@ watch(
       // Drop completed banners from prior page/dialog work so they don't sit under this modal.
       dismissIdleAiTaskProgress(aiTaskProgress);
       resetState();
+      void restoreSegmentSession();
     } else {
+      segmentRead++;
       dismissIdleAiTaskProgress(aiTaskProgress);
     }
   },
   { immediate: true }
 );
+
+watch([() => props.projectId, () => props.chapter?.chapterNo], () => {
+  if (props.visible) {
+    resetState();
+    void restoreSegmentSession();
+  }
+});
 
 watch(
   () => [props.visible, rewriteMode.value, props.projectId, props.chapter?.chapterNo] as const,
@@ -1299,6 +1409,32 @@ async function generateDraft() {
     return;
   }
 
+  if (isDirect && directExecution.value === 'review') {
+    const requestEpoch = segmentRead + 1;
+    generatingDraft.value = true;
+    errorMessage.value = '';
+    try {
+      const result = await sendSegmentRequest({
+        action: 'start',
+        instruction: instruction.value.trim(),
+        appearingCharacters: [...selectedPersonaNames.value],
+      });
+      if (!('single' in result)) {
+        displaySegmentSession(result);
+        acceptUnknownState.value = false;
+        segmentTextEdited.value = false;
+        step.value = 'draft';
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof StaleSegmentRequest))
+        errorMessage.value = presentErrorFromCaught(error, '逐段改写失败');
+      return;
+    } finally {
+      if (segmentRead === requestEpoch) generatingDraft.value = false;
+    }
+  }
+
   const progressMessage = isDirect
     ? '正在按要求改写正文…'
     : formatFromPlanClosedRunStatus({ phase: 'draft1' });
@@ -1386,6 +1522,147 @@ async function generateDraft() {
     completeAiTaskProgress(aiTaskProgress, closedRunStatus.value);
   } finally {
     generatingDraft.value = false;
+  }
+}
+
+async function confirmReviewedSegment() {
+  const session = segmentReview.value;
+  if (!session || !props.chapter || !pendingSegmentText.value.trim()) return;
+  const requestEpoch = segmentRead + 1;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await sendSegmentRequest({
+      action: 'continue',
+      revision: session.revision,
+      sessionId: session.id,
+      text: pendingSegmentText.value,
+      expectedIndex: session.confirmed.length,
+      changes: pendingChanges.value,
+      stateUnknown:
+        (!session.stateKnown || segmentTextEdited.value) && pendingChanges.value.length === 0,
+    });
+    if ('single' in result) throw new Error('逐段会话状态异常');
+    displaySegmentSession(result);
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '确认本段失败');
+  } finally {
+    if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+
+async function rewriteReviewedSegment() {
+  const session = segmentReview.value;
+  if (!session || !props.chapter) return;
+  const requestEpoch = segmentRead + 1;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await sendSegmentRequest({
+      action: 'rewrite',
+      revision: session.revision,
+      sessionId: session.id,
+      expectedIndex: session.confirmed.length,
+    });
+    if ('single' in result) throw new Error('逐段会话状态异常');
+    displaySegmentSession(result);
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '重写本段失败');
+  } finally {
+    if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+
+async function retrySegmentSession() {
+  const session = segmentReview.value;
+  if (!session || session.status !== 'failed' || session.canRetry !== true || isBusy.value) return;
+  const requestEpoch = segmentRead + 1;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await sendSegmentRequest({
+      action: 'retry',
+      sessionId: session.id,
+      revision: session.revision,
+    });
+    if ('single' in result || result.status !== 'waiting') throw new Error('未能恢复检查点');
+    displaySegmentSession(result);
+    statusText.value = '已恢复上次检查点，请核对后再继续';
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '恢复检查点失败');
+  } finally {
+    if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+
+async function cancelSegmentSession() {
+  const session = segmentReview.value;
+  if (!session || !props.chapter) return;
+  const requestEpoch = segmentRead + 1;
+  generatingDraft.value = true;
+  errorMessage.value = '';
+  try {
+    await sendSegmentRequest({
+      action: 'cancel',
+      sessionId: session.id,
+      revision: session.revision,
+    });
+    segmentReview.value = null;
+    pendingSegmentText.value = '';
+    step.value = 'instruction';
+    statusText.value = '已取消逐段改写';
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '取消逐段改写失败');
+  } finally {
+    if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+async function applySegmentSession() {
+  const session = segmentReview.value;
+  const chapter = props.chapter;
+  const project = props.projectId;
+  if (!session || !chapter || session.status !== 'complete') return;
+  const requestEpoch = segmentRead + 1;
+  applying.value = true;
+  errorMessage.value = '';
+  try {
+    const result = await sendSegmentRequest({
+      action: 'apply',
+      sessionId: session.id,
+      revision: session.revision,
+    });
+    if ('single' in result || result.status !== 'applied') throw new Error('应用未完成');
+    segmentReview.value = null;
+    const warning = result.postprocessWarning?.trim();
+    statusText.value = warning
+      ? presentInfo(`逐段改写已应用；${warning}`)
+      : presentSuccess('逐段改写已应用');
+    let updated = result.chapter;
+    if (!updated) {
+      try {
+        updated = (await apiClient.getWorkspace(project)).knowledge.chapters.find(
+          (item) => item.chapterNo === chapter.chapterNo
+        );
+      } catch {
+        presentInfo('正文已应用，但刷新章节失败，请稍后重新加载');
+      }
+    }
+    if (
+      !props.visible ||
+      props.projectId !== project ||
+      props.chapter?.chapterNo !== chapter.chapterNo
+    )
+      return;
+    if (updated) emit('applied', updated);
+  } catch (error) {
+    if (!(error instanceof StaleSegmentRequest))
+      errorMessage.value = presentErrorFromCaught(error, '应用失败，草稿已保留');
+  } finally {
+    if (segmentRead === requestEpoch) applying.value = false;
   }
 }
 
@@ -1762,6 +2039,13 @@ async function applyDraft() {
 
       <div class="wo-body">
         <section v-if="step === 'instruction'" class="step-section step-section--fill">
+          <label v-if="isDirectMode" class="field-label">
+            生成方式
+            <select v-model="directExecution" :disabled="isBusy">
+              <option value="continuous">连续生成</option>
+              <option value="review">逐段确认</option>
+            </select>
+          </label>
           <label class="field-label" for="writing-optimize-instruction">文笔优化要求</label>
           <textarea
             id="writing-optimize-instruction"
@@ -1876,6 +2160,134 @@ async function applyDraft() {
           </div>
         </section>
 
+        <section v-else-if="segmentReview" class="step-section step-section--fill">
+          <p v-if="segmentReview.status === 'complete'">全部段落已确认，请对比后应用</p>
+          <p v-else>
+            已确认 {{ segmentReview.confirmed.length }} /
+            {{ segmentReview.segmentTotal }} 段；请核对本段后继续。
+          </p>
+          <p v-if="segmentReview.status === 'generating'">生成仍在进行中，请等待或取消。</p>
+          <p v-if="segmentReview.status === 'failed'">上次生成未完成，检查点已保留。</p>
+          <div v-for="(confirmed, index) in segmentReview.confirmed" :key="index">
+            <strong>第 {{ index + 1 }} 段（已确认）</strong>
+            <pre>{{ confirmed }}</pre>
+          </div>
+          <template v-if="segmentReview.status !== 'complete'">
+            <textarea
+              v-model="pendingSegmentText"
+              class="plan-input"
+              rows="14"
+              :disabled="
+                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
+              "
+              @input="
+                segmentTextEdited = true;
+                pendingChanges = [];
+                acceptUnknownState = false;
+              "
+            />
+            <p v-if="!segmentReview.stateKnown || segmentTextEdited">
+              正文已修改或状态未知，请重新补充状态，或选择沿用正文衔接。
+            </p>
+            <details v-if="segmentReview.inheritedState">
+              <summary>查看前段沿用状态</summary>
+              <pre>{{ segmentReview.inheritedState }}</pre>
+            </details>
+            <label v-if="(!segmentReview.stateKnown || segmentTextEdited) && !pendingChanges.length"
+              ><input v-model="acceptUnknownState" type="checkbox" />沿用正文衔接</label
+            >
+            <div v-for="(change, index) in pendingChanges" :key="index">
+              <input
+                v-model="change.subject"
+                aria-label="状态对象"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
+              <select
+                v-model="change.field"
+                aria-label="状态类型"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              >
+                <option value="presence">在场</option>
+                <option value="location">位置</option>
+                <option value="posture">姿态</option>
+                <option value="body">身体</option>
+                <option value="clothing">衣着</option>
+                <option value="holder">持有人</option>
+                <option value="object_location">物品位置</option>
+                <option value="object_state">物品状态</option>
+                <option value="unfinished_action">未完成动作</option>
+              </select>
+              <label v-if="segmentTimelineOptions.length">
+                时间线
+                <select
+                  v-model="change.timeline"
+                  aria-label="状态时间线"
+                  :disabled="
+                    isBusy ||
+                    segmentReview.status === 'generating' ||
+                    segmentReview.status === 'failed'
+                  "
+                >
+                  <option value="" disabled>请选择时间线</option>
+                  <option
+                    v-for="option in segmentTimelineOptions"
+                    :key="option.id"
+                    :value="option.id"
+                  >
+                    {{ option.label }}
+                  </option>
+                </select>
+              </label>
+              <input
+                v-model="change.evidence"
+                aria-label="状态依据"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
+              <span v-if="!pendingSegmentText.includes(change.evidence)"
+                >依据已失效，请移除或重新核对</span
+              >
+              <input
+                v-model="change.value"
+                aria-label="状态值"
+                :disabled="
+                  isBusy ||
+                  segmentReview.status === 'generating' ||
+                  segmentReview.status === 'failed'
+                "
+              />
+              <button type="button" @click="pendingChanges.splice(index, 1)">移除此状态</button>
+            </div>
+            <button
+              type="button"
+              :disabled="
+                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
+              "
+              @click="
+                pendingChanges.push({
+                  subject: '',
+                  field: 'holder',
+                  value: '',
+                  evidence: '',
+                  ...(segmentTimelineOptions.length ? { timeline: '' } : {}),
+                })
+              "
+            >
+              补充状态
+            </button>
+          </template>
+        </section>
         <section v-else class="step-section step-section--fill">
           <ChapterOptimizeComparePane
             ref="draftComparePaneRef"
@@ -2072,6 +2484,67 @@ async function applyDraft() {
           <button class="primary-button" type="button" :disabled="!canApply" @click="applyDraft">
             {{ applying ? '应用中…' : '应用循环成稿' }}
           </button>
+        </template>
+        <template v-else-if="segmentReview">
+          <button
+            class="secondary-button"
+            type="button"
+            :disabled="applying"
+            @click="cancelSegmentSession"
+          >
+            取消逐段改写
+          </button>
+          <button
+            v-if="segmentReview.status === 'complete'"
+            class="primary-button"
+            type="button"
+            :disabled="isBusy"
+            @click="applySegmentSession"
+          >
+            应用优化正文
+          </button>
+          <button
+            v-if="segmentReview.status === 'failed' && segmentReview.canRetry === true"
+            class="secondary-button"
+            type="button"
+            :disabled="isBusy"
+            @click="retrySegmentSession"
+          >
+            恢复上次检查点
+          </button>
+          <template v-if="segmentReview.status === 'waiting' || segmentReview.status == null">
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="isBusy"
+              @click="rewriteReviewedSegment"
+            >
+              重写本段
+            </button>
+            <button
+              class="primary-button"
+              type="button"
+              :disabled="
+                isBusy ||
+                !pendingSegmentText.trim() ||
+                ((!segmentReview.stateKnown || segmentTextEdited) &&
+                  !pendingChanges.length &&
+                  !acceptUnknownState) ||
+                pendingChanges.some(
+                  (change) =>
+                    !change.subject.trim() ||
+                    !change.value.trim() ||
+                    (segmentTimelineOptions.length > 0 &&
+                      !segmentTimelineOptions.some((option) => option.id === change.timeline)) ||
+                    !change.evidence.trim() ||
+                    !pendingSegmentText.includes(change.evidence)
+                )
+              "
+              @click="confirmReviewedSegment"
+            >
+              确认本段并继续
+            </button>
+          </template>
         </template>
         <template v-else>
           <button

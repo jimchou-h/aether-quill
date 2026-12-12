@@ -14,6 +14,8 @@
  */
 
 import axios from 'axios';
+import { createPlotContextRedisCache } from './plot-context-redis';
+import { extractPlotSegmentSources, isCompletePlotContext } from './plot-context-validation';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildChapterSummaryPromptRules,
@@ -183,18 +185,43 @@ const CHAPTER_SUMMARY_FIELD_LABELS: Record<keyof typeof CHAPTER_SUMMARY_FIELD_LI
 };
 
 export class GenerationService {
-  readonly authorOperationUsage = new AuthorOperationUsage();
+  private readonly plotContextCache = createPlotContextRedisCache(process.env.REDIS_URL).cache;
+  readonly authorOperationUsage: AuthorOperationUsage;
+
+  constructor(usageJournalPath?: string) {
+    this.authorOperationUsage = new AuthorOperationUsage(1000, usageJournalPath);
+  }
   private readonly authorOperationScope = new AsyncLocalStorage<{
     projectId: string;
     operationId: string;
     phase: string;
+    chapterNo?: number;
+    segmentNo?: number;
+    operationType?: string;
   }>();
 
   runWithAuthorOperation<T>(
-    scope: { projectId: string; operationId: string; phase: string },
+    scope: {
+      projectId: string;
+      operationId: string;
+      phase: string;
+      chapterNo?: number;
+      segmentNo?: number;
+      operationType?: string;
+    },
     callback: () => T
   ): T {
     return this.authorOperationScope.run(scope, callback);
+  }
+
+  recordAuthorPhaseEvent(event: {
+    eventId: string;
+    phase: string;
+    result: 'reused';
+    segmentNo?: number;
+  }): void {
+    const scope = this.authorOperationScope.getStore();
+    if (scope) this.authorOperationUsage.recordEvent(scope.projectId, scope.operationId, event);
   }
 
   private recordAuthorAttempt(
@@ -209,6 +236,9 @@ export class GenerationService {
         attemptId,
         model,
         phase: scope.phase,
+        chapterNo: scope.chapterNo,
+        segmentNo: scope.segmentNo,
+        operationType: scope.operationType,
         status,
         usage,
       });
@@ -221,9 +251,39 @@ export class GenerationService {
         attemptId,
         model,
         phase: scope.phase,
+        chapterNo: scope.chapterNo,
+        segmentNo: scope.segmentNo,
+        operationType: scope.operationType,
       });
   }
   private readonly traceStore = new TraceStore();
+  projectUsageSnapshot(projectId: string, cutoff?: string, page?: number) {
+    const traces = this.traceStore.query({ projectId, status: 'completed', limit: 10000 }).data;
+    const seen = new Set<string>();
+    const historical = traces
+      .filter((trace) => {
+        if (
+          seen.has(trace.id) ||
+          !trace.completedAt ||
+          trace.completedAt >= this.authorOperationUsage.capturedSince ||
+          !trace.usage
+        )
+          return false;
+        seen.add(trace.id);
+        const { promptTokens, completionTokens, totalTokens } = trace.usage;
+        return (
+          [promptTokens, completionTokens, totalTokens].every(
+            (value) => Number.isFinite(value) && value >= 0
+          ) && promptTokens + completionTokens === totalTokens
+        );
+      })
+      .map((trace) => ({
+        input: trace.usage!.promptTokens,
+        output: trace.usage!.completionTokens,
+      }));
+    this.authorOperationUsage.seedHistory(projectId, historical);
+    return this.authorOperationUsage.projectSnapshot(projectId, cutoff, page);
+  }
 
   buildSystemMessage(context: GenerationContext): string {
     return buildSystemMessage(context);
@@ -375,7 +435,11 @@ export class GenerationService {
     trace: TraceRecord,
     context: GenerationContext,
     signal?: AbortSignal,
-    options?: { discussionOutline?: boolean; onThinking?: () => void }
+    options?: {
+      discussionOutline?: boolean;
+      onThinking?: () => void;
+      onPlotContextReady?: (commit: () => Promise<void>) => void;
+    }
   ): AsyncGenerator<string, void, unknown> {
     const messages = this.buildLlmMessages(context, trace.prompt);
     const systemMessage = messages.find((m) => m.role === 'system')?.content ?? '';
@@ -385,6 +449,43 @@ export class GenerationService {
     let fullContent = '';
     const callOptions = this.resolveCallOptionsForTrace(trace);
     let stats: ProviderStreamStats = { sawReasoning: false, finishReason: null, sawDone: false };
+    const chapterNo = trace.context?.chapterNo;
+    const segmentTotal = trace.context?.segmentTotal;
+    const cacheable =
+      trace.context?.templateKey === 'chapter.optimize.plot-context' &&
+      typeof chapterNo === 'number' &&
+      typeof segmentTotal === 'number';
+    const provider = cacheable ? this.resolveProviderConfig(callOptions.provider) : null;
+    const cacheInput =
+      cacheable && provider
+        ? {
+            projectId: trace.projectId,
+            chapterNo,
+            messages,
+            model: callOptions.model ?? provider.model,
+            temperature: callOptions.temperature ?? provider.temperature,
+            maxTokens: callOptions.maxTokens ?? provider.maxTokens,
+            provider: provider.providerUrl,
+            generationOptions: this.buildProviderRequestBody(messages, provider, callOptions, true),
+          }
+        : null;
+    const sources = extractPlotSegmentSources(trace.prompt, Number(segmentTotal));
+    const validatePlot = (text: string) =>
+      isCompletePlotContext(text, Number(segmentTotal), sources);
+    if (cacheInput && !signal?.aborted) {
+      const cached = await this.plotContextCache.read(cacheInput, validatePlot);
+      if (cached && !signal?.aborted) {
+        this.recordAuthorPhaseEvent({ eventId: trace.id, phase: 'plot-context', result: 'reused' });
+        this.updateTrace(trace.id, {
+          status: 'completed',
+          result: cached,
+          completedAt: new Date().toISOString(),
+          finishReason: 'stop',
+        });
+        yield cached;
+        return;
+      }
+    }
 
     try {
       if (options?.discussionOutline) {
@@ -480,6 +581,11 @@ export class GenerationService {
         // 把供应商结束原因落到 trace，供调用方区分「正常收束」与「被截断／提前断流」
         finishReason: stats.finishReason,
       });
+      if (cacheInput && stats.finishReason === 'stop' && stats.sawDone && !signal?.aborted) {
+        options?.onPlotContextReady?.(() =>
+          this.plotContextCache.write(cacheInput, fullContent, validatePlot, signal)
+        );
+      }
       logGenerationResponse(trace, fullContent);
     } catch (error) {
       if (signal?.aborted || isProviderAbortError(error)) {

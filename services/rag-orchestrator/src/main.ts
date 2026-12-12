@@ -58,6 +58,8 @@ import {
   type ProjectWritingStyleGuide,
 } from '@aether-quill/config';
 import express from 'express';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import { createCorsMiddleware } from './cors';
 import { resolveFrozenWritingStyleGuide } from './generation/frozen-writing-style-guide';
 import { VectorStore } from './retrieval/vector-store';
@@ -155,7 +157,9 @@ const API_BASE_URL = process.env.API_BASE_URL || 'http://localhost:3000';
 
 const vectorStore = new VectorStore();
 const reranker = new Reranker();
-const generationService = new GenerationService();
+const generationService = new GenerationService(
+  join(resolve(process.cwd()), 'data', 'author-operation-usage.jsonl')
+);
 const consistencyChecker = new ConsistencyChecker();
 
 app.get('/api/projects/:projectId/author-operation-usage', (req, res) => {
@@ -169,7 +173,14 @@ app.get('/api/projects/:projectId/author-operation-usage', (req, res) => {
 });
 
 app.use(
-  ['/api/generate', '/api/summarize', '/api/extract/identity-relations'],
+  [
+    '/api/generate',
+    '/api/summarize',
+    '/api/extract/identity-relations',
+    '/api/extract/chapter-personas',
+    '/api/extract/relation-events',
+    '/api/parse/structured-info',
+  ],
   (req, _res, next) => {
     const { projectId, operationId, phase } = req.body ?? {};
     const valid = (value: unknown): value is string =>
@@ -178,7 +189,29 @@ app.use(
       value.length <= 128 &&
       /^[\w:.-]+$/.test(value);
     if (valid(projectId) && valid(operationId) && valid(phase)) {
-      generationService.runWithAuthorOperation({ projectId, operationId, phase }, next);
+      const context = req.body.context ?? {};
+      const chapterNo = Number.isInteger(context.chapterNo)
+        ? context.chapterNo
+        : Number.isInteger(req.body.chapterNo)
+          ? req.body.chapterNo
+          : Number.isInteger(req.body.task?.chapterNo)
+            ? req.body.task.chapterNo
+            : undefined;
+      const segmentNo =
+        Number.isInteger(context.segmentIndex) && context.segmentTotal > 1
+          ? context.segmentIndex + 1
+          : undefined;
+      const operationType = ['scene-draft', 'new-chapter', 'post-processing'].includes(
+        req.body.operationType
+      )
+        ? req.body.operationType
+        : phase === 'summary' || phase === 'identity-relations'
+          ? '批量摘要'
+          : '章节改稿';
+      generationService.runWithAuthorOperation(
+        { projectId, operationId, phase, chapterNo, segmentNo, operationType },
+        next
+      );
     } else {
       next();
     }
@@ -1681,6 +1714,7 @@ app.post('/api/generate', async (req, res) => {
       heartbeatTimer.unref();
     }
 
+    let commitPlotContext: (() => Promise<void>) | undefined;
     try {
       for await (const chunk of generationService.generateStream(
         trace,
@@ -1688,6 +1722,9 @@ app.post('/api/generate', async (req, res) => {
         abortController.signal,
         {
           discussionOutline: tk === 'next_chapter_discussion' && extra?.organizeOutline === true,
+          onPlotContextReady: (commit) => {
+            commitPlotContext = commit;
+          },
           onThinking:
             tk === 'next_chapter_discussion' && extra?.organizeOutline !== true
               ? () => writeGenerateSse({ event: 'stage', stage: 'thinking', traceId: trace.id })
@@ -1729,6 +1766,12 @@ app.post('/api/generate', async (req, res) => {
           ...(tk === 'next_chapter_discussion' && Array.isArray(extra?.discussionChapterReport)
             ? { referenceChapters: extra.discussionChapterReport }
             : {}),
+        });
+      }
+      if (!abortController.signal.aborted && commitPlotContext) {
+        const commit = commitPlotContext;
+        res.once('finish', () => {
+          if (!abortController.signal.aborted) void commit();
         });
       }
       res.end();
@@ -1782,6 +1825,27 @@ app.get('/api/projects/:projectId/generation-stats', (req, res) => {
   const projectId = req.params.projectId;
   const stats = generationService.getStats(projectId);
   res.json(stats);
+});
+
+app.get('/api/projects/:projectId/token-usage', (req, res) => {
+  const expected = createHmac('sha256', process.env.JWT_SECRET || 'aether-quill-secret-key')
+    .update(`token-usage:${req.params.projectId}`)
+    .digest();
+  const signature = req.header('x-aq-usage-signature') ?? '';
+  if (
+    !/^[0-9a-f]{64}$/.test(signature) ||
+    !timingSafeEqual(expected, Buffer.from(signature, 'hex'))
+  )
+    return res.status(401).json(null);
+  const cutoff = typeof req.query.cutoff === 'string' ? req.query.cutoff : undefined;
+  if (cutoff && !/^\d+$/.test(cutoff)) return res.status(400).json({ error: 'invalid cutoff' });
+  const page = Number(req.query.page ?? 1);
+  if (!Number.isInteger(page) || page < 1) return res.status(400).json({ error: 'invalid page' });
+  try {
+    return res.json(generationService.projectUsageSnapshot(req.params.projectId, cutoff, page));
+  } catch {
+    return res.status(503).json({ error: 'usage unavailable' });
+  }
 });
 
 const WRITE_CHAPTER_DRAFT_SYSTEM_PROMPT = [
@@ -2244,6 +2308,19 @@ app.post('/api/generate/draft', async (req, res) => {
               ].join('\n'),
               context: { task: 'content-safety.rewrite', traceId: trace.id },
             });
+            const operationId = req.body.operationId;
+            if (typeof operationId === 'string' && /^[0-9a-f-]{36}$/i.test(operationId)) {
+              return generationService.runWithAuthorOperation(
+                {
+                  projectId,
+                  operationId,
+                  phase: 'safety-rewrite',
+                  chapterNo,
+                  operationType: 'new-chapter',
+                },
+                () => generationService.generateNonStream(rewriteTrace, generationContext)
+              );
+            }
             return generationService.generateNonStream(rewriteTrace, generationContext);
           }
         : undefined,

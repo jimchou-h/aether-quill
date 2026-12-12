@@ -167,3 +167,40 @@ describe('正文生成流归属', () => {
     assert.equal(store.isDone, false);
   });
 });
+
+it('新章大纲与正文沿用作者操作标识', async () => {
+  setActivePinia(createPinia());
+  const originalOutline = apiClient.generateWriteOutlineSSE;
+  const originalDraft = apiClient.generateDraftSSE;
+  let outlineOperation = '';
+  let draftOperation = '';
+  apiClient.generateWriteOutlineSSE = (async (_project, task, callbacks) => {
+    outlineOperation = task.operationId || '';
+    callbacks.onEnd?.({
+      traceId: 'trace',
+      outlineId: 'outline',
+      outlineText: '大纲',
+      basis: {
+        usedPersonaId: null,
+        outlineUsed: false,
+        recentChapterCount: 0,
+        usedRelationEvents: [],
+      },
+    });
+  }) as typeof apiClient.generateWriteOutlineSSE;
+  apiClient.generateDraftSSE = (async (_project, _task, outline) => {
+    draftOperation = outline.operationId || '';
+  }) as typeof apiClient.generateDraftSSE;
+  try {
+    const store = useGenerationStore();
+    const task = { chapterNo: 3, goal: '目标', pov: '第三人称', mustInclude: [], avoid: [] };
+    await store.generateOutline('p', task);
+    store.confirmOutline();
+    await store.generate('p', task);
+    assert.match(outlineOperation, /^[0-9a-f-]{36}$/);
+    assert.equal(draftOperation, outlineOperation);
+  } finally {
+    apiClient.generateWriteOutlineSSE = originalOutline;
+    apiClient.generateDraftSSE = originalDraft;
+  }
+});

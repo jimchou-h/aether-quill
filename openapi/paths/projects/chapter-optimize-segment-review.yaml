@@ -1,0 +1,87 @@
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema: { type: string }
+  - name: chapterNo
+    in: path
+    required: true
+    schema: { type: integer, minimum: 1 }
+get:
+  tags: [Projects]
+  summary: Restore the current author's latest segment review
+  security: [{ BearerAuth: [] }]
+  responses:
+    '200':
+      description: Latest session or null; canRetry is true only when the previous attempt is known to have ended. timelineOptions lists the exact allowed timeline IDs and anchored before/after labels when the current segment crosses a boundary.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    nullable: true
+                    properties:
+                      timelineOptions:
+                        type: array
+                        items:
+                          type: object
+                          required: [id, label]
+                          properties:
+                            id: { type: string }
+                            label: { type: string }
+post:
+  tags: [Projects]
+  summary: Start or advance a segmented direct rewrite
+  description: Each request generates at most one segment; existing continuous draft SSE is unchanged.
+  security: [{ BearerAuth: [] }]
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [action]
+          properties:
+            action: { type: string, enum: [start, continue, rewrite, cancel, apply, retry] }
+            revision: { type: integer, minimum: 0 }
+            clientRequestId: { type: string, minLength: 1 }
+            instruction: { type: string }
+            sessionId: { type: string }
+            text: { type: string }
+            expectedIndex: { type: integer, minimum: 0 }
+            stateUnknown: { type: boolean }
+            appearingCharacters: { type: array, items: { type: string } }
+            selectedEventIds: { type: array, items: { type: string } }
+            changes:
+              type: array
+              items:
+                type: object
+                required: [subject, field, value, evidence]
+                properties:
+                  subject: { type: string }
+                  field: { type: string }
+                  value: { type: string }
+                  evidence: { type: string }
+                  timeline: { type: string }
+  responses:
+    '200':
+      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments; single is true when the original single-segment flow applies. An applied result may include postprocessWarning when chapter persistence succeeded but a later operation failed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      postprocessWarning: { type: string }
+    '400':
+      description: Invalid request or chapter does not require segmentation
+    '409':
+      description: Revision or chapter version conflict

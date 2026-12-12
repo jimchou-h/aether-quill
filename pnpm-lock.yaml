@@ -252,6 +252,9 @@ importers:
       gpt-tokenizer:
         specifier: ^2.8.0
         version: 2.9.0
+      ioredis:
+        specifier: ^5.10.0
+        version: 5.10.1
     devDependencies:
       '@types/express':
         specifier: ^5.0.6

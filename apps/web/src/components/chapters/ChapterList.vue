@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
-import type { ChapterItem, ChapterStructuredInfo } from '../../services/api';
+import type { ChapterItem, ChapterStructuredInfo, PersonaItem } from '../../services/api';
+import ChapterPersonaStates from './ChapterPersonaStates.vue';
 import {
   listChapterDrafts,
   putChapterDraft,
@@ -20,6 +21,10 @@ import {
 } from '../../utils/chapterSummaryForm';
 
 const props = defineProps<{
+  personas: PersonaItem[];
+  personasLoading: boolean;
+  personasError: boolean;
+  updatingPersonaChapterNo: number | null;
   draftScope: string;
   chapters: ChapterItem[];
   loading: boolean;
@@ -36,6 +41,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  retryPersonas: [];
   select: [chapterNo: number];
   summarize: [chapterNo: number];
   updatePersonaStates: [chapterNo: number];
@@ -846,6 +852,16 @@ defineExpose({ clearEditing, getPendingEdit });
             </p>
           </template>
         </section>
+        <ChapterPersonaStates
+          :chapter-no="selectedChapter.chapterNo"
+          :content-hash="selectedChapter.contentHash"
+          :personas="Array.isArray(personas) ? personas : []"
+          :loading="personasLoading"
+          :error="personasError"
+          :updating="updatingPersonaChapterNo != null"
+          @update="emit('updatePersonaStates', $event)"
+          @retry="emit('retryPersonas')"
+        />
 
         <section
           v-if="hasStructuredPanel(selectedChapter.structuredInfo)"
