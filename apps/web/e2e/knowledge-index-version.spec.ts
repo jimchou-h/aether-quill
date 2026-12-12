@@ -178,15 +178,36 @@ test('五种索引状态按入口操作，失败后可重试，显式操作只�
     updatedAt: '2026-01-01T00:00:00Z',
   }));
   const reindexRequests: string[] = [];
+  const saveRequests: unknown[] = [];
+  const authoredDocument = {
+    ...documents[0],
+    id: 'authored',
+    title: '作者新建的文档',
+    content: '待索引的正文',
+    version: 1,
+  };
 
   await page.addInitScript(() => localStorage.setItem('token', 'index-actions-fixture'));
   await page.route('**/api/**', (route) => route.abort());
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
   );
-  await page.route('**/api/projects/index-actions-fixture/documents', (route) =>
-    route.fulfill({ json: { code: 0, data: documents } })
-  );
+  await page.route(`**/api/projects/${projectId}/documents`, (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({ json: { code: 0, data: documents } });
+    }
+    if (route.request().method() !== 'POST') return route.abort();
+    saveRequests.push(route.request().postDataJSON());
+    documents.push(authoredDocument);
+    return route.fulfill({ json: { code: 0, data: authoredDocument } });
+  });
+  await page.route('**/api/documents/authored', (route) => {
+    if (route.request().method() !== 'PUT') return route.abort();
+    saveRequests.push(route.request().postDataJSON());
+    authoredDocument.version += 1;
+    authoredDocument.content = '重新保存的正文';
+    return route.fulfill({ json: { code: 0, data: authoredDocument } });
+  });
   await page.route('**/api/documents/completed/chunks', (route) =>
     route.fulfill({
       json: {
@@ -253,5 +274,29 @@ test('五种索引状态按入口操作，失败后可重试，显式操作只�
   await expect(
     page.getByText(/当前文档版本：v2.*索引状态：索引中.*已发布分块版本：v1/)
   ).toBeVisible();
+  expect(reindexRequests).toEqual(['failed', 'failed', 'stale', 'completed']);
+
+  await page.getByRole('button', { name: '新建文档', exact: true }).click();
+  const createModal = page.getByRole('dialog', { name: '新建文档' });
+  await createModal.getByLabel('文档标题').fill(authoredDocument.title);
+  await createModal.getByLabel('文档内容').fill(authoredDocument.content);
+  await createModal.getByRole('button', { name: '创建文档', exact: true }).click();
+  const authoredRow = row(authoredDocument.title);
+  await expect(authoredRow.getByText('待索引', { exact: true })).toBeVisible();
+
+  await authoredRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const editModal = page.getByRole('dialog', { name: '编辑文档' });
+  await editModal.getByLabel('文档内容').fill('重新保存的正文');
+  await editModal.getByRole('button', { name: '保存修改', exact: true }).click();
+  await expect(editModal).not.toBeVisible();
+  await expect(authoredRow.getByText('v2', { exact: true })).toBeVisible();
+  await expect(authoredRow.getByText('待索引', { exact: true })).toBeVisible();
+  await authoredRow.getByRole('button', { name: '展开预览', exact: true }).click();
+  await expect(authoredRow.getByText('重新保存的正文', { exact: true })).toBeVisible();
+
+  expect(saveRequests).toEqual([
+    { title: authoredDocument.title, content: '待索引的正文', docType: 'other', personaId: null },
+    { title: authoredDocument.title, content: '重新保存的正文', docType: 'other', personaId: null },
+  ]);
   expect(reindexRequests).toEqual(['failed', 'failed', 'stale', 'completed']);
 });

@@ -162,32 +162,13 @@ test('切换项目后迟到的系统提示词版本不能污染当前设置，�
     await expect(system).toHaveValue('b 的系统提示词');
     await expect(page.getByText('b 的旧系统提示词', { exact: true })).toBeVisible();
 
-    await page.getByLabel('手动保存章节后，提示更新人物出场状态').uncheck();
-    await page.getByRole('button', { name: '保存生成偏好', exact: true }).click();
-    await expect
-      .poll(() => writes)
-      .toEqual([
-        expect.objectContaining({
-          project: 'b',
-          method: 'PUT',
-          path: 'settings',
-          body: expect.objectContaining({
-            updatePersonaOnSave: false,
-            chapterSummaryPromptCount: 7,
-            chapterSummaryMemoryCount: 6,
-            outlineMaxChars: 5700,
-            generateRelationEventsOnSave: false,
-          }),
-        }),
-      ]);
-
     await system.fill('b 尚未保存的系统提示词');
     const aReload = page.waitForRequest('**/api/projects/a/prompt-config');
     await switchSettingsProject(page, 'a');
     await aReload;
     await advanced.click();
     await expect(system).toHaveValue('a 的系统提示词');
-    expect(writes).toHaveLength(1);
+    expect(writes).toEqual([]);
   } finally {
     aHistory.release();
   }
@@ -205,15 +186,45 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
     version,
     hasCustomPublished: true,
   });
+  let aTask = taskItem('a 的任务提示词');
   let bTask = taskItem('b 的任务提示词');
   let bSystemText = 'b 的系统提示词';
   let bSystemVersion = 2;
+  let bSystemPublished = true;
+  const originalBPreferences = {
+    chapterSummaryPromptCount: 7,
+    chapterSummaryMemoryCount: 6,
+    priorChapterTailChars: 950,
+    contextExcerptMaxChars: 600,
+    outlineMaxChars: 6300,
+    personaProfileMaxChars: 2900,
+    relationMemoMaxChars: 3200,
+    updatePersonaOnSave: true,
+    generateRelationEventsOnSave: false,
+    contentSafetyScanEnabled: false,
+    chapterOptimizeSegmentCharSize: 4100,
+    contentSafetyCustomRules: [
+      { id: 'b-only-rule', pattern: '乙项目自定词', severity: 'medium', enabled: false },
+    ],
+  };
+  let storedBPreferences = originalBPreferences;
   const writes = await mockSettings(page, async ({ project, path, method, body }) => {
+    if (project === 'a' && path === 'task-prompts') return [aTask];
     if (project === 'a' && path === taskPath && method === 'PUT') {
       await aSave.pending;
-      return taskItem('a 已写入的任务提示词');
+      aTask = taskItem((body as { draftText: string }).draftText);
+      return aTask;
     }
     if (project !== 'b') return;
+    if (path === 'settings') {
+      if (method === 'PUT') {
+        storedBPreferences = {
+          ...storedBPreferences,
+          ...(body as Partial<typeof storedBPreferences>),
+        };
+      }
+      return { ...storedBPreferences, chapterReviewRules: [] };
+    }
     if (path === 'task-prompts') return [bTask];
     if (path === taskPath) {
       if (method === 'PUT') {
@@ -232,14 +243,22 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
     if (path === 'prompt-config/publish') {
       bSystemText = (body as { systemPromptText: string }).systemPromptText;
       bSystemVersion = 3;
-      return { version: 3 };
+      bSystemPublished = true;
+      return { version: bSystemVersion };
     }
     if (path === 'prompt-config/rollback') {
       bSystemText = 'b 的旧系统提示词';
       bSystemVersion = (body as { version: number }).version;
+      bSystemPublished = true;
       return { version: bSystemVersion };
     }
     if (path === 'prompt-config') {
+      if (method === 'PUT') {
+        bSystemText = (body as { systemPromptText: string }).systemPromptText;
+        bSystemVersion = 3;
+        bSystemPublished = false;
+        return { templateId: 'b-system', version: bSystemVersion, isPublished: bSystemPublished };
+      }
       return {
         templates: [
           {
@@ -247,7 +266,7 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
             category: 'system',
             content: bSystemText,
             version: bSystemVersion,
-            isPublished: true,
+            isPublished: bSystemPublished,
           },
         ],
       };
@@ -255,25 +274,34 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
     if (path === 'prompt-templates/b-system/versions') {
       return [
         { version: 1, content: 'b 的旧系统提示词', isPublished: true },
-        ...(bSystemVersion === 1
-          ? []
-          : [{ version: bSystemVersion, content: bSystemText, isPublished: true }]),
+        ...(bSystemVersion >= 2
+          ? [{ version: 2, content: 'b 的系统提示词', isPublished: true }]
+          : []),
+        ...(bSystemVersion === 3
+          ? [{ version: 3, content: bSystemText, isPublished: bSystemPublished }]
+          : []),
       ];
     }
   });
   try {
     await page.goto('/projects/a/settings');
-    const { advanced, system, task } = settingsControls(page);
+    const { advanced, budget, system, task } = settingsControls(page);
     const plan = page.getByRole('article').filter({
       has: page.getByRole('heading', { name: '章节优化方案', exact: true }),
     });
     await advanced.click();
+    await budget.fill('6800');
+    await system.fill('a 未保存的系统提示词');
     await task.fill('a 待保存的任务提示词');
     const held = page.waitForRequest(
       (request) => request.method() === 'PUT' && request.url().endsWith('/a/' + taskPath)
     );
     await plan.getByRole('button', { name: '保存草稿', exact: true }).click();
     await held;
+    await task.fill('a 未保存的任务提示词');
+    await expect(task).toHaveValue('a 未保存的任务提示词');
+    await expect(budget).toHaveValue('6800');
+    await expect(system).toHaveValue('a 未保存的系统提示词');
     await page.getByRole('button', { name: /AI 验收规则/ }).click();
     await page.getByRole('button', { name: '新增规则', exact: true }).click();
     page.once('dialog', async (dialog) => {
@@ -294,6 +322,13 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
       () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     );
     await expect(task).toHaveValue('b 的任务提示词');
+    await expect(budget).toHaveValue('6300');
+    await expect(system).toHaveValue('b 的系统提示词');
+
+    const updatePersona = page.getByLabel('手动保存章节后，提示更新人物出场状态');
+    await updatePersona.uncheck();
+    await page.getByRole('button', { name: '保存生成偏好', exact: true }).click();
+    await expect(page.getByRole('paragraph').filter({ hasText: /生成偏好已保存/ })).toBeVisible();
 
     await task.fill('b 要发布的任务提示词');
     await plan.getByRole('button', { name: '发布', exact: true }).click();
@@ -309,7 +344,26 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
       })
       .last();
     await system.fill('b 要发布的系统提示词');
+    await systemPanel.getByRole('button', { name: '保存草稿', exact: true }).click();
+    await expect(systemPanel.getByText('草稿', { exact: true })).toBeVisible();
+    await expect(systemPanel.getByText('v3', { exact: true })).toBeVisible();
+    const draftVersion = page.locator('.version-entry').filter({
+      has: page.getByText('b 要发布的系统提示词', { exact: true }),
+    });
+    await expect(draftVersion.getByText('v3', { exact: true })).toBeVisible();
+    await expect(draftVersion.getByText('已发布', { exact: true })).toHaveCount(0);
+    expect(writes.filter(({ path }) => path.startsWith('prompt-config'))).toEqual([
+      {
+        project: 'b',
+        path: 'prompt-config',
+        method: 'PUT',
+        body: { systemPromptText: 'b 要发布的系统提示词' },
+      },
+    ]);
+
     await systemPanel.getByRole('button', { name: '发布', exact: true }).click();
+    await expect(systemPanel.getByText('已发布', { exact: true })).toBeVisible();
+    await expect(systemPanel.getByRole('button', { name: '发布', exact: true })).toBeDisabled();
     await expect(systemPanel.getByText('v3', { exact: true })).toBeVisible();
     await page
       .locator('.version-entry')
@@ -319,11 +373,54 @@ test('迟到的任务草稿保存只归属发起项目，当前项目仍可发�
     await page.getByRole('button', { name: '确认回滚', exact: true }).click();
     await expect(system).toHaveValue('b 的旧系统提示词');
 
+    await switchSettingsProject(page, 'a');
+    await advanced.click();
+    await expect(budget).toHaveValue('5700');
+    await expect(system).toHaveValue('a 的系统提示词');
+    await expect(task).toHaveValue('a 待保存的任务提示词');
+
+    const reloadB = page.waitForRequest(
+      (request) => request.method() === 'GET' && request.url().endsWith('/b/settings')
+    );
+    await switchSettingsProject(page, 'b');
+    await reloadB;
+    await advanced.click();
+    for (const [label, value] of [
+      ['Prompt 携带章节摘要数', 7],
+      ['语义记忆章节数', 6],
+      ['前章衔接字数', 950],
+      ['大纲注入预算（字）', 6300],
+      ['人物静态卡预算（字）', 2900],
+      ['关系备忘预算（字）', 3200],
+      ['无摘要摘录字数', 600],
+      ['章节优化分段字数', 4100],
+    ] as const) {
+      await expect(page.getByLabel(label, { exact: true })).toHaveValue(String(value));
+    }
+    await expect(updatePersona).not.toBeChecked();
+    await expect(page.getByLabel('手动保存章节后，提示生成本章关系事件')).not.toBeChecked();
+    await expect(page.getByLabel('AI 正文生成后执行内容安全扫描')).not.toBeChecked();
+    await expect(page.getByPlaceholder('禁用词或短语')).toHaveValue('乙项目自定词');
+    await expect(system).toHaveValue('b 的旧系统提示词');
+    await expect(task).toHaveValue('b 的任务提示词');
+
     expect(writes).toEqual([
       { project: 'a', path: taskPath, method: 'PUT', body: { draftText: 'a 待保存的任务提示词' } },
+      {
+        project: 'b',
+        path: 'settings',
+        method: 'PUT',
+        body: { ...originalBPreferences, updatePersonaOnSave: false },
+      },
       { project: 'b', path: taskPath, method: 'PUT', body: { draftText: 'b 要发布的任务提示词' } },
       expect.objectContaining({ project: 'b', path: taskPath + '/publish', method: 'POST' }),
       expect.objectContaining({ project: 'b', path: taskPath + '/rollback', method: 'POST' }),
+      {
+        project: 'b',
+        path: 'prompt-config',
+        method: 'PUT',
+        body: { systemPromptText: 'b 要发布的系统提示词' },
+      },
       {
         project: 'b',
         path: 'prompt-config/publish',

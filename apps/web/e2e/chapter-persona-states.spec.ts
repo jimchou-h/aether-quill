@@ -136,7 +136,10 @@ test('摘要旁读取并更新指定章的人物状态，切章及失败不丢�
   await expect(page.getByText('痊愈')).toBeVisible();
 });
 
-async function mockPersonaCards(page: Page, options: { firstReadFails?: boolean } = {}) {
+async function mockPersonaCards(
+  page: Page,
+  options: { firstReadFails?: boolean; firstUpdateFails?: boolean } = {}
+) {
   const projectId = 'persona-cards-fixture';
   const base = `**/api/projects/${projectId}`;
   const people = [
@@ -161,6 +164,7 @@ async function mockPersonaCards(page: Page, options: { firstReadFails?: boolean 
   const writes: Array<{ method: string; id?: string; body: Record<string, unknown> }> = [];
   const personWrites: string[] = [];
   let failFirstRead = options.firstReadFails === true;
+  let failNextUpdate = options.firstUpdateFails === true;
   let failNextCreate = true;
   await page.addInitScript(() => localStorage.setItem('token', 'persona-card-fixture'));
   await page.route('https://fonts.googleapis.com/**', (route) => route.fulfill({ body: '' }));
@@ -213,6 +217,10 @@ async function mockPersonaCards(page: Page, options: { firstReadFails?: boolean 
     const id = route.request().url().split('/').at(-1);
     const body = route.request().postDataJSON();
     writes.push({ method: route.request().method(), id, body });
+    if (route.request().method() === 'PUT' && failNextUpdate) {
+      failNextUpdate = false;
+      return route.fulfill({ status: 500, json: { code: 1500, msg: '暂时无法更新角色卡' } });
+    }
     const doc = docs.find((item) => item.id === id);
     if (doc) Object.assign(doc, body);
     return route.fulfill({ json: { code: 0, data: doc } });
@@ -223,6 +231,7 @@ async function mockPersonaCards(page: Page, options: { firstReadFails?: boolean 
 test('关联失败后人物仍可读，重试按人物 ID 编辑列表显示的同名角色卡', async ({ page }) => {
   const { projectId, writes, personWrites } = await mockPersonaCards(page, {
     firstReadFails: true,
+    firstUpdateFails: true,
   });
   await page.goto(`/projects/${projectId}/personas`);
   const north = page.getByRole('row').filter({ hasText: '北城线' });
@@ -246,24 +255,43 @@ test('关联失败后人物仍可读，重试按人物 ID 编辑列表显示的�
   await expect(page.getByText('旧孤儿卡')).toBeVisible();
   expect(writes).toHaveLength(0);
 
+  await editor.getByLabel('文档标题').fill('北城整理版');
   await editor.getByLabel('文档内容').fill('北城设定已更新');
-  await editor.getByRole('button', { name: '保存修改' }).click();
+  const update = {
+    method: 'PUT',
+    id: 'a-displayed',
+    body: {
+      title: '北城整理版',
+      docType: 'persona_card',
+      personaId: 'a',
+      content: '北城设定已更新',
+    },
+  };
+  const save = editor.getByRole('button', { name: '保存修改' });
+  await save.click();
+  await expect(editor.getByText('暂时无法更新角色卡')).toBeVisible();
+  await expect(page).toHaveURL(`/projects/${projectId}/knowledge`);
+  await expect(editor.getByLabel('文档标题')).toHaveValue('北城整理版');
+  await expect(editor.getByLabel('文档内容')).toHaveValue('北城设定已更新');
+  await expect(editor.getByLabel('文档类型')).toHaveValue('persona_card');
+  await expect(editor.getByLabel('关联人物')).toHaveValue('a');
+  expect(writes).toEqual([update]);
+  expect(personWrites).toHaveLength(0);
+
+  await save.click();
   await expect(page).toHaveURL(`/projects/${projectId}/personas?personaId=a`);
   await expect(north).toBeFocused();
+  await expect(north).toContainText('北城整理版');
   await expect(north).toContainText('左腕受伤');
-  expect(writes).toEqual([
-    {
-      method: 'PUT',
-      id: 'a-displayed',
-      body: {
-        title: '北城当前卡',
-        docType: 'persona_card',
-        personaId: 'a',
-        content: '北城设定已更新',
-      },
-    },
-  ]);
+  await expect(south).toContainText('南城当前卡');
+  await expect(south).toContainText('深夜巡查');
+  expect(writes).toEqual([update, update]);
   expect(personWrites).toHaveLength(0);
+
+  await north.getByRole('button', { name: '打开角色卡' }).click();
+  await expect(editor.getByLabel('文档内容')).toHaveValue('北城设定已更新');
+  await expect(editor.getByLabel('关联人物')).toHaveValue('a');
+  expect(writes).toHaveLength(2);
 });
 
 test('确认无卡后预填角色卡，取消不写入，保存失败保留输入供重试', async ({ page }) => {
