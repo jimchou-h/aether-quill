@@ -15,8 +15,8 @@
 
 ## Non-goals
 
-- 参数跨页保留、正文就地编辑、草稿恢复、预览滚动与跳章由 [AQ-402](../improve-writing-workspace-continuity/tasks.md) 交付。按场创编和智能精修按各自 change 推进。
-- 选材沿用 AQ-404 已交付行为，本次保留原入口和交互。[AQ-404 归档验收](../archive/2026-12-11-improve-author-workflow-reliability/evaluation.md#aq-404-收尾复验)
+- 参数跨页保留、正文就地编辑、草稿恢复、预览滚动与跳章由 [AQ-402](../../improve-writing-workspace-continuity/tasks.md) 交付。按场创编和智能精修按各自 change 推进。
+- 选材沿用 AQ-404 已交付行为，本次保留原入口和交互。[AQ-404 归档验收](../2026-12-11-improve-author-workflow-reliability/evaluation.md#aq-404-收尾复验)
 - 数据迁移、模型与 Prompt 内容调整、关系事件和其他产品能力退役均在范围外。
 
 ## Capabilities
