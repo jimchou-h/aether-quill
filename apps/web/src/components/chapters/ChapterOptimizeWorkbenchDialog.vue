@@ -122,6 +122,7 @@ const applying = shallowRef(false);
 const sseStream = useAbortableSse();
 const aiTaskProgress = useChapterPageAiActivity();
 const activityInterruptHandler = useChapterAiActivityInterrupt();
+const comparePaneRef = ref<InstanceType<typeof ChapterOptimizeComparePane> | null>(null);
 const frozenTextareaRef = ref<HTMLTextAreaElement | null>(null);
 const rangeDraftTextareaRef = ref<HTMLTextAreaElement | null>(null);
 
@@ -170,9 +171,6 @@ const rangeMeta = computed(() =>
     committedEnd: committedEnd.value,
     committedChars: committedOriginal.value.length,
   })
-);
-const showRangeCompare = computed(
-  () => Boolean(committedOriginal.value) && (Boolean(rangeDraft.value.trim()) || generating.value)
 );
 const instructionPlaceholder = computed(() => INSTRUCTION_PLACEHOLDER[creationMode.value]);
 const canGenerate = computed(() =>
@@ -321,6 +319,10 @@ function interruptGeneration() {
   clearInterruptHandler();
 }
 
+function dismissProgress() {
+  dismissIdleAiTaskProgress(aiTaskProgress);
+}
+
 function captureFrozenRange() {
   const el = frozenTextareaRef.value;
   if (!el) {
@@ -348,6 +350,11 @@ function captureFrozenRange() {
   if (!rangeDraft.value) {
     step.value = 'range';
   }
+}
+
+async function adjustRange() {
+  await comparePaneRef.value?.showEditor('original');
+  frozenTextareaRef.value?.focus({ preventScroll: true });
 }
 
 function currentDraftSelection(): { start: number; end: number } | null {
@@ -856,7 +863,7 @@ async function applyDraft() {
   }
   const confirmed = await confirmAction({
     title: '应用按场成稿',
-    content: `将覆盖第 ${chapter.chapterNo} 章正文，并保留现有摘要。范围外原文保持不变。是否继续？`,
+    content: `将替换第 ${chapter.chapterNo} 章生成时锁定的选区（位置 ${committedStart.value}–${committedEnd.value}，${committedOriginal.value.length} 字），范围外原文和现有摘要保持不变。是否继续？`,
     okText: '确认应用',
   });
   if (!confirmed) {
@@ -899,9 +906,7 @@ async function applyDraft() {
   >
     <div class="wb-shell">
       <header class="wb-chrome">
-        <p class="modal-subtitle">
-          打开时冻结本章正文。划一场连续范围一次生成；范围外原文字节级保留。确认应用后才会覆盖章节。「按场创编」会先出可编辑方案，确认后才成稿。
-        </p>
+        <p class="modal-subtitle">在左栏划选一场。应用时只替换生成时的选区。</p>
         <ol class="stepper">
           <li
             v-for="(entry, index) in stepperSteps"
@@ -915,11 +920,21 @@ async function applyDraft() {
           :progress="aiTaskProgress"
           show-trace-on-error
           @interrupt="interruptGeneration"
+          @dismiss="dismissProgress"
         />
-        <div v-if="generating || fixing" class="stream-actions">
+        <div
+          v-if="
+            (generating || planning || fixing) &&
+            !(aiTaskProgress.active && aiTaskProgress.interruptible)
+          "
+          class="stream-actions"
+        >
           <SseInterruptButton @interrupt="interruptGeneration" />
         </div>
-        <p v-if="statusText && !aiTaskProgress.active" class="message message-info">
+        <p
+          v-if="statusText && !aiTaskProgress.active && statusText !== aiTaskProgress.message"
+          class="message message-info"
+        >
           {{ statusText }}
         </p>
         <p v-if="errorMessage" class="message message-error">{{ errorMessage }}</p>
@@ -940,67 +955,90 @@ async function applyDraft() {
               <input v-model="creationMode" type="radio" value="scene" :disabled="isBusy" />
               按场创编
             </label>
-            <span class="field-hint">当前范围：{{ rangeMeta }}</span>
           </div>
           <p v-if="rangeOverflowHint" class="message message-error">{{ rangeOverflowHint }}</p>
-          <label class="field-label" for="scene-workbench-instruction">优化要求</label>
-          <textarea
-            id="scene-workbench-instruction"
-            v-model="instruction"
-            class="instruction-input"
-            rows="3"
-            :disabled="isBusy"
-            :placeholder="instructionPlaceholder"
-          />
+          <details class="scene-instruction" :open="!rangeDraft">
+            <summary>优化要求</summary>
+            <textarea
+              id="scene-workbench-instruction"
+              v-model="instruction"
+              class="instruction-input"
+              aria-label="优化要求"
+              rows="2"
+              :disabled="isBusy"
+              :placeholder="instructionPlaceholder"
+            />
+          </details>
         </section>
 
-        <section class="wb-split">
-          <div class="pane">
-            <label class="field-label" for="scene-workbench-frozen">冻结正文（划选范围）</label>
-            <p class="field-hint">
-              划选连续范围后松开即记下起止。重新划选不会清掉已生成的成稿；应用仍按生成时的范围拼回。生成时范围前后各带约
-              2000 字只读原文，只为衔接。范围太长时同一场会按窗续写后半，不按高潮拆场。
-            </p>
-            <textarea
-              id="scene-workbench-frozen"
-              ref="frozenTextareaRef"
-              class="chapter-input"
-              readonly
-              :value="baseText"
-              :disabled="isBusy"
-              @mouseup="captureFrozenRange"
-              @keyup="captureFrozenRange"
-              @select="captureFrozenRange"
-            />
-          </div>
-          <div class="pane">
-            <label class="field-label" for="scene-workbench-draft">范围成稿</label>
-            <p class="field-hint">生成后可再划选句子，用短指令只改选区。</p>
-            <textarea
-              id="scene-workbench-draft"
-              ref="rangeDraftTextareaRef"
-              v-model="rangeDraft"
-              class="chapter-input"
-              :disabled="isBusy || !rangeDraft"
-              placeholder="生成后显示范围内成稿"
-            />
-            <div class="span-fix">
-              <input
-                v-model="spanInstruction"
-                class="span-input"
-                type="text"
-                :disabled="isBusy || !rangeDraft"
-                placeholder="例如：把拍打改成拍桌沿，只改这一句。"
-              />
+        <section class="workspace-section">
+          <ChapterOptimizeComparePane
+            ref="comparePaneRef"
+            v-model="rangeDraft"
+            workspace
+            initial-pane="original"
+            :scope-label="rangeMeta"
+            :original="committedOriginal || undefined"
+            original-title="冻结正文（划选范围）"
+            draft-title="范围成稿"
+            :show-diff="
+              Boolean(rangeDraft.trim()) && shouldRenderOptimizeDiff(generating || fixing)
+            "
+            :draft-disabled="isBusy"
+          >
+            <template #tools>
               <button
-                class="secondary-button"
+                v-if="rangeDraft"
+                class="workspace-range-button"
                 type="button"
-                :disabled="!canFixSelection"
-                @click="fixCurrentSelection"
+                :disabled="isBusy"
+                @click="adjustRange"
               >
-                只改选区
+                调整选区
               </button>
-            </div>
+            </template>
+            <template #original-editor>
+              <textarea
+                id="scene-workbench-frozen"
+                ref="frozenTextareaRef"
+                class="chapter-input workspace-input"
+                aria-label="冻结正文（划选范围）"
+                readonly
+                :value="baseText"
+                :disabled="isBusy"
+                @mouseup="captureFrozenRange"
+                @keyup="captureFrozenRange"
+                @select="captureFrozenRange"
+              />
+            </template>
+            <template #draft-editor>
+              <textarea
+                id="scene-workbench-draft"
+                ref="rangeDraftTextareaRef"
+                v-model="rangeDraft"
+                class="chapter-input workspace-input"
+                aria-label="范围成稿"
+                :disabled="isBusy || !rangeDraft"
+                placeholder="生成后显示范围内成稿"
+              />
+            </template>
+          </ChapterOptimizeComparePane>
+          <div class="span-fix">
+            <input
+              v-model="spanInstruction"
+              class="span-input"
+              type="text"
+              :disabled="isBusy || !rangeDraft"
+              placeholder="在成稿中划选句子，例如：把拍打改成拍桌沿"
+            />
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="!canFixSelection"
+              @click="fixCurrentSelection"
+            >
+              只改选区
+            </button>
           </div>
         </section>
 
@@ -1072,28 +1110,10 @@ async function applyDraft() {
           </ul>
         </section>
 
-        <section v-if="showRangeCompare" class="step-section">
-          <p class="field-label">范围对照</p>
-          <p class="field-hint">
-            左侧是生成时划选的原文，右侧绿底是成稿新增。改字请在上方「范围成稿」里改。
-          </p>
-          <div class="wb-compare">
-            <ChapterOptimizeComparePane
-              v-model="rangeDraft"
-              :original="committedOriginal"
-              original-title="划选原文"
-              draft-title="范围成稿"
-              :show-diff="shouldRenderOptimizeDiff(generating)"
-              :show-editors="false"
-              :draft-disabled="isBusy"
-            />
-          </div>
-        </section>
-
-        <section v-if="rangeDraft.trim()" class="step-section">
-          <p class="field-label">整章预览（范围外为冻结原文）</p>
+        <details v-if="rangeDraft.trim()" class="preview-details">
+          <summary>整章预览（范围外为冻结原文）</summary>
           <pre class="preview-text">{{ previewText }}</pre>
-        </section>
+        </details>
       </div>
 
       <footer class="wb-footer">
@@ -1101,7 +1121,7 @@ async function applyDraft() {
           取消
         </button>
         <button
-          class="secondary-button"
+          :class="canApply ? 'secondary-button' : 'primary-button'"
           type="button"
           :disabled="!canGenerate"
           @click="generateRangeDraft"
@@ -1117,7 +1137,7 @@ async function applyDraft() {
           :disabled="!canApply"
           @click="applyDraft"
         >
-          {{ applying ? '应用中…' : '应用整章' }}
+          {{ applying ? '应用中…' : '替换本场正文' }}
         </button>
       </footer>
     </div>
@@ -1125,6 +1145,60 @@ async function applyDraft() {
 </template>
 
 <style scoped>
+.workspace-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.chapter-input.workspace-input {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  padding: 14px 16px;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  font:
+    16px/1.85 'Noto Serif CJK SC',
+    'Songti SC',
+    'Microsoft YaHei',
+    serif;
+}
+.workspace-input:focus-visible {
+  outline: 2px solid var(--aq-primary);
+  outline-offset: -2px;
+}
+.workspace-range-button {
+  padding: 4px 7px;
+  border: 0;
+  border-radius: var(--aq-radius-xs);
+  background: transparent;
+  color: var(--aq-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.workspace-range-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.scene-instruction summary {
+  width: fit-content;
+  margin-bottom: 5px;
+  color: var(--aq-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.preview-details {
+  color: #53645d;
+}
+.preview-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 8px 0;
+}
 .wb-shell {
   display: flex;
   flex-direction: column;
@@ -1148,6 +1222,7 @@ async function applyDraft() {
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 0 8px;
+  padding-inline-end: 6rem;
   border-top: 1px solid #e5e7eb;
   background: #fff;
 }
@@ -1158,23 +1233,22 @@ async function applyDraft() {
 }
 .stepper {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin: 0 0 8px;
   padding: 0;
   list-style: none;
 }
 .stepper li {
-  flex: 1;
-  padding: 6px 10px;
+  padding: 4px 9px;
   border-radius: 6px;
-  background: #f3f4f6;
   color: #6b7280;
   text-align: center;
   font-size: 13px;
 }
 .stepper li.active {
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: #e4f0eb;
+  color: #356f63;
   font-weight: 600;
 }
 .stepper li.step--running {
@@ -1191,17 +1265,6 @@ async function applyDraft() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-.wb-split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
-}
-.pane {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 6px;
 }
 .profile-row {
   display: flex;
@@ -1290,11 +1353,6 @@ async function applyDraft() {
 .review-quote {
   color: #4b5563;
 }
-.wb-compare {
-  max-height: 56vh;
-  overflow: auto;
-  padding: 4px 0;
-}
 .preview-text {
   max-height: 240px;
   margin: 0;
@@ -1320,11 +1378,11 @@ async function applyDraft() {
 }
 .primary-button {
   border: none;
-  background: #2563eb;
+  background: #356f63;
   color: #fff;
 }
 .primary-button:hover:not(:disabled) {
-  background: #1d4ed8;
+  background: #28594f;
 }
 .secondary-button {
   border: 1px solid #d1d5db;
@@ -1349,11 +1407,6 @@ async function applyDraft() {
 }
 .message-error {
   color: #dc2626;
-}
-@media (max-width: 960px) {
-  .wb-split {
-    grid-template-columns: 1fr;
-  }
 }
 </style>
 

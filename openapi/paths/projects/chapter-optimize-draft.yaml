@@ -10,6 +10,8 @@ post:
     stored chapter. When `rewriteMode` is `direct`, `planText` and `sourceText` may be omitted and
     the user `instruction` is the rewrite brief (no `<optimization-plan>` block).
     Optional `reviewGaps` injects the frozen-review gap list for a single refine pass.
+    The `start` event reports the effective segment count after splitting the source by its
+    configured size, including chapters whose paragraphs are separated by single newlines.
 
     SSE event sequence is identical to `/api/generate/draft`:
       - `data: {"event":"stage","stage":"syncing_context|retrieving|preparing_plot_context|waiting_llm"}` (prep before/around LLM stream).

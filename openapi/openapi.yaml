@@ -145,6 +145,8 @@ paths:
     $ref: './paths/projects/chapter-optimize-draft.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review:
     $ref: './paths/projects/chapter-optimize-segment-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review/stream:
+    $ref: './paths/projects/chapter-optimize-segment-review-stream.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/review:
     $ref: './paths/projects/chapter-optimize-review.yaml'
   /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/continuity-review:

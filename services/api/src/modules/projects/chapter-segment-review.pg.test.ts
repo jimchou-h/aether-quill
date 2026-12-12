@@ -16,6 +16,7 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
   const client = new PrismaClient({ datasources: { db: { url: url.toString() } } });
   let calls = 0;
   let plots = 0;
+  const prompts: string[] = [];
   const previousDatabaseUrl = process.env.DATABASE_URL;
   try {
     const sql = await readFile(
@@ -74,11 +75,28 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
             },
           };
         },
-        generateOptimizeDraftSegment: async () => ({
-          ok: true,
-          segmentText: `成稿${++calls}`,
-          continuityStateTail: '{"changes":[]}',
-        }),
+        generateOptimizeDraftSegment: async ({ prompt }: { prompt: string }) => {
+          prompts.push(prompt);
+          const segmentText = `成稿${++calls}`;
+          return {
+            ok: true,
+            segmentText,
+            continuityStateTail:
+              calls === 1
+                ? JSON.stringify({
+                    changes: [
+                      {
+                        subject: '林舟',
+                        field: 'location',
+                        value: '门厅',
+                        evidence: '成稿1',
+                        timeline: 'main',
+                      },
+                    ],
+                  })
+                : '{"changes":[]}',
+          };
+        },
       });
       return service;
     };
@@ -86,6 +104,7 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
     assert.ok('id' in first && 'revision' in first && typeof first.revision === 'number');
     const restarted = create();
     assert.equal((await restarted.getSegmentReview('p', 1, 'u'))?.pending, '成稿1');
+    assert.equal(first.changes[0]?.value, '门厅');
     const second = await restarted.confirmSegmentReview(
       'p',
       1,
@@ -93,15 +112,75 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
       first.pending,
       0,
       'u',
-      [],
+      first.changes,
       false,
       first.revision,
       'continue'
     );
+    assert.ok('revision' in second && typeof second.revision === 'number');
     assert.equal(second.pending, '成稿2');
+    assert.match(prompts[1]!, /林舟｜location=门厅/);
+    const stored = await new PgReviewSessionRepository<
+      null,
+      { runtime: { states: Array<{ entries: Array<[string, unknown]> }> } }
+    >(client).get({ id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' });
+    const entries = stored?.checkpoint.runtime.states.flatMap((state) => state.entries) ?? [];
+    assert.ok(
+      entries.some(
+        ([key, value]) => !key.includes('\u0000') && JSON.stringify(value).includes('门厅')
+      )
+    );
+    assert.match(
+      (await create().getSegmentReview('p', 1, 'u'))?.inheritedState ?? '',
+      /林舟｜location=门厅/
+    );
     assert.equal(plots, 1);
     assert.equal(calls, 2);
     assert.equal(await restarted.getSegmentReview('p', 1, 'other'), null);
+    assert.equal(
+      (await restarted.cancelSegmentReviewStart('p', 1, 'not-yet-started', 'u')).status,
+      'cancelled'
+    );
+    assert.equal((await create().getSegmentReview('p', 1, 'u'))?.id, second.id);
+    const cancelled = await create().startSegmentReview(
+      'p',
+      1,
+      '改善表达',
+      'u',
+      [],
+      [],
+      'not-yet-started'
+    );
+    assert.ok('status' in cancelled);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(calls, 2);
+    const rewritten = await create().rewriteSegmentReview(
+      'p',
+      1,
+      first.id,
+      1,
+      'u',
+      second.revision,
+      'rewrite'
+    );
+    assert.ok('revision' in rewritten && typeof rewritten.revision === 'number');
+    assert.equal(rewritten.pending, '成稿3');
+    assert.match(prompts[2]!, /林舟｜location=门厅/);
+    const completed = await create().confirmSegmentReview(
+      'p',
+      1,
+      first.id,
+      rewritten.pending,
+      1,
+      'u',
+      [],
+      false,
+      rewritten.revision,
+      'finish'
+    );
+    assert.ok('status' in completed && 'completedDraft' in completed);
+    assert.equal(completed.status, 'complete');
+    assert.equal(completed.completedDraft, '成稿1\n\n成稿3');
     await client.$executeRawUnsafe(
       'CREATE TABLE chapters (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chapter_no INTEGER NOT NULL, content TEXT NOT NULL, updated_at TIMESTAMP(3) NOT NULL, UNIQUE(project_id, chapter_no))'
     );

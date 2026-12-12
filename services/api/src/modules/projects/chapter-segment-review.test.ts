@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import { Readable } from 'node:stream';
 import axios from 'axios';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
@@ -11,6 +11,90 @@ import { ProjectsService } from './projects.service';
 import { ContinuityStateStore } from './direct-rewrite-continuity-state';
 import { hashChapterContent } from './chapter-content-hash.util';
 
+const originalDatabaseUrl = process.env.DATABASE_URL;
+before(() => {
+  delete process.env.DATABASE_URL;
+});
+after(() => {
+  if (originalDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = originalDatabaseUrl;
+});
+
+test('首段空状态补提取同一操作并在确认后继承，正文不变', async () => {
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  const calls: Array<Record<string, unknown>> = [];
+  Object.assign(service, {
+    checkAccess: () => undefined,
+    getProjectOrThrow: () => ({}),
+    ensureProjectState: () => undefined,
+    knowledgeStore: new Map([
+      [
+        'p',
+        {
+          chapters: [
+            { chapterNo: 1, title: '章', content: '第一段。\n\n第二段。', updatedAt: new Date() },
+          ],
+        },
+      ],
+    ]),
+    settingsStore: new Map([['p', {}]]),
+    personasStore: new Map([['p', []]]),
+    syncProjectContextToOrchestrator: async () => undefined,
+    resolveSelectedRelationEvents: () => [],
+    resolveChapterOptimizeConfig: () => ({
+      segmentationEnabled: true,
+      singleSegmentThreshold: 0,
+      segmentCharSize: 4,
+    }),
+    preparePlotContext: async () => ({
+      ok: true,
+      value: {
+        chapterSynopsis: '',
+        segments: [
+          { segmentIndex: 1, plotChecklist: [] },
+          { segmentIndex: 2, plotChecklist: [] },
+        ],
+      },
+    }),
+    generateOptimizeDraftSegment: async (input: Record<string, unknown>) => {
+      calls.push(input);
+      return {
+        ok: true,
+        segmentText: calls.length === 1 ? '林舟坐在门厅。' : '林舟继续等待。',
+        continuityStateTail: '{"changes":[]}',
+      };
+    },
+    callOrchestratorGeneratePlainTextDetailed: async (input: Record<string, unknown>) => {
+      calls.push(input);
+      return {
+        completed: true,
+        sawEnd: true,
+        text: JSON.stringify({
+          changes: [
+            {
+              subject: '林舟',
+              field: 'location',
+              value: '门厅',
+              evidence: '林舟坐在门厅',
+              timeline: 'main',
+            },
+          ],
+        }),
+      };
+    },
+  });
+  const first = await service.startSegmentReview('p', 1, '改善表达', 'u');
+  assert.ok('id' in first);
+  assert.equal(first.pending, '林舟坐在门厅。');
+  assert.equal(first.changes[0]?.value, '门厅');
+  assert.equal(calls[1]?.phase, 'continuity-state-recovery');
+  assert.equal(calls[1]?.operationId, calls[0]?.operationId);
+  const second = await service.confirmSegmentReview('p', 1, first.id, first.pending, 0, 'u');
+  assert.match(String(calls[2]?.prompt), /林舟｜location=门厅/);
+  assert.equal(second.pending, '林舟继续等待。');
+  assert.equal(calls.length, 3);
+});
+
 test('逐段改写等待确认后才生成下一段，并使用确认正文', async () => {
   const calls: Array<{ original: string; previousDraft?: string; index: number }> = [];
   const review = new ChapterSegmentReview(async (input) => {
@@ -21,6 +105,7 @@ test('逐段改写等待确认后才生成下一段，并使用确认正文', as
   const first = await review.start(['第一段', '第二段']);
   assert.deepEqual(calls, [{ original: '第一段', previousDraft: undefined, index: 0 }]);
   assert.equal(first.pending, '成稿：第一段');
+  assert.equal(first.pendingOriginal, '第一段');
   assert.deepEqual(first.confirmed, []);
 
   const second = await review.confirm(first.id, '作者确认的第一段', 0);
@@ -30,6 +115,7 @@ test('逐段改写等待确认后才生成下一段，并使用确认正文', as
   ]);
   assert.deepEqual(second.confirmed, ['作者确认的第一段']);
   assert.equal(second.pending, '成稿：第二段');
+  assert.equal(second.pendingOriginal, '第二段');
   await assert.rejects(review.confirm(first.id, '作者确认的第一段', 0));
   assert.equal(calls.length, 2);
 });
@@ -82,6 +168,7 @@ test('服务入口首段结束后不调用下一段，确认正文进入下一�
   const first = await service.startSegmentReview('p', 1, '改善表达', 'u');
   assert.ok('id' in first);
   assert.equal(prompts.length, 1);
+  assert.match(prompts[0]!, /"timeline":"main:1:1"/);
   assert.equal(first.pending, '成稿1');
   assert.deepEqual(
     first.timelineOptions.map((option) => option.id),
@@ -207,6 +294,7 @@ test('重写当前段保留已确认段，并以上一确认正文为基准', as
   const retried = await review.rewrite(first.id, 1);
   assert.deepEqual(retried.confirmed, ['已确认首段']);
   assert.notEqual(retried.pending, second.pending);
+  assert.equal(retried.pendingOriginal, '二');
   assert.equal(calls[2]?.previousDraft, '已确认首段');
 });
 
@@ -240,6 +328,7 @@ test('末段跨转场时也必须指定有效时间线', async () => {
     },
   ]);
   assert.equal(complete.pending, '');
+  assert.equal('pendingOriginal' in complete, false);
 });
 
 test('序列化衔接状态后可在重启中保留事实和时间线', () => {
@@ -251,9 +340,29 @@ test('序列化衔接状态后可在重启中保留事实和时间线', () => {
     first.allowedTimelines,
     first.endTimeline
   );
-  const restored = ContinuityStateStore.restore(JSON.parse(JSON.stringify(state.snapshot())));
-  const next = restored.beginSegment([], 2);
-  assert.match(restored.format('钥匙', [next.endTimeline]), /钥匙.*holder=周衡/);
+  const snapshot = state.snapshot();
+  assert.equal(snapshot.entries[0]?.[0], '["main","钥匙","holder"]');
+  // File-mode checkpoints from before the change stored raw NUL separators.
+  const legacy = {
+    ...snapshot,
+    entries: snapshot.entries.map(([, entry]): (typeof snapshot.entries)[number] => [
+      `${entry.timeline}\u0000${entry.subject}\u0000${entry.field}`,
+      entry,
+    ]),
+  };
+  const restored = ContinuityStateStore.restore(JSON.parse(JSON.stringify(legacy)));
+  assert.match(restored.format('钥匙', ['main']), /钥匙.*holder=周衡/);
+  restored.apply(
+    '{"changes":[{"subject":"钥匙","field":"holder","value":"林岚","evidence":"林岚拿着钥匙"}]}',
+    '林岚拿着钥匙',
+    first.allowedTimelines,
+    first.endTimeline
+  );
+  assert.equal(restored.snapshot().entries.length, 1);
+  const next = restored.beginSegment([{ kind: 'scene-change', anchor: '到家后' }], 2);
+  assert.match(restored.format('钥匙', [next.endTimeline]), /钥匙.*holder=林岚/);
+  assert.equal(restored.snapshot().entries.length, 2);
+  assert.ok(restored.snapshot().entries.every(([key]) => !key.includes('\u0000')));
 });
 
 test('会话可序列化后重建并从待确认段继续', async () => {
@@ -261,11 +370,194 @@ test('会话可序列化后重建并从待确认段继续', async () => {
   const original = new ChapterSegmentReview(generate);
   const first = await original.start(['一', '二']);
   const saved = JSON.parse(JSON.stringify(original.snapshot(first.id)));
+  assert.equal('pendingOriginal' in saved, false);
   const restored = new ChapterSegmentReview(generate);
   restored.restore(saved);
   const next = await restored.confirm(first.id, first.pending, 0);
   assert.deepEqual(next.confirmed, ['改写一']);
   assert.equal(next.pending, '改写二');
+});
+
+test('按原启动请求中断逐段改写，并丢弃准备与首段生成迟到结果', { timeout: 10_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aq-cancel-segment-start-'));
+  const repo = new FileReviewSessionRepository<null, Record<string, unknown>>(
+    join(dir, 'review.json')
+  );
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  type Phase = 'context' | 'plot' | 'draft';
+  let block: {
+    phase: Phase;
+    started: (signal: AbortSignal) => void;
+    done: Promise<void>;
+  } | null = null;
+  let plotCalls = 0;
+  let draftCalls = 0;
+  async function pause(phase: Phase, signal: AbortSignal) {
+    if (block?.phase !== phase) return;
+    block.started(signal);
+    await block.done;
+  }
+  Object.assign(service, {
+    reviewRepository: repo,
+    checkAccess: () => undefined,
+    getProjectOrThrow: () => ({}),
+    ensureProjectState: () => undefined,
+    knowledgeStore: new Map([
+      [
+        'p',
+        {
+          chapters: [
+            {
+              chapterNo: 1,
+              title: '章',
+              content: '第一段。\n\n第二段。',
+              updatedAt: new Date('2026-01-01'),
+            },
+          ],
+        },
+      ],
+    ]),
+    settingsStore: new Map([['p', {}]]),
+    personasStore: new Map([['p', []]]),
+    syncProjectContextToOrchestrator: (...args: unknown[]) =>
+      pause('context', args[6] as AbortSignal),
+    resolveSelectedRelationEvents: () => [],
+    resolveChapterOptimizeConfig: () => ({
+      segmentationEnabled: true,
+      singleSegmentThreshold: 0,
+      segmentCharSize: 4,
+    }),
+    preparePlotContext: async ({ signal }: { signal: AbortSignal }) => {
+      plotCalls++;
+      await pause('plot', signal);
+      return {
+        ok: true,
+        value: {
+          chapterSynopsis: '故事',
+          segments: [
+            { segmentIndex: 1, plotChecklist: [] },
+            { segmentIndex: 2, plotChecklist: [] },
+          ],
+        },
+      };
+    },
+    generateOptimizeDraftSegment: async ({ signal }: { signal: AbortSignal }) => {
+      draftCalls++;
+      await pause('draft', signal);
+      return { ok: true, segmentText: '成稿', continuityStateTail: '{"changes":[]}' };
+    },
+  });
+  const start = (startRequestId: string, user = 'u') =>
+    service.startSegmentReview('p', 1, '改善表达', user, [], [], startRequestId);
+  try {
+    const previous = await start('existing');
+    assert.ok('id' in previous && 'status' in previous);
+    const early = await service.cancelSegmentReviewStart('p', 1, 'delayed', 'u');
+    assert.equal(early.status, 'cancelled');
+    assert.equal((await service.getSegmentReview('p', 1, 'u'))?.id, previous.id);
+    const replay = await start('delayed');
+    assert.ok('status' in replay);
+    assert.equal(replay.status, 'cancelled');
+    assert.equal(plotCalls, 1);
+    assert.equal(draftCalls, 1);
+    const otherAuthor = await start('delayed', 'other');
+    assert.ok('status' in otherAuthor);
+    assert.equal(otherAuthor.status, 'waiting');
+
+    for (const phase of ['context', 'plot', 'draft'] as const) {
+      let started!: (signal: AbortSignal) => void;
+      let release!: () => void;
+      const active = new Promise<AbortSignal>((resolve) => (started = resolve));
+      block = { phase, started, done: new Promise<void>((resolve) => (release = resolve)) };
+      const delayed = assert.rejects(start(phase));
+      const signal = await active;
+      const before: { plotCalls: number; draftCalls: number } = { plotCalls, draftCalls };
+      try {
+        const cancelled = await service.cancelSegmentReviewStart('p', 1, phase, 'u');
+        assert.equal(cancelled.status, 'cancelled');
+        assert.equal(signal.aborted, true);
+        assert.equal(
+          (await service.cancelSegmentReviewStart('p', 1, phase, 'u')).revision,
+          cancelled.revision
+        );
+      } finally {
+        release();
+        block = null;
+      }
+      await delayed;
+      assert.deepEqual({ plotCalls, draftCalls }, before);
+      const latest = await service.getSegmentReview('p', 1, 'u');
+      assert.equal(latest?.status, 'cancelled');
+      assert.equal(latest?.pending, '');
+    }
+
+    const prepared = await start('prepared');
+    assert.ok('id' in prepared);
+    const preparedCancellation = await service.cancelSegmentReviewStart('p', 1, 'prepared', 'u');
+    assert.equal(preparedCancellation.id, prepared.id);
+    assert.equal(preparedCancellation.status, 'cancelled');
+
+    const next = await start('advanced');
+    assert.ok('id' in next && 'revision' in next && typeof next.revision === 'number');
+    await service.confirmSegmentReview(
+      'p',
+      1,
+      next.id,
+      next.pending,
+      0,
+      'u',
+      [],
+      false,
+      next.revision,
+      'continue'
+    );
+    await assert.rejects(
+      service.cancelSegmentReviewStart('p', 1, 'advanced', 'u'),
+      /已进入后续步骤/
+    );
+
+    const resumed = await start('resume');
+    assert.ok('id' in resumed && 'revision' in resumed && typeof resumed.revision === 'number');
+    let started!: (signal: AbortSignal) => void;
+    let release!: () => void;
+    const active = new Promise<AbortSignal>((resolve) => (started = resolve));
+    block = { phase: 'draft', started, done: new Promise<void>((resolve) => (release = resolve)) };
+    const finishing = assert.rejects(
+      service.confirmSegmentReview(
+        'p',
+        1,
+        resumed.id,
+        '确认的正文',
+        0,
+        'u',
+        [],
+        false,
+        resumed.revision,
+        'later'
+      )
+    );
+    const signal = await active;
+    try {
+      await assert.rejects(service.cancelSegmentReviewStart('p', 1, 'resume', 'u'));
+      assert.equal(signal.aborted, false);
+      const cancelled = await service.cancelSegmentReview(
+        'p',
+        1,
+        resumed.id,
+        resumed.revision,
+        'u'
+      );
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(signal.aborted, true);
+      assert.equal(cancelled.pending, '确认的正文');
+      assert.deepEqual(cancelled.confirmed, []);
+    } finally {
+      release();
+    }
+    await finishing;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('文件会话跨服务重启恢复并从确认段继续，不重新梳理', async () => {
@@ -310,11 +602,11 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
           },
         };
       },
-      generateOptimizeDraftSegment: async () => ({
-        ok: true,
-        segmentText: `成稿${++calls}`,
-        continuityStateTail: '{"changes":[]}',
-      }),
+      generateOptimizeDraftSegment: async (input: { onContent?: (text: string) => void }) => {
+        const segmentText = `成稿${++calls}`;
+        input.onContent?.(segmentText);
+        return { ok: true, segmentText, continuityStateTail: '{"changes":[]}' };
+      },
       applyChapterOptimization: async (
         _project: string,
         _number: number,
@@ -347,9 +639,16 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
     return service;
   };
   try {
-    const first = await create().startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start-key');
+    const streamEvents: string[] = [];
+    const first = await create().startSegmentReview('p', 1, '改善表达', 'u', [], [], 'start-key', {
+      onSegmentStart: ({ pendingOriginal, segmentIndex }) =>
+        streamEvents.push(`start:${segmentIndex}:${pendingOriginal}`),
+      onContent: (chunk) => streamEvents.push(`content:${chunk}`),
+    });
+    assert.deepEqual(streamEvents, ['start:1:第一段。\n\n', 'content:成稿1']);
     assert.ok('id' in first && 'revision' in first);
     assert.ok(typeof first.revision === 'number');
+    assert.equal(first.pendingOriginal, '第一段。\n\n');
     const repo = new FileReviewSessionRepository<Record<string, unknown>, Record<string, unknown>>(
       join(dir, 'review.json')
     );
@@ -362,6 +661,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
     const restarted = create();
     const restored = await restarted.getSegmentReview('p', 1, 'u');
     assert.equal(restored?.pending, '成稿1');
+    assert.equal(restored?.pendingOriginal, '第一段。\n\n');
     assert.equal(restored?.status, 'generating');
     assert.equal(restored?.canRetry, false);
     await assert.rejects(
@@ -396,6 +696,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       'continue-key'
     );
     assert.equal(second.pending, '成稿2');
+    assert.equal(second.pendingOriginal, '第二段。');
     assert.equal(plots, 1);
     assert.equal(calls, 2);
     assert.ok('revision' in second && typeof second.revision === 'number');
@@ -412,6 +713,22 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       'last-key'
     );
     assert.ok('revision' in complete && typeof complete.revision === 'number');
+    assert.equal('pendingOriginal' in complete, false);
+    assert.ok('chapterOriginal' in complete && 'completedDraft' in complete);
+    assert.equal(complete.chapterOriginal, '第一段。\n\n第二段。');
+    assert.equal(complete.completedDraft, '成稿1\n\n成稿2');
+    await assert.rejects(
+      restarted.applySegmentReview(
+        'p',
+        1,
+        first.id,
+        complete.revision,
+        'apply-key',
+        'u',
+        7 as never
+      ),
+      /正文必须是文本/
+    );
     chapter.content = '并发修改';
     await assert.rejects(
       restarted.applySegmentReview('p', 1, first.id, complete.revision, 'apply-key', 'u')
@@ -437,7 +754,15 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       },
     });
     await assert.rejects(
-      restarted.applySegmentReview('p', 1, first.id, complete.revision, 'apply-key', 'u')
+      restarted.applySegmentReview(
+        'p',
+        1,
+        first.id,
+        complete.revision,
+        'apply-key',
+        'u',
+        '作者编辑稿'
+      )
     );
     const applied = await restarted.applySegmentReview(
       'p',
@@ -445,11 +770,43 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       first.id,
       complete.revision,
       'apply-key',
-      'u'
+      'u',
+      '作者编辑稿'
     );
     assert.equal(applied.status, 'applied');
-    assert.equal(chapter.content, '成稿1\n\n成稿2');
+    assert.equal(chapter.content, '作者编辑稿');
+    await assert.rejects(
+      restarted.applySegmentReview(
+        'p',
+        1,
+        first.id,
+        complete.revision,
+        'apply-key',
+        'u',
+        '不同编辑稿'
+      )
+    );
     const replay = await restarted.applySegmentReview(
+      'p',
+      1,
+      first.id,
+      complete.revision,
+      'apply-key',
+      'u',
+      '作者编辑稿'
+    );
+    assert.equal(replay.status, 'applied');
+    const key = { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' };
+    const stored = await durable.get(key);
+    assert.ok(stored);
+    await durable.save(key, stored.revision, {
+      checkpoint: {
+        ...stored.checkpoint,
+        applyFingerprint: undefined,
+        attemptFingerprint: 'legacy-continue-fingerprint',
+      },
+    });
+    const legacyReplay = await restarted.applySegmentReview(
       'p',
       1,
       first.id,
@@ -457,7 +814,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       'apply-key',
       'u'
     );
-    assert.equal(replay.status, 'applied');
+    assert.equal(legacyReplay.status, 'applied');
     assert.equal(applies, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });

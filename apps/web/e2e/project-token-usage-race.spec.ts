@@ -1,5 +1,9 @@
 import { expect, test } from '@playwright/test';
 
+test.beforeEach(async ({ page }) => {
+  await page.route('https://fonts.googleapis.com/**', (route) => route.fulfill({ body: '' }));
+});
+
 test('项目和分页切换时迟到响应用量不能覆盖当前页面', async ({ page }) => {
   let releasePage!: () => void;
   const heldPage = new Promise<void>((resolve) => {
@@ -74,12 +78,14 @@ test('项目和分页切换时迟到响应用量不能覆盖当前页面', async
     });
   });
   await page.goto('/projects/project-a/settings');
-  const card = page.getByRole('button', { name: /AI 消耗 Token/ });
+  const card = page.locator('.stat-card').filter({ hasText: 'AI 消耗 Token' });
+  const trigger = card.getByRole('button', { name: '查看明细' });
+  const dialog = page.getByRole('dialog', { name: 'Token 用量明细' });
   await expect(card).toContainText('100');
-  await card.click();
-  await page.getByRole('button', { name: '下一页' }).click();
+  await trigger.click();
+  await dialog.getByRole('button', { name: '下一页' }).click();
   await expect.poll(() => pageRequested).toBe(true);
-  await page.getByRole('button', { name: '刷新', exact: true }).first().click();
+  await dialog.getByRole('button', { name: '刷新用量' }).click();
   await expect.poll(() => pageOneCalls).toBeGreaterThanOrEqual(2);
   await expect(card).toContainText('100');
   const delayedResponse = page.waitForResponse(
@@ -96,8 +102,9 @@ test('项目和分页切换时迟到响应用量不能覆盖当前页面', async
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
   await expect(card).toContainText('200');
-  await card.click();
-  await expect(page.getByText('乙项目').first()).toBeVisible();
+  await expect(dialog).toBeHidden();
+  await trigger.click();
+  await expect(dialog.locator('summary').filter({ hasText: '乙项目' })).toBeVisible();
   await expect(page.getByText('甲项目')).toHaveCount(0);
   await expect(page.getByText('旧分页')).toHaveCount(0);
 });
@@ -185,14 +192,16 @@ test('切换项目后，旧项目统计与用量迟到不会泄漏到新项目',
     history.pushState({}, '', '/projects/project-b/settings');
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  const card = page.getByRole('button', { name: /AI 消耗 Token/ });
+  const card = page.locator('.stat-card').filter({ hasText: 'AI 消耗 Token' });
+  const dialog = page.getByRole('dialog', { name: 'Token 用量明细' });
   await expect(card).toContainText('222');
-  await card.click();
-  await expect(page.getByText('乙项目').first()).toBeVisible();
+  await card.getByRole('button', { name: '查看明细' }).click();
+  const projectOperation = dialog.locator('summary').filter({ hasText: '乙项目' });
+  await expect(projectOperation).toBeVisible();
   release();
   await expect.poll(() => completed).toBe(2);
   await expect(card).toContainText('222');
-  await expect(page.getByText('乙项目').first()).toBeVisible();
+  await expect(projectOperation).toBeVisible();
   await expect(page.getByText('甲项目')).toHaveCount(0);
 });
 
@@ -251,15 +260,18 @@ test('关闭明细后迟到的分页不会更改重开后的明细或总量', as
     return result;
   });
   await page.goto('/projects/project-a/settings');
-  const card = page.getByRole('button', { name: /AI 消耗 Token/ });
+  const card = page.locator('.stat-card').filter({ hasText: 'AI 消耗 Token' });
+  const trigger = card.getByRole('button', { name: '查看明细' });
+  const dialog = page.getByRole('dialog', { name: 'Token 用量明细' });
   await expect(card).toContainText('100');
-  await card.click();
-  await page.getByRole('button', { name: '下一页' }).click();
+  await trigger.click();
+  await dialog.getByRole('button', { name: '下一页' }).click();
   await expect.poll(() => pending).toBe(true);
-  await card.click();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
   release();
   await expect.poll(() => completed).toBe(true);
   await expect(card).toContainText('100');
-  await card.click();
-  await expect(page.getByText('1 / 2')).toBeVisible();
+  await trigger.click();
+  await expect(dialog.getByText('1 / 2')).toBeVisible();
 });

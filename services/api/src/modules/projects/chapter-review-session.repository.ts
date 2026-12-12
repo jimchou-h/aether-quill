@@ -6,6 +6,7 @@ import { usePostgresPersistence } from '../../persistence/use-postgres';
 
 export type ReviewScope = { projectId: string; chapterNo: number; userId: string };
 export type ReviewKey = ReviewScope & { id: string };
+export const REVIEW_CANCELLED_BEFORE_START = 'cancelled-before-start';
 export type ReviewSessionRecord<S, C> = ReviewKey & {
   revision: number;
   status: string;
@@ -97,7 +98,7 @@ export class FileReviewSessionRepository<S, C> implements ReviewSessionRepositor
       this.file,
       async () =>
         (await this.read())
-          .filter((r) => matches(r, scope))
+          .filter((r) => r.status !== REVIEW_CANCELLED_BEFORE_START && matches(r, scope))
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))[0] ??
         null
     );
@@ -186,7 +187,7 @@ export class PgReviewSessionRepository<S, C> implements ReviewSessionRepository<
   }
   async findLatest(scope: ReviewScope) {
     const row = await this.prisma.chapterReviewSession.findFirst({
-      where: scope,
+      where: { ...scope, status: { not: REVIEW_CANCELLED_BEFORE_START } },
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     });
     return row ? fromRow<S, C>(row) : null;

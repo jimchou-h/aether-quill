@@ -401,6 +401,64 @@ test('splitIntoSegments handles content with fewer paragraphs than maxSegments',
   assert.equal(segments[1]!.originalText, '二段内容');
 });
 
+test('splitIntoSegments honors a 2000-char target for a 4730-char chapter using single newlines', () => {
+  const content = `${`${'甲'.repeat(28)}。\n`.repeat(157)}${'乙'.repeat(20)}`;
+  assert.equal(content.length, 4730);
+
+  const segments = splitIntoSegments(content, '', 3, 2000);
+  assert.equal(segments.length, 3);
+  assert.equal(segments.map((segment) => segment.originalText).join(''), content);
+  assert.ok(segments.every((segment) => segment.originalText.length <= 2000));
+  assert.ok(segments.slice(0, -1).every((segment) => segment.originalText.endsWith('\n')));
+});
+
+test('splitIntoSegments does not allocate a model segment just to paragraph separators', () => {
+  for (const paragraphs of [
+    ['第一段。', '第二段。'],
+    ['第一长段', '第二段'],
+  ]) {
+    const content = paragraphs.join('\n\n');
+    const segments = splitIntoSegments(content, '', 3, 4);
+    assert.equal(segments.length, 2);
+    assert.deepEqual(
+      segments.map((segment) => segment.originalText.trim()),
+      paragraphs
+    );
+    assert.equal(segments.map((segment) => segment.originalText).join(''), content);
+  }
+});
+
+test('splitIntoSegments respects Windows blank lines without changing newline bytes', () => {
+  const paragraph = `${'甲'.repeat(945)}。`;
+  const content = Array.from({ length: 5 }, () => paragraph).join('\r\n\r\n');
+
+  const segments = splitIntoSegments(content, '', 3, 2000);
+  assert.equal(segments.length, 3);
+  assert.equal(segments.map((segment) => segment.originalText).join(''), content);
+  assert.ok(segments.every((segment) => segment.originalText.length <= 2000));
+  assert.ok(segments.slice(0, -1).every((segment) => segment.originalText.endsWith('\r\n\r\n')));
+});
+
+test('splitIntoSegments uses sentence boundaries when an uneven paragraph exceeds its target', () => {
+  const sentence = `${'乙'.repeat(49)}。`;
+  const content = [`${'甲'.repeat(249)}。`, sentence.repeat(60), sentence.repeat(29)].join('\n\n');
+
+  const segments = splitIntoSegments(content, '', 3, 2000);
+  assert.equal(segments.length, 3);
+  assert.equal(segments.map((segment) => segment.originalText).join(''), content);
+  assert.ok(segments.every((segment) => segment.originalText.length <= 2000));
+  assert.ok(segments.every((segment) => segment.originalText.endsWith('。')));
+});
+
+test('splitIntoSegments falls back to characters without splitting a surrogate pair', () => {
+  const content = `${'甲'.repeat(1999)}🚀${'乙'.repeat(1999)}`;
+
+  const segments = splitIntoSegments(content, '', 2, 2000);
+  assert.equal(segments.length, 2);
+  assert.equal(segments.map((segment) => segment.originalText).join(''), content);
+  assert.ok(segments.some((segment) => segment.originalText.includes('🚀')));
+});
+
 test('buildSegmentPrompt includes segment index info and required sections', () => {
   const segment: Segment = {
     index: 1,

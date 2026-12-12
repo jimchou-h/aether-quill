@@ -5,11 +5,182 @@ import axios from 'axios';
 import { runContentSafetyPipeline } from './content-safety.pipeline';
 import { ProjectsService } from './projects.service';
 import { parsePlotContextResult, splitIntoSegments } from './chapter-optimize.util';
+import {
+  CONTINUITY_STATE_FIELD_LABELS,
+  recoverContinuityStateTail,
+  repairMissingContinuityTimelines,
+  validateContinuityStateTail,
+} from './direct-rewrite-continuity-state';
+
+test('review timeline repair requires unique ordered anchors and evidence and rejects ambiguity', () => {
+  const prose = '林舟坐下。三天后，林舟站起。';
+  const item = { subject: '林舟', field: 'posture', value: '坐着', evidence: '林舟坐下' };
+  const input = {
+    prose,
+    raw: JSON.stringify({ changes: [item, { ...item, value: '站着', evidence: '林舟站起' }] }),
+    scopes: [
+      {
+        kind: 'time-jump' as const,
+        anchor: '三天后',
+        beforeTimeline: 'main',
+        afterTimeline: 'main:1:1',
+      },
+    ],
+    allowedTimelines: new Set(['main', 'main:1:1']),
+    defaultTimeline: 'main:1:1',
+  };
+  const repaired = repairMissingContinuityTimelines(input);
+  assert.ok(repaired);
+  assert.deepEqual(
+    JSON.parse(repaired).changes.map((v: { timeline: string }) => v.timeline),
+    ['main', 'main:1:1']
+  );
+  assert.equal(repairMissingContinuityTimelines({ ...input, prose: `${prose}三天后` }), undefined);
+  assert.equal(
+    repairMissingContinuityTimelines({ ...input, prose: `${prose}林舟坐下` }),
+    undefined
+  );
+  assert.equal(
+    repairMissingContinuityTimelines({ ...input, prose: '林舟坐下。数日后，林舟站起。' }),
+    undefined
+  );
+  assert.equal(
+    repairMissingContinuityTimelines({
+      ...input,
+      raw: JSON.stringify({ changes: [{ ...item, evidence: '坐下。三天后' }] }),
+    }),
+    undefined
+  );
+  assert.equal(
+    repairMissingContinuityTimelines({
+      ...input,
+      raw: JSON.stringify({
+        changes: [
+          { ...item, timeline: 'wrong' },
+          { ...item, evidence: '林舟站起' },
+        ],
+      }),
+    }),
+    undefined
+  );
+  assert.equal(
+    repairMissingContinuityTimelines({
+      ...input,
+      raw: JSON.stringify({
+        changes: [
+          { ...item, timeline: 'main:1:1' },
+          { ...item, evidence: '林舟站起' },
+        ],
+      }),
+    }),
+    undefined
+  );
+});
+
+test('review recovery is bounded and keeps exact evidence and timeline validation', async () => {
+  const prose = '林舟坐在门厅。';
+  const valid = JSON.stringify({
+    changes: [
+      {
+        subject: '林舟',
+        field: 'location',
+        value: '门厅',
+        evidence: '林舟坐在门厅',
+        timeline: 'main',
+      },
+    ],
+  });
+  const input = {
+    raw: '{"changes":[]}',
+    prose,
+    allowedTimelines: new Set(['main']),
+    defaultTimeline: 'main',
+    requireTimeline: false,
+    establishFacts: true,
+  };
+  let calls = 0;
+  const recovered = await recoverContinuityStateTail({
+    ...input,
+    extract: async () => {
+      calls++;
+      return valid;
+    },
+  });
+  assert.equal(recovered.validation.status, 'valid');
+  assert.equal(calls, 1);
+  const invalid = await recoverContinuityStateTail({
+    ...input,
+    raw: '',
+    extract: async () =>
+      JSON.stringify({
+        changes: [
+          {
+            subject: '林舟',
+            field: 'location',
+            value: '门厅',
+            evidence: '不存在',
+            timeline: 'main',
+          },
+        ],
+      }),
+  });
+  assert.equal(invalid.validation.status, 'invalid');
+  const empty = await recoverContinuityStateTail({
+    ...input,
+    extract: async () => '{"changes":[]}',
+  });
+  assert.equal(empty.validation.status, 'valid-empty');
+  const retained = await recoverContinuityStateTail({
+    ...input,
+    extract: async () => {
+      throw new Error('unavailable');
+    },
+  });
+  assert.equal(retained.validation.status, 'valid-empty');
+  await recoverContinuityStateTail({
+    ...input,
+    raw: valid,
+    extract: async () => {
+      calls++;
+      return '';
+    },
+  });
+  await recoverContinuityStateTail({
+    ...input,
+    establishFacts: false,
+    extract: async () => {
+      calls++;
+      return '';
+    },
+  });
+  assert.equal(calls, 1);
+  const wrongTimeline = await recoverContinuityStateTail({
+    ...input,
+    raw: '',
+    requireTimeline: true,
+    extract: async () =>
+      JSON.stringify({
+        changes: [
+          {
+            subject: '林舟',
+            field: 'location',
+            value: '门厅',
+            evidence: '林舟坐在门厅',
+            timeline: 'other',
+          },
+        ],
+      }),
+  });
+  assert.equal(wrongTimeline.validation.status, 'invalid');
+});
 
 const PROJECT_ID = 'continuity-state-test';
-const ORIGINAL = ['A走进房间。', 'A脱下外套，挂在门后。', 'A和B谈了很久。', 'A伸手去取钥匙。'].join(
-  '\n\n'
-);
+const ORIGINAL = [
+  'A坐在房间里。',
+  'A脱下外套，挂在门后。',
+  'A和B谈了很久。',
+  'A伸手去取钥匙。',
+].join('\n\n');
 
 type Event = Record<string, unknown>;
 
@@ -35,6 +206,8 @@ type Boundary = {
 
 function createService(content = ORIGINAL, boundaries: Boundary[] = []): ProjectsService {
   const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  // 本组每个 mock 成稿对应一个原文章节段落，单段预算应能容纳最长的原文段落。
+  const segmentCharSize = Math.max(...content.split('\n\n').map((paragraph) => paragraph.length));
   Object.assign(service, {
     knowledgeStore: new Map([
       [
@@ -53,7 +226,7 @@ function createService(content = ORIGINAL, boundaries: Boundary[] = []): Project
     resolveChapterOptimizeConfig: () => ({
       segmentationEnabled: true,
       singleSegmentThreshold: 0,
-      segmentCharSize: 1,
+      segmentCharSize,
     }),
     preparePlotContext: async ({ segments }: { segments: Array<{ index: number }> }) => ({
       ok: true,
@@ -110,9 +283,11 @@ async function run(content: string, streams: Event[][], boundaries: Boundary[] =
 }
 
 test('direct segments retain evidenced state across a silent segment without exposing metadata', async () => {
-  const prose = ['A走进房间。', 'A脱下外套，挂在门后。', 'A和B谈了很久。', 'A伸手去取钥匙。'];
+  const prose = ORIGINAL.split('\n\n');
   const result = await run(ORIGINAL, [
-    completed(prose[0]!),
+    completed(prose[0]!, [
+      { subject: 'A', field: 'location', value: '房间', evidence: 'A坐在房间里' },
+    ]),
     completed(prose[1]!, [
       {
         subject: 'A',
@@ -136,11 +311,43 @@ test('direct segments retain evidenced state across a silent segment without exp
   assert.equal(result.prompts.length, 4);
   assert.match(result.systemPrompts[0]!, /多段直接改写内部输出协议/);
   assert.match(result.systemPrompts[0]!, /只输出正文.*内部信封/);
+  for (const [field, label] of Object.entries(CONTINUITY_STATE_FIELD_LABELS)) {
+    assert.ok(result.prompts[0]!.includes(`${field}（${label}）`));
+  }
+  assert.match(result.prompts[0]!, /<continuity-state>\{"changes":\[\{.*"field":"location"/);
+  assert.match(result.prompts[0]!, /"evidence":"林舟坐在门厅"/);
+  assert.match(result.prompts[0]!, /首段或进入新场景时，即使没有发生变化，也要登记/);
+  assert.match(result.prompts[0]!, /只有本段没有可靠且需要承接的状态事实时才输出 changes 空数组/);
+  assert.match(result.prompts[1]!, /A｜location=房间｜当前确认/);
   assert.match(result.prompts[3]!, /A｜clothing=未穿外套｜当前确认/);
   assert.match(result.prompts[3]!, /外套｜object_location=门后｜当前确认/);
   assert.equal(result.visible.includes('continuity-state'), false);
   assert.equal(result.finalDraftText.includes('continuity-state'), false);
   assert.deepEqual(result.errors, []);
+});
+
+test('state footer validation distinguishes unsupported field IDs from a valid empty result', () => {
+  const prose = '林舟走进门厅。';
+  const scope = new Set(['main']);
+  const candidate = { subject: '林舟', field: 'location', value: '门厅', evidence: '林舟走进门厅' };
+  assert.equal(
+    validateContinuityStateTail(JSON.stringify({ changes: [candidate] }), prose, scope, 'main')
+      .status,
+    'valid'
+  );
+  assert.deepEqual(validateContinuityStateTail('{"changes":[]}', prose, scope, 'main'), {
+    status: 'valid-empty',
+    changes: [],
+  });
+  assert.deepEqual(
+    validateContinuityStateTail(
+      JSON.stringify({ changes: [candidate, { ...candidate, field: '人物位置' }] }),
+      prose,
+      scope,
+      'main'
+    ),
+    { status: 'invalid', changes: [] }
+  );
 });
 
 test('a truncated state marker does not leak into streamed or final prose', async () => {

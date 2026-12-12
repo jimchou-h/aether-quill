@@ -248,6 +248,10 @@ function isBusy(chapterNo: number) {
   );
 }
 
+function isPersonaUpdateBusy(chapterNo: number) {
+  return isBusy(chapterNo) || props.updatingPersonaChapterNo !== null;
+}
+
 function startEdit(chapter: ChapterItem) {
   draft.value = null;
   restoredFrom.value = undefined;
@@ -742,7 +746,10 @@ defineExpose({ clearEditing, getPendingEdit });
                   </button>
                   <button
                     class="dropdown-item"
-                    :disabled="isBusy(selectedChapter.chapterNo) || !selectedChapter.content.trim()"
+                    :disabled="
+                      isPersonaUpdateBusy(selectedChapter.chapterNo) ||
+                      !selectedChapter.content?.trim()
+                    "
                     @click="emit('updatePersonaStates', selectedChapter.chapterNo)"
                   >
                     更新人物状态
@@ -858,7 +865,9 @@ defineExpose({ clearEditing, getPendingEdit });
           :personas="Array.isArray(personas) ? personas : []"
           :loading="personasLoading"
           :error="personasError"
-          :updating="updatingPersonaChapterNo != null"
+          :has-content="Boolean(selectedChapter.content?.trim())"
+          :update-disabled="isPersonaUpdateBusy(selectedChapter.chapterNo)"
+          :updating="updatingPersonaChapterNo === selectedChapter.chapterNo"
           @update="emit('updatePersonaStates', $event)"
           @retry="emit('retryPersonas')"
         />

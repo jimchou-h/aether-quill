@@ -9,6 +9,23 @@
  *  - `task-prompt-defaults.ts` 与 `rag-orchestrator/.../task-prompt-defaults.ts` 须与本文件保持一致
  * 任何一边变更，都必须同步另一边，避免运行时与治理副本漂移。
  */
+import {
+  CONTINUITY_STATE_CLOSE,
+  CONTINUITY_STATE_FIELD_LABELS,
+  CONTINUITY_STATE_OPEN,
+} from './direct-rewrite-continuity-state';
+
+const CONTINUITY_STATE_FIELD_GUIDE = Object.entries(CONTINUITY_STATE_FIELD_LABELS)
+  .map(([field, label]) => `${field}（${label}）`)
+  .join('、');
+const CONTINUITY_STATE_OUTPUT_INSTRUCTIONS = [
+  '请输出优化后的本段正文，正文末尾另输出内部状态尾块，尾块不会展示给作者。',
+  `格式示例（仅说明结构，勿照抄示例事实）：${CONTINUITY_STATE_OPEN}{"changes":[{"subject":"林舟","field":"location","value":"门厅","evidence":"林舟坐在门厅"}]}${CONTINUITY_STATE_CLOSE}。`,
+  `field 必须填写以下英文标识之一，不得写中文名称或自拟字段：${CONTINUITY_STATE_FIELD_GUIDE}。`,
+  '登记会影响下一段衔接的事实。首段或进入新场景时，即使没有发生变化，也要登记成稿明确写出的当前状态。后续段优先登记新增、变化或由成稿重新证实的状态，避免照搬已沿用的条目。',
+  '优先核对人物在场或离场、位置、姿态、衣着、持有物及未完成动作。同一主体、字段和时间线只保留本段最后一个有据可查的值，最多 24 条。',
+  'evidence 必须逐字引用本段成稿中的短原句。跨边界时必须填写提示指定的 timeline，无跨界时可省略。只有本段没有可靠且需要承接的状态事实时才输出 changes 空数组。',
+];
 
 export interface ChapterOptimizeChapterRef {
   chapterNo: number;
@@ -1183,6 +1200,7 @@ export interface SegmentPromptInput {
   continuityBoundaryUncertain?: boolean;
   continuityTimelineGuidance?: string;
   totalSegments: number;
+  continuityExampleTimeline?: string;
   omitOptimizationPlan?: boolean;
   reviewGaps?: string;
 }
@@ -1345,12 +1363,146 @@ function pickBreakParagraphIndex(
 
 const SEGMENT_SUMMARY_PREFIX = '【SEG_SUMMARY】';
 
-export function splitIntoSegments(content: string, planText: string, maxSegments = 3): Segment[] {
+function isUnsafeChapterCut(content: string, offset: number): boolean {
+  const before = content.charCodeAt(offset - 1);
+  const after = content.charCodeAt(offset);
+  return (
+    (before === 13 && after === 10) ||
+    (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff)
+  );
+}
+
+function splitIntoSegmentsByCharSize(
+  content: string,
+  planText: string,
+  maxSegments: number,
+  targetSegmentChars: number
+): Segment[] {
+  const segmentCount = Math.min(maxSegments, Math.ceil(content.length / targetSegmentChars));
+  const segmentBudget = Math.max(targetSegmentChars, Math.ceil(content.length / segmentCount));
+  const firstContent = content.length - content.trimStart().length;
+  const lastContent = content.trimEnd().length;
+  const lineBreaks: number[] = [];
+  const blankLineBreaks: number[] = [];
+  const breakpoints: Array<{ offset: number; penalty: number }> = [];
+
+  for (const match of content.matchAll(/(?:\r\n|\n|\r)(?:[^\S\r\n]*(?:\r\n|\n|\r))*/g)) {
+    const offset = match.index + match[0].length;
+    if (offset <= firstContent || offset >= lastContent) continue;
+    const blankLine = match[0].split(/\r\n|\n|\r/).length > 2;
+    lineBreaks.push(offset);
+    if (blankLine) blankLineBreaks.push(offset);
+    breakpoints.push({ offset, penalty: blankLine ? 0 : 24 });
+  }
+  for (const match of content.matchAll(/[。！？!?…；;]+[”’」』）】"']*/g)) {
+    breakpoints.push({ offset: match.index + match[0].length, penalty: 48 });
+  }
+  breakpoints.sort((a, b) => a.offset - b.offset);
+
+  const paragraphBreaks = blankLineBreaks.length ? blankLineBreaks : lineBreaks;
+  const paragraphEnds =
+    paragraphBreaks.length && paragraphBreaks.length + 1 <= segmentCount
+      ? [...paragraphBreaks, content.length]
+      : [];
+  // Separators add to the chapter length without requiring extra model calls between short paragraphs.
+  const keepWholeParagraphs =
+    paragraphEnds.length > 0 &&
+    paragraphEnds.every(
+      (end, index) =>
+        content.slice(paragraphEnds[index - 1] ?? 0, end).trim().length <= segmentBudget
+    );
+  const segments: Segment[] = [];
+  let start = 0;
+  let nextBreakpoint = 0;
+  let paragraphIndex = 0;
+
+  for (let remaining = segmentCount; start < content.length; remaining--) {
+    let end = keepWholeParagraphs ? paragraphEnds[segments.length]! : content.length;
+    if (!keepWholeParagraphs && remaining > 1) {
+      // Keep room for the remaining windows instead of spending their budget on a wide first cut.
+      const earliest = Math.max(
+        start + 1,
+        firstContent + 1,
+        content.length - (remaining - 1) * segmentBudget
+      );
+      const latest = Math.min(
+        start + segmentBudget,
+        lastContent - 1,
+        content.length - remaining + 1
+      );
+      if (earliest < lastContent) {
+        const balancedEnd = start + Math.ceil((content.length - start) / remaining);
+        const target = Math.max(earliest, Math.min(latest, balancedEnd));
+        end = target;
+        let bestScore = Number.POSITIVE_INFINITY;
+        while (
+          nextBreakpoint < breakpoints.length &&
+          breakpoints[nextBreakpoint]!.offset < earliest
+        ) {
+          nextBreakpoint++;
+        }
+        for (let index = nextBreakpoint; index < breakpoints.length; index++) {
+          const { offset, penalty } = breakpoints[index]!;
+          if (offset > latest) break;
+          const score = Math.abs(offset - target) + penalty;
+          if (score < bestScore) {
+            end = offset;
+            bestScore = score;
+          }
+        }
+        if (isUnsafeChapterCut(content, end)) end += end > earliest ? -1 : 1;
+      }
+    }
+
+    const startParagraph = paragraphIndex;
+    while (paragraphIndex < paragraphBreaks.length && paragraphBreaks[paragraphIndex]! < end) {
+      paragraphIndex++;
+    }
+    const endParagraph = paragraphIndex;
+    if (paragraphBreaks[paragraphIndex] === end) paragraphIndex++;
+    const originalText = content.slice(start, end);
+    const previous = segments[segments.length - 1];
+    if (!originalText.trim() && previous) {
+      previous.originalText += originalText;
+      previous.endParagraph = endParagraph;
+    } else {
+      segments.push({
+        index: segments.length,
+        originalText,
+        planExcerpt: planText,
+        startParagraph,
+        endParagraph,
+      });
+    }
+    start = end;
+  }
+  return segments;
+}
+
+export function splitIntoSegments(
+  content: string,
+  planText: string,
+  maxSegments = 3,
+  targetSegmentChars?: number
+): Segment[] {
   const trimmedContent = content.trim();
   if (!trimmedContent) {
     return [];
   }
   const effectiveMax = Math.max(1, Math.trunc(maxSegments));
+  if (
+    effectiveMax > 1 &&
+    targetSegmentChars !== undefined &&
+    Number.isFinite(targetSegmentChars) &&
+    targetSegmentChars >= 1
+  ) {
+    return splitIntoSegmentsByCharSize(
+      content,
+      planText,
+      effectiveMax,
+      Math.trunc(targetSegmentChars)
+    );
+  }
   if (effectiveMax <= 1) {
     const paragraphs = trimmedContent.split(/\n\n+/).filter((p) => p.trim().length > 0);
     return [
@@ -1468,6 +1620,7 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
     continuityBoundaries,
     continuityBoundaryUncertain,
     continuityTimelineGuidance,
+    continuityExampleTimeline,
     totalSegments,
     omitOptimizationPlan,
     reviewGaps,
@@ -1485,17 +1638,9 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
 
   if (totalSegments > 1) {
     sections.push(
-      '【衔接要求】本段须与前后段在时序、场景、人称上自然连贯；段首勿重复前段已写内容，段末勿写「总之」「与此同时」等收束句。'
+      '【衔接要求】本段须与前后段在时序、场景、人称上自然连贯；段首勿重复前段已写内容，段末勿写「总之」「与此同时」等收束句。',
+      '【本段范围】仅改写 <segment-original> 内的原文，不得写到其他段落的情节；范围内允许大胆重写措辞与密度。'
     );
-    if (segment.startParagraph === segment.endParagraph) {
-      sections.push(
-        `【本段范围】仅改写原文第 ${segment.startParagraph + 1} 段（以空行分段计），不得写到其他段落的情节；范围内允许大胆重写措辞与密度。`
-      );
-    } else {
-      sections.push(
-        `【本段范围】仅改写原文第 ${segment.startParagraph + 1}–${segment.endParagraph + 1} 段（以空行分段计），不得写到其他段落的情节；范围内允许大胆重写措辞与密度。`
-      );
-    }
   }
 
   if (isMiddleSegment) {
@@ -1611,9 +1756,18 @@ export function buildSegmentPrompt(input: SegmentPromptInput): string {
   sections.push(
     omitOptimizationPlan
       ? [
-          continuityStateEnabled
-            ? '请输出优化后的本段正文；正文末尾另输出内部状态尾块，格式为 <continuity-state>{"changes":[{"subject":"可辨认主体","field":"白名单字段","value":"新值或unknown","evidence":"本段成稿中的短原句","timeline":"提示指定的时空标签"}]}</continuity-state>。只提交本段正文明确支持的变化；跨边界变化必须填写对应 timeline；无变化输出 changes 空数组。尾块不会展示给作者。'
-            : '请只输出优化后的本段正文，不要附加摘要、说明或其他元信息。',
+          ...(continuityStateEnabled
+            ? [
+                ...CONTINUITY_STATE_OUTPUT_INSTRUCTIONS.filter(
+                  (_, index) => !continuityExampleTimeline || index !== 1
+                ),
+                ...(continuityExampleTimeline
+                  ? [
+                      `跨边界示例：${CONTINUITY_STATE_OPEN}{"changes":[{"subject":"林舟","field":"location","value":"门厅","evidence":"林舟坐在门厅","timeline":${JSON.stringify(continuityExampleTimeline)}}]}${CONTINUITY_STATE_CLOSE}。每条事实须根据证据所在的场景先后选择提示中对应的有效 timeline；无法确定时不要输出该事实。`,
+                    ]
+                  : []),
+              ]
+            : ['请只输出优化后的本段正文，不要附加摘要、说明或其他元信息。']),
           '改写要求：按【用户优化要求】对本段全文逐段重写表达，改善措辞、句式、描写和对白节奏；避免只改开头、后半照搬或机械替词，必要短句和自然对白可保留。',
           '未经用户明确授权，须保留本段原有事件、对白含义、人物互动、连续动作、情绪发展和场景过渡；不得因结果相同、衔接流畅或节奏更快，用概括句替代整段展开的过程。',
           '去冗余仅限重复措辞与解释；明确的动作错误允许按上下文最小范围调整局部步骤或补齐必要动作，保留事件目的、人物选择和结果，不借纠错删减情节。',

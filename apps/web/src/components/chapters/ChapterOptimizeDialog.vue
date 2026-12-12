@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, toRaw, watch } from 'vue';
 import {
   apiClient,
   formatChapterOptimizeStageLabel,
@@ -17,6 +17,7 @@ import {
   cancelAiTaskProgress,
   completeAiTaskProgress,
   dismissIdleAiTaskProgress,
+  emptyAiTaskProgressState,
   failAiTaskProgress,
   tryStartAiTaskProgress,
 } from '../../composables/useAiTaskProgress';
@@ -71,6 +72,7 @@ import ChapterRefinementPanel from './ChapterRefinementPanel.vue';
 import SseInterruptButton from '../common/SseInterruptButton.vue';
 import type {
   AutoLoopPromptLabCall,
+  SegmentReviewPreview,
   SegmentReviewSession,
   SegmentReviewRequest,
 } from '../../services/api';
@@ -93,8 +95,70 @@ const emit = defineEmits<{
 const step = shallowRef<OptimizeStep>('instruction');
 const rewriteMode = shallowRef<WritingOptimizeRewriteMode>('from-plan');
 const directExecution = shallowRef<'continuous' | 'review'>('continuous');
+const directExecutionOptions = [
+  { value: 'continuous', label: '连续生成', description: '整章生成后一起核对' },
+  { value: 'review', label: '逐段确认', description: '每段确认后再继续' },
+] as const;
 const segmentReview = shallowRef<SegmentReviewSession | null>(null);
+const segmentComparePane = shallowRef<{
+  enterDraftEditor: (caret?: number) => Promise<void>;
+} | null>(null);
+const segmentRequestAction = shallowRef<SegmentReviewRequest['action'] | null>(null);
+const segmentStream = useAbortableSse();
+const segmentPreview = shallowRef<Partial<SegmentReviewPreview> | null>(null);
+const segmentPreviewText = shallowRef('');
+const segmentStreamStage = shallowRef<'draft' | 'continuity' | null>(null);
+const segmentCompletionDismissed = shallowRef(false);
+interface PendingSegmentStart {
+  requestId: string;
+  cancellation?: Promise<void>;
+}
+const pendingSegmentStart = shallowRef<PendingSegmentStart | null>(null);
+const cancellingSegmentStart = shallowRef(false);
 const pendingSegmentText = shallowRef('');
+const segmentProgressMessage = computed(() => {
+  const session = segmentReview.value;
+  const segmentNo = (session?.confirmed.length ?? 0) + 1;
+  if (cancellingSegmentStart.value || segmentRequestAction.value === 'cancel')
+    return '正在取消逐段改写…';
+  if (segmentStreamStage.value === 'continuity') return '正在核对本段衔接状态…';
+  switch (segmentRequestAction.value) {
+    case 'start':
+      return segmentStreamStage.value === 'draft'
+        ? '正在生成第 1 段…'
+        : '正在准备上下文并生成第一段…';
+    case 'continue':
+      return session && segmentNo < session.segmentTotal
+        ? `正在生成第 ${segmentNo + 1} 段…`
+        : '正在确认最后一段…';
+    case 'rewrite':
+      return `正在重写第 ${segmentNo} 段…`;
+    case 'retry':
+      return '正在恢复上次检查点…';
+    case 'apply':
+      return '正在应用优化正文…';
+  }
+  switch (session?.status) {
+    case 'complete':
+      return '全部段落已确认，请核对后应用';
+    case 'generating':
+      return session.segmentTotal ? '正在生成段落…' : '正在准备上下文并生成第一段…';
+    case 'failed':
+      return session.canRetry && session.pending
+        ? '上次生成未完成，可恢复保留的稿件并继续编辑'
+        : '上次生成未完成，检查点已保留';
+    default:
+      return `第 ${segmentNo} 段待确认`;
+  }
+});
+const segmentProgressActive = computed(
+  () => Boolean(segmentRequestAction.value) || segmentReview.value?.status === 'generating'
+);
+const segmentDraftStreaming = computed(
+  () =>
+    Boolean(segmentPreview.value) ||
+    (segmentReview.value?.status === 'generating' && !segmentReview.value.pending)
+);
 const segmentTimelineOptions = computed(() => {
   const options = segmentReview.value?.timelineOptions;
   if (!Array.isArray(options)) return [];
@@ -115,44 +179,156 @@ function requestId(payload: object) {
   return segmentRequest.id;
 }
 class StaleSegmentRequest extends Error {}
+
+function clearSegmentPreview() {
+  segmentStream.abort();
+  segmentPreview.value = null;
+  segmentPreviewText.value = '';
+  segmentStreamStage.value = null;
+}
+
 async function sendSegmentRequest(payload: SegmentReviewRequest) {
   const chapter = props.chapter;
   if (!chapter) throw new Error('章节不存在');
   const epoch = ++segmentRead;
   const project = props.projectId;
+  const clientRequestId = requestId(payload);
+  const start: PendingSegmentStart | null =
+    payload.action === 'start' ? { requestId: clientRequestId } : null;
+  if (start) pendingSegmentStart.value = start;
   const isStale = () =>
     epoch !== segmentRead ||
     !props.visible ||
     project !== props.projectId ||
     chapter.chapterNo !== props.chapter?.chapterNo;
+  segmentRequestAction.value = payload.action;
+  const session = segmentReview.value;
+  const generatingSegment =
+    payload.action === 'start' ||
+    payload.action === 'rewrite' ||
+    (payload.action === 'continue' &&
+      session &&
+      session.confirmed.length + 1 < session.segmentTotal);
+  const request = { ...payload, clientRequestId };
+  const streamRequest =
+    payload.action === 'start' || payload.action === 'continue' || payload.action === 'rewrite';
+  const sink = generatingSegment ? createThrottledTextSink(segmentPreviewText) : null;
+  if (sink) {
+    segmentPreview.value =
+      payload.action === 'rewrite' ? { pendingOriginal: session?.pendingOriginal } : {};
+    segmentPreviewText.value = '';
+  }
   try {
-    const result = await apiClient.segmentReview(project, chapter.chapterNo, {
-      ...payload,
-      clientRequestId: requestId(payload),
+    const response = streamRequest
+      ? apiClient.streamSegmentReview(
+          project,
+          chapter.chapterNo,
+          request,
+          {
+            onSegmentStart: (preview) => {
+              if (!sink || isStale()) return;
+              segmentPreview.value = preview;
+              lastOperationId.value = preview.operationId;
+            },
+            onContent: (text) => {
+              if (!isStale()) sink?.append(text);
+            },
+            onStage: (stage) => {
+              if (!isStale()) segmentStreamStage.value = stage;
+            },
+          },
+          segmentStream.begin()
+        )
+      : apiClient.segmentReview(project, chapter.chapterNo, request);
+    const result = await response.finally(async () => {
+      // 等取消回执后再消费先返回的首段，避免短暂打开已经取消的会话。
+      if (start?.cancellation) await start.cancellation;
     });
     if (isStale()) throw new StaleSegmentRequest();
     segmentRequest = null;
     return result;
   } catch (error) {
     if (isStale()) throw new StaleSegmentRequest();
+    if (streamRequest) clearSegmentPreview();
     throw error;
+  } finally {
+    sink?.dispose();
+    if (!isStale()) {
+      segmentRequestAction.value = null;
+      if (start) pendingSegmentStart.value = null;
+    }
   }
+}
+
+function cancelStartingSegmentReview() {
+  const start = pendingSegmentStart.value;
+  const chapterNo = props.chapter?.chapterNo;
+  const project = props.projectId;
+  if (!start || chapterNo === undefined || start.cancellation) return;
+  const isCurrent = () =>
+    pendingSegmentStart.value === start &&
+    props.visible &&
+    props.projectId === project &&
+    props.chapter?.chapterNo === chapterNo;
+  cancellingSegmentStart.value = true;
+  errorMessage.value = '';
+  start.cancellation = apiClient
+    .segmentReview(
+      project,
+      chapterNo,
+      {
+        action: 'cancel-start',
+        startRequestId: start.requestId,
+      },
+      { timeout: 15_000 }
+    )
+    .then((result) => {
+      if (!isCurrent()) return;
+      if ('single' in result || result.status !== 'cancelled') throw new Error('未能确认取消结果');
+      segmentRead++;
+      segmentRequest = null;
+      segmentRequestAction.value = null;
+      pendingSegmentStart.value = null;
+      cancellingSegmentStart.value = false;
+      generatingDraft.value = false;
+      clearSegmentPreview();
+      step.value = 'instruction';
+      statusText.value = '已取消逐段改写';
+    })
+    .catch((error) => {
+      if (isCurrent()) errorMessage.value = presentErrorFromCaught(error, '取消逐段改写失败');
+    })
+    .finally(() => {
+      if (isCurrent()) {
+        cancellingSegmentStart.value = false;
+        start.cancellation = undefined;
+      }
+    });
+}
+
+function completedSegmentDraft(session: SegmentReviewSession) {
+  return session.completedDraft ?? session.confirmed.map((text) => text.trim()).join('\n\n');
 }
 
 function displaySegmentSession(session: SegmentReviewSession) {
   segmentReview.value = session;
+  segmentCompletionDismissed.value = false;
   pendingSegmentText.value = session.pending ?? '';
   pendingChanges.value = structuredClone(session.changes ?? []);
-  acceptUnknownState.value = false;
-  segmentTextEdited.value = false;
   rewriteMode.value = 'direct';
   directExecution.value = 'review';
   step.value = 'draft';
   if (session.baseUpdatedAt) expectedChapterUpdatedAt.value = session.baseUpdatedAt;
   if (session.operationId) lastOperationId.value = session.operationId;
-  if (session.status === 'complete') statusText.value = '全部段落已确认，请对比后应用';
+  if (session.status === 'complete') {
+    draftText.value = completedSegmentDraft(session);
+    resetAiReview();
+  }
+  clearSegmentPreview();
+  statusText.value = session.status === 'complete' ? segmentProgressMessage.value : '';
 }
-async function restoreSegmentSession() {
+
+async function restoreSegmentSession(polling = false) {
   const chapter = props.chapter;
   if (!chapter) return;
   const read = ++segmentRead;
@@ -167,18 +343,126 @@ async function restoreSegmentSession() {
       props.chapter?.chapterNo !== chapterNo
     )
       return;
-    if (session && !['cancelled', 'applied'].includes(session.status))
+    if (session && !['cancelled', 'applied'].includes(session.status)) {
       displaySegmentSession(session);
+    } else if (polling) {
+      segmentReview.value = null;
+      step.value = 'instruction';
+      statusText.value = session?.status === 'applied' ? '逐段改写已应用' : '已取消逐段改写';
+    }
   } catch (error) {
-    if (read === segmentRead && props.visible)
+    if (!polling && read === segmentRead && props.visible)
       errorMessage.value = presentErrorFromCaught(error, '读取逐段改写失败');
   }
 }
+
+watch(
+  () =>
+    props.visible && !segmentRequestAction.value && segmentReview.value?.status === 'generating',
+  (polling, _, onCleanup) => {
+    if (!polling) return;
+    let reading = false;
+    const timer = window.setInterval(async () => {
+      if (reading) return;
+      reading = true;
+      try {
+        await restoreSegmentSession(true);
+      } finally {
+        reading = false;
+      }
+    }, 1500);
+    onCleanup(() => window.clearInterval(timer));
+  }
+);
 const pendingChanges = ref<
   Array<{ subject: string; field: string; value: string; evidence: string; timeline?: string }>
 >([]);
-const acceptUnknownState = shallowRef(false);
-const segmentTextEdited = shallowRef(false);
+const manualSegmentStates = new WeakSet<object>();
+const segmentTextEdited = computed(
+  () => pendingSegmentText.value !== (segmentReview.value?.pending ?? '')
+);
+const segmentChangeIssues = computed(() => {
+  const timelines = segmentTimelineOptions.value;
+  const text = pendingSegmentText.value;
+  return pendingChanges.value.map((change) => {
+    if (!change.subject.trim() || !change.value.trim()) return '请填写状态对象和状态值。';
+    if (timelines.length && !timelines.some((option) => option.id === change.timeline))
+      return '请选择状态所属的时间线。';
+    if (!change.evidence.trim() || change.evidence.length > 120)
+      return '请引用本段正文中的原句，最多 120 字。';
+    if (!text.includes(change.evidence)) return '原句已不在正文中，请更新依据。';
+    return '';
+  });
+});
+const segmentIssueCount = computed(() => segmentChangeIssues.value.filter(Boolean).length);
+const incompleteManualStateIndex = computed(() =>
+  pendingChanges.value.findIndex(
+    (change, index) =>
+      manualSegmentStates.has(toRaw(change)) && Boolean(segmentChangeIssues.value[index])
+  )
+);
+const segmentConfirmNote = computed(() => {
+  if (segmentIssueCount.value)
+    return `${segmentIssueCount.value} 条衔接状态待核对。可在状态列表修正，或略过后继续。`;
+  if (segmentTextEdited.value && pendingChanges.value.length)
+    return '确认时将沿用所列状态，请核对它们与修改后的正文是否一致。';
+  return '';
+});
+const selectedSegmentState = shallowRef<number | null>(null);
+
+function addOrResumeSegmentState() {
+  let index = incompleteManualStateIndex.value;
+  if (index === -1) {
+    const change = {
+      subject: '',
+      field: 'holder',
+      value: '',
+      evidence: '',
+      ...(segmentTimelineOptions.value.length ? { timeline: '' } : {}),
+    };
+    manualSegmentStates.add(change);
+    index = pendingChanges.value.length;
+    pendingChanges.value.push(change);
+  }
+  selectedSegmentState.value = index;
+  void nextTick(() => {
+    document.getElementById(`segment-state-editor-${index}`)?.querySelector('input')?.focus();
+  });
+}
+
+const segmentStateGroups = computed(() => {
+  const groups = new Map<string, Map<string, number[]>>();
+  pendingChanges.value.forEach((change, index) => {
+    const subject = change.subject.trim() || '未命名对象';
+    const timeline = segmentTimelineOptions.value.length
+      ? (segmentTimelineOptions.value.find((option) => option.id === change.timeline)?.label ??
+        '待选择时间线')
+      : '';
+    const timelines = groups.get(subject) ?? new Map<string, number[]>();
+    const entries = timelines.get(timeline) ?? [];
+    entries.push(index);
+    timelines.set(timeline, entries);
+    groups.set(subject, timelines);
+  });
+  return Array.from(groups, ([subject, timelines]) => ({
+    subject,
+    timelines: Array.from(timelines, ([label, entries]) => ({ label, entries })),
+  }));
+});
+const segmentFieldLabels: Record<string, string> = {
+  presence: '在场',
+  location: '位置',
+  posture: '姿态',
+  body: '身体',
+  clothing: '衣着',
+  holder: '持有人',
+  object_location: '物品位置',
+  object_state: '物品状态',
+  unfinished_action: '未完成动作',
+};
+watch(segmentReview, () => {
+  selectedSegmentState.value = null;
+});
 const instruction = shallowRef('');
 const plan = shallowRef<ChapterOptimizationPlanResult | null>(null);
 const editablePlanText = shallowRef('');
@@ -197,14 +481,14 @@ const usageKey = computed(() =>
 );
 const lastOperationId = shallowRef('');
 const usageLoading = shallowRef(false);
-const lastUsageMessage = shallowRef('');
+const lastUsageResult = shallowRef<string[] | string | null>(null);
 watch(lastOperationId, () => {
-  lastUsageMessage.value = '';
+  lastUsageResult.value = null;
 });
 watch(
   usageKey,
   (key) => {
-    lastUsageMessage.value = '';
+    lastUsageResult.value = null;
     try {
       lastOperationId.value = key ? localStorage.getItem(key) || '' : '';
     } catch {
@@ -214,12 +498,17 @@ watch(
   { immediate: true }
 );
 
-function formatOperationUsage(
+function operationUsageEntries(
   usage: NonNullable<Awaited<ReturnType<typeof apiClient.getAuthorOperationUsage>>>
-): string {
+) {
   const dimension = ({ tokens, covered }: typeof usage.input) =>
-    `${tokens ?? '未知'}（${covered}/${usage.attempts}）`;
-  return `调用 ${usage.attempts} 次，输入 ${dimension(usage.input)}，输出 ${dimension(usage.output)}，缓存 ${dimension(usage.cache)}`;
+    `${tokens?.toLocaleString() ?? '未知'}（${covered}/${usage.attempts}）`;
+  return [
+    `调用 ${usage.attempts} 次`,
+    `输入 ${dimension(usage.input)}`,
+    `输出 ${dimension(usage.output)}`,
+    `缓存命中 ${dimension(usage.cache)}`,
+  ];
 }
 
 async function queryLastUsage() {
@@ -230,10 +519,10 @@ async function queryLastUsage() {
   try {
     const usage = await apiClient.getAuthorOperationUsage(props.projectId, id);
     if (key !== usageKey.value || id !== lastOperationId.value) return;
-    lastUsageMessage.value = usage ? formatOperationUsage(usage) : '上次改写暂无用量报告';
+    lastUsageResult.value = usage ? operationUsageEntries(usage) : '上次改写暂无用量报告';
   } catch {
     if (key === usageKey.value && id === lastOperationId.value)
-      lastUsageMessage.value = '上次改写用量暂不可用';
+      lastUsageResult.value = '上次改写用量暂不可用';
   } finally {
     usageLoading.value = false;
   }
@@ -245,6 +534,54 @@ const applying = shallowRef(false);
 const planStream = useAbortableSse();
 const draftStream = useAbortableSse();
 const aiTaskProgress = useChapterPageAiActivity();
+const dialogProgress = computed(() => {
+  const session = segmentReview.value;
+  if ((!session || segmentCompletionDismissed.value) && !segmentProgressActive.value)
+    return aiTaskProgress.value;
+
+  const action = segmentRequestAction.value;
+  const canInterrupt =
+    action === 'start'
+      ? Boolean(pendingSegmentStart.value) && !cancellingSegmentStart.value
+      : action === 'continue' ||
+        action === 'rewrite' ||
+        (!action && session?.status === 'generating');
+  return {
+    ...emptyAiTaskProgressState(),
+    active: segmentProgressActive.value,
+    stage: segmentProgressActive.value
+      ? 'running'
+      : session?.status === 'complete'
+        ? 'completed'
+        : 'awaiting-user',
+    message: segmentProgressMessage.value,
+    chapterNo: props.chapter?.chapterNo ?? null,
+    currentStep: segmentPreview.value?.segmentIndex
+      ? segmentPreview.value.segmentIndex - 1
+      : session?.segmentTotal
+        ? session.confirmed.length
+        : null,
+    totalSteps: segmentPreview.value?.segmentTotal ?? (session?.segmentTotal || null),
+    interruptible: canInterrupt,
+  };
+});
+const standaloneStatusText = computed(() =>
+  statusText.value === dialogProgress.value.message ? '' : statusText.value
+);
+
+function interruptDialogProgress() {
+  if (!segmentProgressActive.value) {
+    interruptGeneration();
+  } else if (dialogProgress.value.interruptible) {
+    if (pendingSegmentStart.value) cancelStartingSegmentReview();
+    else void cancelSegmentSession();
+  }
+}
+
+function dismissDialogProgress() {
+  if (segmentReview.value?.status === 'complete') segmentCompletionDismissed.value = true;
+  dismissIdleAiTaskProgress(aiTaskProgress);
+}
 const activityInterruptHandler = useChapterAiActivityInterrupt();
 const { roundBudget } = useChapterAutoLoopPrefs();
 const personaOptions = ref<PersonaItem[]>([]);
@@ -370,6 +707,12 @@ const isBusy = computed(
     repairingMarked.value ||
     refiningFromReview.value
 );
+const segmentReviewLocked = computed(
+  () => isBusy.value || ['generating', 'failed'].includes(segmentReview.value?.status ?? '')
+);
+const canRetrySegment = computed(
+  () => segmentReview.value?.status === 'failed' && segmentReview.value.canRetry === true
+);
 const canGeneratePlan = computed(() => Boolean(instruction.value.trim()) && !isBusy.value);
 const canRevisePlan = computed(
   () =>
@@ -387,7 +730,10 @@ const canGenerateDraft = computed(() => {
   return Boolean(editablePlanText.value.trim());
 });
 const canApply = computed(
-  () => Boolean(draftText.value.trim()) && !isBusy.value && !segmentReview.value
+  () =>
+    Boolean(draftText.value.trim()) &&
+    !isBusy.value &&
+    (!segmentReview.value || segmentReview.value.status === 'complete')
 );
 const canUndoFixNow = computed(() =>
   canUndoAiReviewFix({
@@ -407,13 +753,21 @@ const canRefineFromReview = computed(() =>
 
 const isDirectMode = computed(() => rewriteMode.value === 'direct');
 const isAutoLoopMode = computed(() => rewriteMode.value === 'auto-loop');
+const isSegmentReviewPath = computed(
+  () =>
+    isDirectMode.value &&
+    directExecution.value === 'review' &&
+    (step.value === 'instruction' ||
+      segmentPreview.value !== null ||
+      (segmentReview.value !== null && segmentReview.value.status !== 'complete'))
+);
 const stepperSteps = computed(() => resolveWritingOptimizeStepperSteps(rewriteMode.value));
-const stepperLabels: Record<WritingOptimizeStep, string> = {
+const stepperLabels = computed<Record<WritingOptimizeStep, string>>(() => ({
   instruction: '优化要求',
   plan: '优化方案',
-  draft: '正文对比',
+  draft: isSegmentReviewPath.value ? '逐段确认' : '正文对比',
   loop: '自动循环',
-};
+}));
 
 const stepVisualInput = computed(() => ({
   currentStep: step.value,
@@ -463,7 +817,7 @@ const modeSubtitle = computed(() => {
     return '只补「要求没落地」或「上轮改坏」的段落；复诊和改写会带上勾选角色的角色卡。未命中段落逐字节保留。随时可以停下并收下当前成稿。';
   }
   if (isDirectMode.value) {
-    return '根据自由要求直接改写整章正文；只有确认应用后才会覆盖原文。';
+    return '应用优化稿后更新章节正文。';
   }
   return '先生成可编辑的方案，确认后再改写。首稿会检查改写拍点、保留内容和连续性；发现缺口时，你可以选择再改一刀或标记问题修复。确认应用后才会覆盖原文。';
 });
@@ -805,11 +1159,29 @@ function locateAiReviewFinding(finding: ChapterAiReviewFinding) {
   draftComparePaneRef.value?.selectRange(finding.startOffset, finding.endOffset);
 }
 
-function setRewriteMode(mode: WritingOptimizeRewriteMode) {
+async function setRewriteMode(mode: WritingOptimizeRewriteMode) {
   if (isBusy.value || rewriteMode.value === mode) {
     return;
   }
+  const session = segmentReview.value;
+  const dirty =
+    session &&
+    (session.status === 'complete'
+      ? draftText.value !== completedSegmentDraft(session)
+      : pendingSegmentText.value !== (session.pending ?? '') ||
+        JSON.stringify(pendingChanges.value) !== JSON.stringify(session.changes ?? []));
+  if (dirty) {
+    const confirmed = await confirmAction({
+      title: '未确认的修改',
+      content: '切换模式将丢弃本段尚未确认的正文和状态修改。是否继续？',
+      okText: '放弃修改并切换',
+      cancelText: '继续编辑',
+    });
+    if (!confirmed || !props.visible || segmentReview.value !== session || isBusy.value) return;
+  }
+  segmentRead++;
   rewriteMode.value = mode;
+  segmentReview.value = null;
   step.value = 'instruction';
   plan.value = null;
   editablePlanText.value = '';
@@ -858,11 +1230,14 @@ function resetState() {
   directExecution.value = 'continuous';
   segmentRead++;
   segmentRequest = null;
+  segmentRequestAction.value = null;
+  pendingSegmentStart.value = null;
+  cancellingSegmentStart.value = false;
+  clearSegmentPreview();
+  segmentCompletionDismissed.value = false;
   segmentReview.value = null;
   pendingSegmentText.value = '';
   pendingChanges.value = [];
-  acceptUnknownState.value = false;
-  segmentTextEdited.value = false;
   refinementOpen.value = false;
   instruction.value = '';
   plan.value = null;
@@ -908,6 +1283,10 @@ watch(
       void restoreSegmentSession();
     } else {
       segmentRead++;
+      segmentRequestAction.value = null;
+      pendingSegmentStart.value = null;
+      cancellingSegmentStart.value = false;
+      clearSegmentPreview();
       dismissIdleAiTaskProgress(aiTaskProgress);
     }
   },
@@ -1274,6 +1653,8 @@ async function runSingleDraftPass(input: {
   const signal = draftStream.begin();
   bindInterruptHandler();
   let outcome: PassOutcome = 'error';
+  let actualSegmentTotal = 1;
+  let currentSegment = 0;
   const draftSink = createThrottledTextSink(draftText);
 
   try {
@@ -1302,6 +1683,7 @@ async function runSingleDraftPass(input: {
           },
       {
         onStart: (event) => {
+          actualSegmentTotal = event.segmentTotal ?? 1;
           if (event.traceId && generationScope && usageKey.value === generationScope) {
             lastOperationId.value = event.traceId;
             try {
@@ -1317,19 +1699,32 @@ async function runSingleDraftPass(input: {
             taskKey,
             stage: 'running',
             message: statusText.value,
+            ...(actualSegmentTotal > 1
+              ? { currentStep: 0, totalSteps: actualSegmentTotal, percent: 0 }
+              : {}),
           });
         },
         onStage: ({ stage, segmentIndex, segmentTotal }) => {
           const label = `${passLabel} · ${formatChapterOptimizeStageLabel(stage, segmentIndex, segmentTotal)}`;
           statusText.value = label;
           const prep = resolveChapterOptimizePrepProgress(stage);
+          if (stage === 'draft_segment' && segmentIndex && segmentTotal) {
+            currentSegment = segmentIndex;
+            actualSegmentTotal = segmentTotal;
+          }
+          const progress =
+            actualSegmentTotal > 1
+              ? {
+                  currentStep: currentSegment,
+                  totalSteps: actualSegmentTotal,
+                  percent: Math.min(95, Math.round((currentSegment / actualSegmentTotal) * 100)),
+                }
+              : prep;
           applyAiTaskProgressEvent(aiTaskProgress, {
             taskKey,
             stage,
             message: label,
-            currentStep: segmentIndex ?? prep.currentStep,
-            totalSteps: segmentTotal ?? prep.totalSteps,
-            percent: prep.percent,
+            ...progress,
           });
         },
         onProgress: (event) => {
@@ -1352,22 +1747,25 @@ async function runSingleDraftPass(input: {
             draftSink.replace(event.finalDraftText);
           }
           outcome = draftText.value.trim() ? 'ok' : 'error';
-          statusText.value =
-            input.passTotal > 1 ? `${passLabel}已完成` : '优化正文已生成，请对比确认';
+          const completedMessage =
+            actualSegmentTotal > 1
+              ? `已生成 ${actualSegmentTotal} 段优化正文，请对比确认`
+              : '优化正文已生成，请对比确认';
+          statusText.value = input.passTotal > 1 ? `${passLabel}已完成` : completedMessage;
           if (event.operationUsage) {
-            statusText.value += `；${formatOperationUsage(event.operationUsage)}`;
+            statusText.value += `；${operationUsageEntries(event.operationUsage).join('，')}`;
           }
           if (outcome === 'error') {
             errorMessage.value = '未收到有效响应';
             failAiTaskProgress(aiTaskProgress, errorMessage.value);
           } else if (input.completeOnEnd) {
-            completeAiTaskProgress(aiTaskProgress, '优化正文已生成，请对比确认');
+            completeAiTaskProgress(aiTaskProgress, completedMessage);
           }
         },
         onError: (messageText, usage) => {
           errorMessage.value = messageText;
           if (usage) {
-            statusText.value = formatOperationUsage(usage);
+            statusText.value = operationUsageEntries(usage).join('，');
           }
           outcome = 'error';
           failAiTaskProgress(aiTaskProgress, messageText);
@@ -1412,7 +1810,9 @@ async function generateDraft() {
   if (isDirect && directExecution.value === 'review') {
     const requestEpoch = segmentRead + 1;
     generatingDraft.value = true;
+    step.value = 'draft';
     errorMessage.value = '';
+    statusText.value = '';
     try {
       const result = await sendSegmentRequest({
         action: 'start',
@@ -1420,12 +1820,17 @@ async function generateDraft() {
         appearingCharacters: [...selectedPersonaNames.value],
       });
       if (!('single' in result)) {
+        if (result.status === 'cancelled') {
+          clearSegmentPreview();
+          step.value = 'instruction';
+          statusText.value = '已取消逐段改写';
+          return;
+        }
         displaySegmentSession(result);
-        acceptUnknownState.value = false;
-        segmentTextEdited.value = false;
         step.value = 'draft';
         return;
       }
+      clearSegmentPreview();
     } catch (error) {
       if (!(error instanceof StaleSegmentRequest))
         errorMessage.value = presentErrorFromCaught(error, '逐段改写失败');
@@ -1433,6 +1838,11 @@ async function generateDraft() {
     } finally {
       if (segmentRead === requestEpoch) generatingDraft.value = false;
     }
+  }
+
+  if (segmentReview.value) {
+    segmentReview.value = null;
+    expectedChapterUpdatedAt.value = chapter.updatedAt ?? '';
   }
 
   const progressMessage = isDirect
@@ -1527,7 +1937,12 @@ async function generateDraft() {
 
 async function confirmReviewedSegment() {
   const session = segmentReview.value;
-  if (!session || !props.chapter || !pendingSegmentText.value.trim()) return;
+  const text = pendingSegmentText.value;
+  if (!session || !props.chapter || !text.trim() || segmentReviewLocked.value) return;
+  const changes = pendingChanges.value.filter((_, index) => !segmentChangeIssues.value[index]);
+  const stateUnknown =
+    changes.length === 0 &&
+    (!session.stateKnown || segmentTextEdited.value || segmentIssueCount.value > 0);
   const requestEpoch = segmentRead + 1;
   generatingDraft.value = true;
   errorMessage.value = '';
@@ -1536,11 +1951,10 @@ async function confirmReviewedSegment() {
       action: 'continue',
       revision: session.revision,
       sessionId: session.id,
-      text: pendingSegmentText.value,
+      text,
       expectedIndex: session.confirmed.length,
-      changes: pendingChanges.value,
-      stateUnknown:
-        (!session.stateKnown || segmentTextEdited.value) && pendingChanges.value.length === 0,
+      changes,
+      stateUnknown,
     });
     if ('single' in result) throw new Error('逐段会话状态异常');
     displaySegmentSession(result);
@@ -1577,7 +1991,7 @@ async function rewriteReviewedSegment() {
 
 async function retrySegmentSession() {
   const session = segmentReview.value;
-  if (!session || session.status !== 'failed' || session.canRetry !== true || isBusy.value) return;
+  if (!session || !canRetrySegment.value || isBusy.value) return;
   const requestEpoch = segmentRead + 1;
   generatingDraft.value = true;
   errorMessage.value = '';
@@ -1590,11 +2004,21 @@ async function retrySegmentSession() {
     if ('single' in result || result.status !== 'waiting') throw new Error('未能恢复检查点');
     displaySegmentSession(result);
     statusText.value = '已恢复上次检查点，请核对后再继续';
+    return result;
   } catch (error) {
     if (!(error instanceof StaleSegmentRequest))
       errorMessage.value = presentErrorFromCaught(error, '恢复检查点失败');
   } finally {
     if (segmentRead === requestEpoch) generatingDraft.value = false;
+  }
+}
+
+async function restoreAndEditPendingSegment(caret?: number) {
+  const session = await retrySegmentSession();
+  if (!session) return;
+  await nextTick();
+  if (props.visible && segmentReview.value === session) {
+    await segmentComparePane.value?.enterDraftEditor(caret);
   }
 }
 
@@ -1610,6 +2034,7 @@ async function cancelSegmentSession() {
       sessionId: session.id,
       revision: session.revision,
     });
+    clearSegmentPreview();
     segmentReview.value = null;
     pendingSegmentText.value = '';
     step.value = 'instruction';
@@ -1634,6 +2059,7 @@ async function applySegmentSession() {
       action: 'apply',
       sessionId: session.id,
       revision: session.revision,
+      text: draftText.value,
     });
     if ('single' in result || result.status !== 'applied') throw new Error('应用未完成');
     segmentReview.value = null;
@@ -1658,6 +2084,7 @@ async function applySegmentSession() {
     )
       return;
     if (updated) emit('applied', updated);
+    emit('close');
   } catch (error) {
     if (!(error instanceof StaleSegmentRequest))
       errorMessage.value = presentErrorFromCaught(error, '应用失败，草稿已保留');
@@ -1896,6 +2323,10 @@ async function applyDraft() {
   if (!confirmed) {
     return;
   }
+  if (segmentReview.value?.status === 'complete') {
+    await applySegmentSession();
+    return;
+  }
 
   applying.value = true;
   errorMessage.value = '';
@@ -1933,12 +2364,13 @@ async function applyDraft() {
   >
     <div class="wo-shell">
       <header class="wo-chrome">
-        <p class="modal-subtitle">{{ modeSubtitle }}</p>
-        <div class="mode-toggle" role="radiogroup" aria-label="文笔优化模式">
+        <p v-if="step === 'instruction'" class="modal-subtitle">{{ modeSubtitle }}</p>
+        <div class="mode-toggle" role="group" aria-label="文笔优化模式">
           <button
             type="button"
             class="mode-toggle-button"
             :class="{ active: rewriteMode === 'from-plan' }"
+            :aria-pressed="rewriteMode === 'from-plan'"
             :disabled="isBusy"
             @click="setRewriteMode('from-plan')"
           >
@@ -1948,6 +2380,7 @@ async function applyDraft() {
             type="button"
             class="mode-toggle-button"
             :class="{ active: rewriteMode === 'direct' }"
+            :aria-pressed="rewriteMode === 'direct'"
             :disabled="isBusy"
             @click="setRewriteMode('direct')"
           >
@@ -1957,6 +2390,7 @@ async function applyDraft() {
             type="button"
             class="mode-toggle-button"
             :class="{ active: rewriteMode === 'auto-loop' }"
+            :aria-pressed="rewriteMode === 'auto-loop'"
             :disabled="isBusy"
             @click="setRewriteMode('auto-loop')"
           >
@@ -1995,11 +2429,20 @@ async function applyDraft() {
             v-for="(stepKey, index) in stepperSteps"
             :key="stepKey"
             :class="[`step--${stepVisualFor(stepKey)}`, { active: step === stepKey }]"
+            :aria-current="step === stepKey ? 'step' : undefined"
           >
             {{ index + 1 }}. {{ stepperLabels[stepKey] }}
-            <span v-if="stepVisualFor(stepKey) === 'running'" class="step-badge">生成中</span>
             <span
-              v-else-if="stepVisualFor(stepKey) === 'awaiting'"
+              v-if="!isSegmentReviewPath && stepVisualFor(stepKey) === 'running'"
+              class="step-badge"
+              >生成中</span
+            >
+            <span
+              v-else-if="
+                stepKey !== 'instruction' &&
+                !isSegmentReviewPath &&
+                stepVisualFor(stepKey) === 'awaiting'
+              "
               class="step-badge step-badge--await"
               >待确认</span
             >
@@ -2007,28 +2450,48 @@ async function applyDraft() {
         </ol>
 
         <AiTaskProgressPanel
-          :progress="aiTaskProgress"
+          :progress="dialogProgress"
           show-trace-on-error
-          @interrupt="interruptGeneration"
+          @interrupt="interruptDialogProgress"
+          @dismiss="dismissDialogProgress"
         />
-        <button
-          v-if="lastOperationId"
-          class="secondary-button"
-          type="button"
-          :disabled="usageLoading"
-          @click="queryLastUsage"
-        >
-          查上次改写用量
-        </button>
-        <p v-if="lastUsageMessage" role="status" class="message message-info">
-          {{ lastUsageMessage }}
-        </p>
+        <details v-if="lastOperationId" class="operation-usage" aria-label="上次改写 Token 用量">
+          <summary>Token 用量</summary>
+          <div class="operation-usage-heading">
+            <h3>上次改写 Token</h3>
+            <button
+              class="aq-btn aq-btn-ghost operation-usage-button"
+              type="button"
+              :disabled="usageLoading"
+              @click="queryLastUsage"
+            >
+              查上次改写用量
+            </button>
+          </div>
+          <div v-if="lastUsageResult || usageLoading" class="operation-usage-result" role="status">
+            <p v-if="usageLoading">正在查询用量…</p>
+            <p v-else-if="typeof lastUsageResult === 'string'">{{ lastUsageResult }}</p>
+            <template v-else-if="lastUsageResult">
+              <ul class="operation-usage-values" role="list">
+                <li v-for="entry in lastUsageResult" :key="entry">{{ entry }}</li>
+              </ul>
+              <p>括号内为该项有统计数据的调用次数 / 总调用次数。缓存命中已计入输入。</p>
+            </template>
+          </div>
+        </details>
 
-        <div v-if="generatingPlan || generatingDraft || autoLoopRunning" class="stream-actions">
+        <div
+          v-if="
+            !segmentProgressActive &&
+            (!dialogProgress.active || !dialogProgress.interruptible) &&
+            (generatingPlan || generatingDraft || autoLoopRunning)
+          "
+          class="stream-actions"
+        >
           <SseInterruptButton @interrupt="interruptGeneration" />
         </div>
-        <p v-if="statusText && !aiTaskProgress.active" class="message message-info">
-          {{ statusText }}
+        <p v-if="standaloneStatusText" class="message message-info">
+          {{ standaloneStatusText }}
         </p>
         <p v-if="closedRunStatus && !isBusy" class="message message-info">{{ closedRunStatus }}</p>
         <p v-if="errorMessage" class="message message-error">{{ errorMessage }}</p>
@@ -2039,13 +2502,36 @@ async function applyDraft() {
 
       <div class="wo-body">
         <section v-if="step === 'instruction'" class="step-section step-section--fill">
-          <label v-if="isDirectMode" class="field-label">
-            生成方式
-            <select v-model="directExecution" :disabled="isBusy">
-              <option value="continuous">连续生成</option>
-              <option value="review">逐段确认</option>
-            </select>
-          </label>
+          <fieldset v-if="isDirectMode" class="execution-choice" :disabled="isBusy">
+            <legend class="aq-field-label">生成方式</legend>
+            <div class="execution-options">
+              <label
+                v-for="option in directExecutionOptions"
+                :key="option.value"
+                class="execution-option"
+              >
+                <input
+                  v-model="directExecution"
+                  type="radio"
+                  name="writing-optimize-execution"
+                  :value="option.value"
+                  :aria-labelledby="`execution-${option.value}-label`"
+                  :aria-describedby="`execution-${option.value}-description`"
+                />
+                <span class="execution-option-copy">
+                  <span :id="`execution-${option.value}-label`" class="execution-option-title">
+                    {{ option.label }}
+                  </span>
+                  <span
+                    :id="`execution-${option.value}-description`"
+                    class="execution-option-description"
+                  >
+                    {{ option.description }}
+                  </span>
+                </span>
+              </label>
+            </div>
+          </fieldset>
           <label class="field-label" for="writing-optimize-instruction">文笔优化要求</label>
           <textarea
             id="writing-optimize-instruction"
@@ -2151,6 +2637,7 @@ async function applyDraft() {
             <div class="wo-main">
               <ChapterOptimizeComparePane
                 v-model="draftText"
+                workspace
                 :original="originalText"
                 draft-title="循环成稿（可编辑）"
                 :draft-disabled="autoLoopRunning || applying"
@@ -2160,139 +2647,202 @@ async function applyDraft() {
           </div>
         </section>
 
-        <section v-else-if="segmentReview" class="step-section step-section--fill">
-          <p v-if="segmentReview.status === 'complete'">全部段落已确认，请对比后应用</p>
-          <p v-else>
-            已确认 {{ segmentReview.confirmed.length }} /
-            {{ segmentReview.segmentTotal }} 段；请核对本段后继续。
-          </p>
-          <p v-if="segmentReview.status === 'generating'">生成仍在进行中，请等待或取消。</p>
-          <p v-if="segmentReview.status === 'failed'">上次生成未完成，检查点已保留。</p>
-          <div v-for="(confirmed, index) in segmentReview.confirmed" :key="index">
-            <strong>第 {{ index + 1 }} 段（已确认）</strong>
-            <pre>{{ confirmed }}</pre>
-          </div>
-          <template v-if="segmentReview.status !== 'complete'">
-            <textarea
-              v-model="pendingSegmentText"
-              class="plan-input"
-              rows="14"
-              :disabled="
-                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
-              "
-              @input="
-                segmentTextEdited = true;
-                pendingChanges = [];
-                acceptUnknownState = false;
-              "
-            />
-            <p v-if="!segmentReview.stateKnown || segmentTextEdited">
-              正文已修改或状态未知，请重新补充状态，或选择沿用正文衔接。
-            </p>
-            <details v-if="segmentReview.inheritedState">
-              <summary>查看前段沿用状态</summary>
-              <pre>{{ segmentReview.inheritedState }}</pre>
-            </details>
-            <label v-if="(!segmentReview.stateKnown || segmentTextEdited) && !pendingChanges.length"
-              ><input v-model="acceptUnknownState" type="checkbox" />沿用正文衔接</label
-            >
-            <div v-for="(change, index) in pendingChanges" :key="index">
-              <input
-                v-model="change.subject"
-                aria-label="状态对象"
-                :disabled="
-                  isBusy ||
-                  segmentReview.status === 'generating' ||
-                  segmentReview.status === 'failed'
-                "
-              />
-              <select
-                v-model="change.field"
-                aria-label="状态类型"
-                :disabled="
-                  isBusy ||
-                  segmentReview.status === 'generating' ||
-                  segmentReview.status === 'failed'
-                "
+        <section
+          v-else-if="segmentPreview || (segmentReview && segmentReview.status !== 'complete')"
+          class="step-section step-section--fill segment-review"
+        >
+          <ChapterOptimizeComparePane
+            v-if="segmentDraftStreaming || segmentReview?.pending"
+            ref="segmentComparePane"
+            :key="
+              segmentReview
+                ? `${segmentReview.id}:${segmentReview.revision}:${segmentReview.confirmed.length}`
+                : 'first-segment'
+            "
+            workspace
+            :model-value="segmentPreview ? segmentPreviewText : pendingSegmentText"
+            :original="
+              segmentDraftStreaming
+                ? (segmentPreview?.pendingOriginal ?? originalText)
+                : segmentReview?.pendingOriginal
+            "
+            :original-title="
+              segmentDraftStreaming && !segmentPreview?.pendingOriginal ? '原文' : '本段原文'
+            "
+            draft-title="优化正文（可编辑）"
+            :draft-disabled="segmentDraftStreaming || segmentReviewLocked"
+            :can-restore-draft="canRetrySegment && !isBusy"
+            :show-diff="!segmentDraftStreaming"
+            @update:model-value="pendingSegmentText = $event"
+            @restore-draft="restoreAndEditPendingSegment"
+          />
+          <template v-if="!segmentPreview && segmentReview?.pending">
+            <fieldset class="segment-states" :disabled="segmentReviewLocked">
+              <legend class="aq-field-label">
+                本段衔接状态
+                <span v-if="pendingChanges.length" class="segment-state-count">
+                  {{ pendingChanges.length }} 条
+                </span>
+              </legend>
+              <div
+                v-for="group in segmentStateGroups"
+                :key="group.subject"
+                class="segment-state-group"
               >
-                <option value="presence">在场</option>
-                <option value="location">位置</option>
-                <option value="posture">姿态</option>
-                <option value="body">身体</option>
-                <option value="clothing">衣着</option>
-                <option value="holder">持有人</option>
-                <option value="object_location">物品位置</option>
-                <option value="object_state">物品状态</option>
-                <option value="unfinished_action">未完成动作</option>
-              </select>
-              <label v-if="segmentTimelineOptions.length">
-                时间线
-                <select
-                  v-model="change.timeline"
-                  aria-label="状态时间线"
-                  :disabled="
-                    isBusy ||
-                    segmentReview.status === 'generating' ||
-                    segmentReview.status === 'failed'
-                  "
-                >
-                  <option value="" disabled>请选择时间线</option>
-                  <option
-                    v-for="option in segmentTimelineOptions"
-                    :key="option.id"
-                    :value="option.id"
+                <strong class="segment-state-group-title">{{ group.subject }}</strong>
+                <div class="segment-state-timelines">
+                  <div
+                    v-for="timeline in group.timelines"
+                    :key="timeline.label"
+                    class="segment-state-chips"
                   >
-                    {{ option.label }}
-                  </option>
-                </select>
-              </label>
-              <input
-                v-model="change.evidence"
-                aria-label="状态依据"
-                :disabled="
-                  isBusy ||
-                  segmentReview.status === 'generating' ||
-                  segmentReview.status === 'failed'
-                "
-              />
-              <span v-if="!pendingSegmentText.includes(change.evidence)"
-                >依据已失效，请移除或重新核对</span
+                    <span v-if="timeline.label" class="segment-state-timeline">
+                      {{ timeline.label }}
+                    </span>
+                    <button
+                      v-for="index in timeline.entries"
+                      :key="index"
+                      type="button"
+                      class="segment-state-chip"
+                      :class="{ 'segment-state-chip--issue': segmentChangeIssues[index] }"
+                      :aria-expanded="selectedSegmentState === index"
+                      :aria-controls="`segment-state-editor-${index}`"
+                      @click="selectedSegmentState = selectedSegmentState === index ? null : index"
+                    >
+                      {{
+                        segmentFieldLabels[pendingChanges[index].field] ??
+                        pendingChanges[index].field
+                      }}
+                      · {{ pendingChanges[index].value || '待填写' }}
+                      <span v-if="segmentChangeIssues[index]"> · 待核对</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div
+                v-for="(change, index) in pendingChanges"
+                v-show="selectedSegmentState === index"
+                :id="`segment-state-editor-${index}`"
+                :key="index"
+                class="segment-state-row"
               >
-              <input
-                v-model="change.value"
-                aria-label="状态值"
-                :disabled="
-                  isBusy ||
-                  segmentReview.status === 'generating' ||
-                  segmentReview.status === 'failed'
-                "
-              />
-              <button type="button" @click="pendingChanges.splice(index, 1)">移除此状态</button>
-            </div>
-            <button
-              type="button"
-              :disabled="
-                isBusy || segmentReview.status === 'generating' || segmentReview.status === 'failed'
-              "
-              @click="
-                pendingChanges.push({
-                  subject: '',
-                  field: 'holder',
-                  value: '',
-                  evidence: '',
-                  ...(segmentTimelineOptions.length ? { timeline: '' } : {}),
-                })
-              "
-            >
-              补充状态
-            </button>
+                <div
+                  class="segment-state-fields"
+                  :class="{ 'segment-state-fields--timeline': segmentTimelineOptions.length > 0 }"
+                >
+                  <label class="segment-state-field">
+                    <span class="aq-field-label">状态对象</span>
+                    <input
+                      v-model="change.subject"
+                      class="aq-field-input"
+                      placeholder="人物或物品"
+                      required
+                    />
+                  </label>
+                  <label class="segment-state-field">
+                    <span class="aq-field-label">状态类型</span>
+                    <select v-model="change.field" class="aq-field-select">
+                      <option value="presence">在场</option>
+                      <option value="location">位置</option>
+                      <option value="posture">姿态</option>
+                      <option value="body">身体</option>
+                      <option value="clothing">衣着</option>
+                      <option value="holder">持有人</option>
+                      <option value="object_location">物品位置</option>
+                      <option value="object_state">物品状态</option>
+                      <option value="unfinished_action">未完成动作</option>
+                    </select>
+                  </label>
+                  <label class="segment-state-field segment-state-value">
+                    <span class="aq-field-label">状态值</span>
+                    <input v-model="change.value" class="aq-field-input" required />
+                  </label>
+                  <label v-if="segmentTimelineOptions.length" class="segment-state-field">
+                    <span class="aq-field-label">状态时间线</span>
+                    <select v-model="change.timeline" class="aq-field-select" required>
+                      <option value="" disabled>请选择时间线</option>
+                      <option
+                        v-for="option in segmentTimelineOptions"
+                        :key="option.id"
+                        :value="option.id"
+                      >
+                        {{ option.label }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+                <div class="segment-state-proof">
+                  <label class="aq-field-label" :for="`segment-state-evidence-${index}`">
+                    状态依据
+                  </label>
+                  <button
+                    type="button"
+                    class="aq-btn aq-btn-ghost segment-state-action"
+                    @click="
+                      pendingChanges.splice(index, 1);
+                      selectedSegmentState = null;
+                    "
+                  >
+                    移除此状态
+                  </button>
+                  <textarea
+                    :id="`segment-state-evidence-${index}`"
+                    v-model="change.evidence"
+                    class="aq-field-textarea segment-evidence-input"
+                    rows="2"
+                    placeholder="引用本段正文中的原句"
+                    :aria-invalid="
+                      Boolean(change.evidence && !pendingSegmentText.includes(change.evidence))
+                    "
+                    required
+                  />
+                  <p v-if="segmentChangeIssues[index]" class="message message-error">
+                    {{ segmentChangeIssues[index] }}
+                  </p>
+                </div>
+              </div>
+              <div
+                class="segment-state-toolbar"
+                :class="{ 'segment-state-toolbar--empty': !pendingChanges.length }"
+              >
+                <div v-if="!pendingChanges.length" class="segment-state-empty">
+                  <p v-if="!segmentReview.stateKnown">本段未提取到可核对的状态。</p>
+                  <p v-else>本段没有可确认的衔接状态。</p>
+                  <p>可以直接确认，后续按本段正文衔接。</p>
+                </div>
+                <button
+                  type="button"
+                  class="aq-btn aq-btn-secondary segment-state-action"
+                  @click="addOrResumeSegmentState"
+                >
+                  {{ incompleteManualStateIndex === -1 ? '补充状态' : '继续填写' }}
+                </button>
+              </div>
+              <details v-if="segmentReview.inheritedState" class="segment-disclosure">
+                <summary>查看前段沿用状态</summary>
+                <pre class="segment-reading">{{ segmentReview.inheritedState }}</pre>
+              </details>
+            </fieldset>
           </template>
+          <details
+            v-if="segmentReview?.confirmed.length"
+            class="segment-disclosure segment-confirmed"
+          >
+            <summary>已确认正文（{{ segmentReview.confirmed.length }} 段）</summary>
+            <ol class="segment-confirmed-list">
+              <li v-for="(confirmed, index) in segmentReview.confirmed" :key="index">
+                <strong>第 {{ index + 1 }} 段</strong>
+                <pre class="segment-reading">{{ confirmed }}</pre>
+              </li>
+            </ol>
+          </details>
         </section>
         <section v-else class="step-section step-section--fill">
           <ChapterOptimizeComparePane
             ref="draftComparePaneRef"
             v-model="draftText"
-            :original="originalText"
+            workspace
+            :original="segmentReview?.chapterOriginal ?? originalText"
             draft-title="优化正文（可编辑）"
             :draft-disabled="generatingDraft || applying"
             :show-diff="shouldRenderOptimizeDiff(generatingDraft)"
@@ -2394,7 +2944,13 @@ async function applyDraft() {
 
       <footer class="wo-footer">
         <template v-if="step === 'instruction'">
-          <button class="secondary-button" type="button" :disabled="isBusy" @click="close">
+          <button
+            v-if="segmentRequestAction !== 'start'"
+            class="secondary-button"
+            type="button"
+            :disabled="isBusy"
+            @click="close"
+          >
             取消
           </button>
           <button
@@ -2413,7 +2969,9 @@ async function applyDraft() {
             :disabled="!canGenerateDraft"
             @click="generateDraft"
           >
-            {{ generatingDraft ? '生成中…' : '直接生成正文' }}
+            {{
+              generatingDraft ? '生成中…' : isSegmentReviewPath ? '开始逐段确认' : '直接生成正文'
+            }}
           </button>
           <button
             v-else
@@ -2485,8 +3043,9 @@ async function applyDraft() {
             {{ applying ? '应用中…' : '应用循环成稿' }}
           </button>
         </template>
-        <template v-else-if="segmentReview">
+        <template v-else-if="segmentReview && segmentReview.status !== 'complete'">
           <button
+            v-if="!segmentProgressActive"
             class="secondary-button"
             type="button"
             :disabled="applying"
@@ -2495,16 +3054,7 @@ async function applyDraft() {
             取消逐段改写
           </button>
           <button
-            v-if="segmentReview.status === 'complete'"
-            class="primary-button"
-            type="button"
-            :disabled="isBusy"
-            @click="applySegmentSession"
-          >
-            应用优化正文
-          </button>
-          <button
-            v-if="segmentReview.status === 'failed' && segmentReview.canRetry === true"
+            v-if="canRetrySegment"
             class="secondary-button"
             type="button"
             :disabled="isBusy"
@@ -2513,6 +3063,15 @@ async function applyDraft() {
             恢复上次检查点
           </button>
           <template v-if="segmentReview.status === 'waiting' || segmentReview.status == null">
+            <p
+              v-if="segmentConfirmNote"
+              id="segment-confirm-note"
+              class="segment-confirm-note"
+              :class="{ 'segment-confirm-note--issue': segmentIssueCount }"
+              role="status"
+            >
+              {{ segmentConfirmNote }}
+            </p>
             <button
               class="secondary-button"
               type="button"
@@ -2524,25 +3083,11 @@ async function applyDraft() {
             <button
               class="primary-button"
               type="button"
-              :disabled="
-                isBusy ||
-                !pendingSegmentText.trim() ||
-                ((!segmentReview.stateKnown || segmentTextEdited) &&
-                  !pendingChanges.length &&
-                  !acceptUnknownState) ||
-                pendingChanges.some(
-                  (change) =>
-                    !change.subject.trim() ||
-                    !change.value.trim() ||
-                    (segmentTimelineOptions.length > 0 &&
-                      !segmentTimelineOptions.some((option) => option.id === change.timeline)) ||
-                    !change.evidence.trim() ||
-                    !pendingSegmentText.includes(change.evidence)
-                )
-              "
+              :disabled="isBusy || !pendingSegmentText.trim()"
+              :aria-describedby="segmentConfirmNote ? 'segment-confirm-note' : undefined"
               @click="confirmReviewedSegment"
             >
-              确认本段并继续
+              {{ segmentIssueCount ? '略过待核对状态并继续' : '确认本段并继续' }}
             </button>
           </template>
         </template>
@@ -2626,8 +3171,8 @@ async function applyDraft() {
   padding: 12px 0 8px;
   /* 留出右下角常驻编辑对话按钮的位置。 */
   padding-inline-end: 6rem;
-  border-top: 1px solid #e5e7eb;
-  background: #fff;
+  border-top: 1px solid var(--aq-border);
+  background: var(--aq-surface);
 }
 .wo-loop {
   display: flex;
@@ -2654,7 +3199,7 @@ async function applyDraft() {
 }
 .modal-subtitle {
   margin: 0 0 8px;
-  color: #6b7280;
+  color: var(--aq-text-secondary);
   font-size: 13px;
 }
 
@@ -2665,9 +3210,9 @@ async function applyDraft() {
   padding: 3px;
   width: fit-content;
   max-width: 100%;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #f3f4f6;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
 }
 
 .mode-toggle-button {
@@ -2675,7 +3220,7 @@ async function applyDraft() {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #4b5563;
+  color: var(--aq-text-secondary);
   cursor: pointer;
   transition:
     background-color 180ms ease,
@@ -2683,14 +3228,14 @@ async function applyDraft() {
 }
 
 .mode-toggle-button:hover:not(:disabled) {
-  color: #1f2937;
+  color: var(--aq-text);
 }
 
 .mode-toggle-button.active {
-  background: #fff;
-  color: #1d4ed8;
+  background: var(--aq-surface);
+  color: var(--aq-primary-hover);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 0 0 1px var(--aq-border-strong);
 }
 
 .mode-toggle-button:disabled {
@@ -2699,7 +3244,7 @@ async function applyDraft() {
 }
 
 .mode-toggle-button:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--aq-primary);
   outline-offset: 2px;
 }
 
@@ -2750,6 +3295,7 @@ async function applyDraft() {
 
 .stepper {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin: 0 0 8px;
   padding: 0;
@@ -2757,25 +3303,24 @@ async function applyDraft() {
 }
 
 .stepper li {
-  flex: 1;
-  padding: 6px 10px;
+  min-width: 0;
+  padding: 4px 9px;
   border-radius: 6px;
-  background: #f3f4f6;
-  color: #6b7280;
+  color: var(--aq-text-secondary);
   text-align: center;
   font-size: 13px;
 }
 
 .stepper li.active {
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--aq-primary-soft);
+  color: var(--aq-primary-hover);
   font-weight: 600;
 }
 
 .stepper li.step--running {
-  background: #eff6ff;
-  color: #1d4ed8;
-  box-shadow: inset 0 0 0 1px #93c5fd;
+  background: var(--aq-primary-soft);
+  color: var(--aq-primary-hover);
+  box-shadow: inset 0 0 0 1px var(--aq-border-strong);
 }
 
 .stepper li.step--awaiting {
@@ -2793,8 +3338,8 @@ async function applyDraft() {
   margin-left: 0.35rem;
   padding: 0.05rem 0.35rem;
   border-radius: 4px;
-  background: #dbeafe;
-  color: #1d4ed8;
+  background: var(--aq-primary-muted);
+  color: var(--aq-text);
   font-size: 0.72rem;
   font-weight: 600;
 }
@@ -2813,9 +3358,147 @@ async function applyDraft() {
   flex: 1 0 auto;
 }
 
+.execution-choice {
+  min-inline-size: 0;
+  margin: 0 0 0.4rem;
+  padding: 0;
+  border: 0;
+}
+
+.execution-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.25rem;
+  width: min(100%, 27rem);
+  margin-top: 0.4rem;
+  padding: 0.25rem;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
+}
+
+.execution-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  min-width: 0;
+  min-height: 3rem;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: var(--aq-radius-xs);
+  cursor: pointer;
+}
+
+.execution-option:has(input:checked) {
+  border-color: var(--aq-border-strong);
+  background: var(--aq-surface);
+}
+
+.execution-option:hover:not(:has(input:disabled)) {
+  background: var(--aq-primary-soft);
+}
+
+.execution-option:has(input:focus-visible) {
+  outline: 2px solid var(--aq-primary);
+  outline-offset: 1px;
+}
+
+.execution-option:has(input:focus-visible) input {
+  outline: 0;
+}
+
+.execution-option:has(input:disabled) {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.execution-option input {
+  flex: none;
+  margin: 0.2rem 0 0;
+  accent-color: var(--aq-primary);
+}
+
+.execution-option-copy {
+  display: grid;
+  gap: 0.1rem;
+}
+
+.execution-option-title {
+  color: var(--aq-text);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.execution-option-description {
+  color: var(--aq-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.operation-usage {
+  width: fit-content;
+  margin: 0 0 0.5rem auto;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
+}
+
+.operation-usage summary {
+  cursor: pointer;
+  color: #166452;
+  font-size: 0.8rem;
+}
+
+.operation-usage-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+}
+
+.operation-usage-heading h3 {
+  margin: 0;
+  color: var(--aq-text);
+  font-size: 0.875rem;
+}
+
+.operation-usage-button {
+  min-height: 2rem;
+  padding: 0.25rem 0.5rem;
+  color: var(--aq-primary-hover);
+  font-size: 0.8rem;
+}
+
+.operation-usage-result {
+  display: grid;
+  gap: 0.35rem;
+  padding-block: 0.4rem 0.3rem;
+  border-top: 1px solid var(--aq-border);
+}
+
+.operation-usage-result p {
+  margin: 0;
+  color: var(--aq-text-secondary);
+  font-size: 0.75rem;
+}
+
+.operation-usage-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  margin: 0;
+  padding: 0;
+  color: var(--aq-text);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  list-style: none;
+}
+
 .field-label {
   margin: 0;
-  color: #111827;
+  color: var(--aq-text);
   font-weight: 600;
 }
 
@@ -2824,8 +3507,9 @@ async function applyDraft() {
 .revision-feedback-input {
   width: 100%;
   padding: 0.7rem;
-  border: 1px solid #d1d5db;
-  border-radius: 6px;
+  border: 1px solid var(--aq-border-strong);
+  border-radius: var(--aq-radius-xs);
+  color: var(--aq-text);
   font: inherit;
   line-height: 1.65;
   resize: vertical;
@@ -2841,6 +3525,240 @@ async function applyDraft() {
   flex: 1;
   min-height: 160px;
   resize: none;
+}
+
+.segment-review {
+  min-width: 0;
+  gap: 0.75rem;
+}
+
+.segment-states {
+  display: grid;
+  align-self: flex-start;
+  width: 100%;
+  min-inline-size: 0;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0.5rem 0 0;
+  border: 0;
+}
+
+.segment-state-group {
+  display: grid;
+  grid-template-columns: minmax(4.5rem, 14%) minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  padding: 0.35rem 0;
+  border-top: 1px solid #dce5df;
+}
+.segment-state-group-title {
+  color: #263a31;
+  overflow-wrap: anywhere;
+}
+.segment-state-count,
+.segment-state-timeline {
+  margin-inline-start: 0.25rem;
+  color: #687b70;
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+.segment-state-timelines,
+.segment-state-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.45rem;
+}
+.segment-state-timeline {
+  overflow-wrap: anywhere;
+}
+.segment-state-chip {
+  max-width: 100%;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: #f4f6f4;
+  color: #166452;
+  font-size: 0.8rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.segment-state-chip[aria-expanded='true'] {
+  border-color: #166452;
+  background: #e6f0e9;
+}
+.segment-state-chip:focus-visible {
+  outline: 2px solid #166452;
+  outline-offset: 2px;
+}
+.segment-state-chip--issue,
+.segment-state-chip--issue[aria-expanded='true'] {
+  color: #92400e;
+  border-color: #f0cf9c;
+  background: #fdf6e9;
+}
+
+.segment-state-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem 0.75rem;
+}
+
+.segment-state-toolbar--empty {
+  justify-content: space-between;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
+}
+
+.segment-state-empty {
+  flex: 1 1 11rem;
+  min-width: 0;
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+}
+
+.segment-state-empty p {
+  margin: 0;
+  color: var(--aq-text-secondary);
+}
+
+.segment-confirm-note {
+  flex: 1 0 100%;
+  order: -1;
+  margin: 0;
+  color: var(--aq-text-secondary);
+  font-size: 0.85rem;
+  text-align: end;
+}
+.segment-confirm-note--issue {
+  color: #92400e;
+}
+
+.segment-state-row {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.6rem 0.65rem;
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius-sm);
+  background: var(--aq-surface-muted);
+}
+
+.segment-state-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 0.45rem 0.55rem;
+}
+
+.segment-state-fields--timeline {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.95fr) minmax(0, 1fr) minmax(0, 1.35fr);
+}
+
+.segment-state-field {
+  display: grid;
+  min-width: 0;
+  gap: 0.2rem;
+}
+
+.segment-state-field .aq-field-label,
+.segment-state-proof .aq-field-label {
+  font-size: 0.8rem;
+}
+
+.segment-state-field .aq-field-input,
+.segment-state-field .aq-field-select,
+.segment-evidence-input {
+  padding: 0.4rem 0.5rem;
+}
+
+.segment-state-proof {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.25rem 0.55rem;
+  padding-top: 0.25rem;
+  border-top: 1px solid var(--aq-border);
+}
+
+.segment-state-proof .message {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.segment-evidence-input {
+  grid-column: 1 / -1;
+  min-height: 3rem;
+  overflow-wrap: anywhere;
+}
+
+.segment-state-action {
+  flex-shrink: 0;
+  min-height: 2rem;
+  padding: 0.25rem 0.55rem;
+  font-size: 0.8rem;
+}
+
+.segment-state-row .segment-state-action {
+  justify-self: end;
+}
+
+.segment-disclosure summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--aq-primary-hover);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.segment-disclosure summary:focus-visible {
+  outline: 2px solid var(--aq-primary);
+  outline-offset: 3px;
+}
+
+.segment-confirmed {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--aq-border);
+}
+
+.segment-confirmed-list {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.segment-reading {
+  margin: 0.35rem 0 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--aq-radius-xs);
+  background: var(--aq-surface-muted);
+  font: inherit;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .segment-state-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .segment-state-fields:not(.segment-state-fields--timeline) .segment-state-value {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 520px) {
+  .segment-state-fields--timeline .segment-state-value,
+  .segment-state-fields--timeline .segment-state-field:last-child {
+    grid-column: 1 / -1;
+  }
 }
 
 .plan-stream-preview {
@@ -2951,23 +3869,23 @@ async function applyDraft() {
 
 .primary-button {
   border: none;
-  background: #2563eb;
-  color: #fff;
+  background: var(--aq-primary-hover);
+  color: var(--aq-text-inverse);
 }
 
 .primary-button:hover:not(:disabled) {
-  background: #1d4ed8;
+  background: var(--aq-text);
 }
 
 .secondary-button {
-  border: 1px solid #d1d5db;
-  background: #fff;
-  color: #374151;
+  border: 1px solid var(--aq-border-strong);
+  background: var(--aq-surface);
+  color: var(--aq-text);
 }
 
 .secondary-button:hover:not(:disabled) {
-  border-color: #93c5fd;
-  color: #1d4ed8;
+  border-color: var(--aq-primary);
+  background: var(--aq-primary-soft);
 }
 
 .primary-button:disabled,
@@ -2978,7 +3896,7 @@ async function applyDraft() {
 
 .primary-button:focus-visible,
 .secondary-button:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--aq-primary);
   outline-offset: 2px;
 }
 

@@ -99,3 +99,49 @@ test('成功后的同一操作重放不再调用模型', async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('保存生成结果失败时保留已编辑检查点并标记可恢复', async () => {
+  type Checkpoint = { text: string; attemptId?: string };
+  const dir = await mkdtemp(join(tmpdir(), 'aq-review-write-failure-'));
+  try {
+    const repo = new FileReviewSessionRepository<null, Checkpoint>(join(dir, 'sessions.json'));
+    const key = { id: 's', projectId: 'p', chapterNo: 1, userId: 'u' };
+    const now = new Date().toISOString();
+    await repo.create({
+      ...key,
+      revision: 0,
+      status: 'waiting',
+      baseUpdatedAt: now,
+      baseContentHash: 'h',
+      operationId: 'op',
+      snapshot: null,
+      checkpoint: { text: '旧稿' },
+      createdAt: now,
+      updatedAt: now,
+    });
+    const writeError = new Error('生成结果写入失败');
+    const save = repo.save.bind(repo);
+    repo.save = (key, revision, patch) => {
+      if (patch.status === 'waiting') return Promise.reject(writeError);
+      return save(key, revision, patch);
+    };
+    await assert.rejects(
+      runReviewAttempt<null, Checkpoint>(
+        repo,
+        key,
+        0,
+        'attempt',
+        async () => ({ text: '未保存的新生成稿' }),
+        'payload',
+        () => ({ text: '作者编辑的待确认稿' })
+      ),
+      (error) => error === writeError
+    );
+    const stored = await repo.get(key);
+    assert.equal(stored?.status, 'failed');
+    assert.equal(stored?.checkpoint.text, '作者编辑的待确认稿');
+    assert.equal(stored?.revision, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
