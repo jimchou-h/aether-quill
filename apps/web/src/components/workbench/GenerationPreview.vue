@@ -129,11 +129,8 @@ function phaseStatus(phase: GenerationPhase): 'done' | 'active' | 'pending' {
       <p class="empty-copy">请先在「章节大纲」标签中确认大纲，再点击「生成正文」。</p>
     </div>
 
-    <footer v-if="isDone || isStreaming" class="draft-footer">
-      <div v-if="isStreaming" class="actions">
-        <SseInterruptButton @interrupt="emit('interrupt')" />
-      </div>
-      <div v-if="isDone" class="actions">
+    <footer v-if="isDone" class="draft-footer">
+      <div class="actions">
         <button
           class="wb-btn wb-btn--primary"
           type="button"
