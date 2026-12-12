@@ -10,7 +10,6 @@ import type { AiTaskProgressState } from '../../composables/useAiTaskProgress';
 import { emptyAiTaskProgressState } from '../../composables/useAiTaskProgress';
 import AiTaskProgressPanel from '../common/AiTaskProgressPanel.vue';
 import MarkdownContent from '../common/MarkdownContent.vue';
-import SseInterruptButton from '../common/SseInterruptButton.vue';
 
 const PHASE_LABELS: Record<GenerationPhase, string> = {
   retrieving: '正在检索知识库...',
@@ -64,7 +63,6 @@ const emit = defineEmits<{
   'update:draftText': [value: string];
   accept: [];
   regenerate: [];
-  interrupt: [];
 }>();
 
 const showPhasePanel = computed(
@@ -92,9 +90,6 @@ function phaseStatus(phase: GenerationPhase): 'done' | 'active' | 'pending' {
     </header>
 
     <AiTaskProgressPanel :progress="aiTaskProgress" show-trace-on-error />
-    <div v-if="isStreaming" class="stream-actions">
-      <SseInterruptButton @interrupt="emit('interrupt')" />
-    </div>
 
     <div v-if="showPhasePanel" class="phase-panel" role="status" aria-live="polite">
       <p class="phase-panel-title">生成进度</p>

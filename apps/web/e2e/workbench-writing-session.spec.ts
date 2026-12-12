@@ -211,7 +211,7 @@ test('retains the form and the submitted outline task across project pages', asy
   expect(afterSave[0]?.operationId).toBe(outlines[0]?.operationId);
 });
 
-test('长正文流在窄屏滚动后只有一个可用键盘触发的中断入口', async ({ page }) => {
+test('长正文流在窄屏滚动和切换标签后仍只有一个键盘可达的中断入口', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 540 });
   const { id, saved, afterSave } = await mockWritingSession(page);
   await page.addInitScript(() => {
@@ -260,16 +260,29 @@ test('长正文流在窄屏滚动后只有一个可用键盘触发的中断入�
   await expect(interrupt).toHaveCount(1);
   await expect(interrupt).toBeEnabled();
 
-  await page.getByRole('tab', { name: /正文草稿/ }).focus();
+  const draftTab = page.getByRole('tab', { name: /正文草稿/ });
+  await draftTab.focus();
   const initialScroll = await page.evaluate(() => window.scrollY);
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(initialScroll);
   await page.keyboard.press('Tab');
   await expect(interrupt).toBeFocused();
   await expect(interrupt).toBeInViewport();
+
+  const outlineTab = page.getByRole('tab', { name: /章节大纲/ });
+  await outlineTab.click();
+  await expect(outlineTab).toHaveAttribute('aria-selected', 'true');
+  await expect(draftTab).toContainText('生成中');
+  await expect(interrupt).toHaveCount(1);
+  await expect(interrupt).toBeEnabled();
+  await draftTab.focus();
+  await page.keyboard.press('Tab');
+  await expect(interrupt).toBeFocused();
   await page.keyboard.press('Enter');
 
   await expect(interrupt).toHaveCount(0);
+  await expect(outlineTab).toHaveAttribute('aria-selected', 'true');
+  await draftTab.click();
   await expect(page.getByText('正文生成已中断', { exact: true })).toBeVisible();
   expect(
     await page.evaluate(
