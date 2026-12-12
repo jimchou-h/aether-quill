@@ -10,6 +10,7 @@ import type { AiTaskProgressState } from '../../composables/useAiTaskProgress';
 import WriteOutlinePanel from './WriteOutlinePanel.vue';
 import GenerationPreview from './GenerationPreview.vue';
 import ConsistencyAlert from './ConsistencyAlert.vue';
+import SseInterruptButton from '../common/SseInterruptButton.vue';
 
 const activeTab = defineModel<'outline' | 'draft' | 'evidence'>('activeTab', {
   default: 'outline',
@@ -92,6 +93,10 @@ function selectTab(id: 'outline' | 'draft' | 'evidence') {
       </button>
     </div>
 
+    <div v-if="isDraftStreaming" class="wb-output-actions">
+      <SseInterruptButton @interrupt="emit('interruptStreaming')" />
+    </div>
+
     <div class="wb-output-body">
       <div v-show="activeTab === 'outline'" role="tabpanel" class="wb-output-pane">
         <WriteOutlinePanel
@@ -125,7 +130,6 @@ function selectTab(id: 'outline' | 'draft' | 'evidence') {
           @update:draft-text="emit('update:draftText', $event)"
           @accept="emit('acceptDraft')"
           @regenerate="emit('regenerateDraft')"
-          @interrupt="emit('interruptStreaming')"
         />
       </div>
 
@@ -228,6 +232,12 @@ function selectTab(id: 'outline' | 'draft' | 'evidence') {
   border-radius: 999px;
   background: var(--wb-primary-soft);
   color: var(--wb-primary);
+}
+
+.wb-output-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0.65rem 1.15rem 0;
 }
 
 .wb-output-body {

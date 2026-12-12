@@ -1,6 +1,6 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
-test('retains the form and the submitted outline task across project pages', async ({ page }) => {
+async function mockWritingSession(page: Page) {
   const id = 'writing-session-fixture';
   const base = `**/api/projects/${id}`;
   const drafts: Array<{ task: Record<string, unknown>; confirmedOutlineText?: string }> = [];
@@ -96,10 +96,20 @@ test('retains the form and the submitted outline task across project pages', asy
     drafts.push(route.request().postDataJSON());
     return route.fulfill({
       contentType: 'text/event-stream',
-      body: 'data: {"event":"content","text":"流式片段"}\n\ndata: {"event":"end","finalText":"最终正文"}\n\n',
+      body: [
+        { event: 'content', data: '流式片段' },
+        { event: 'end', finalText: drafts.length === 1 ? '最终正文' : '重新生成的正文' },
+      ]
+        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+        .join(''),
     });
   });
 
+  return { id, drafts, outlines, saved, afterSave };
+}
+
+test('retains the form and the submitted outline task across project pages', async ({ page }) => {
+  const { id, drafts, outlines, saved, afterSave } = await mockWritingSession(page);
   await page.goto(`/projects/${id}/workbench`, { waitUntil: 'domcontentloaded' });
   await page.getByRole('spinbutton', { name: /章节号/ }).fill('7');
   await page.getByRole('textbox', { name: '本章目标' }).fill('寻找失落的信');
@@ -180,6 +190,15 @@ test('retains the form and the submitted outline task across project pages', asy
     .click();
   await page.getByRole('tab', { name: /正文草稿/ }).click();
   await expect(editor).toHaveValue('作者修改后的正文\n第二段');
+  await page.getByRole('button', { name: '重新生成正文', exact: true }).click();
+  await page.getByRole('button', { name: '确认替换', exact: true }).click();
+  await page.getByRole('button', { name: '确认并生成' }).click();
+  await expect(editor).toHaveValue('重新生成的正文');
+  expect(drafts).toHaveLength(2);
+  expect(drafts[1]?.task.chapterNo).toBe(7);
+  expect(saved).toHaveLength(0);
+
+  await editor.fill('作者修改后的正文\n第二段');
   await page.getByRole('button', { name: '接受草稿并保存' }).click();
   await expect
     .poll(() => saved.at(-1))
@@ -190,4 +209,86 @@ test('retains the form and the submitted outline task across project pages', asy
     outlines[0]?.operationId
   );
   expect(afterSave[0]?.operationId).toBe(outlines[0]?.operationId);
+});
+
+test('长正文流在窄屏滚动和切换标签后仍只有一个键盘可达的中断入口', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 540 });
+  const { id, saved, afterSave } = await mockWritingSession(page);
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    let abortCount = 0;
+    Object.defineProperty(window, 'workbenchDraftAbortCount', { get: () => abortCount });
+
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.endsWith('/api/generate/draft')) {
+        return originalFetch(input, init);
+      }
+
+      init?.signal?.addEventListener('abort', () => {
+        abortCount += 1;
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const text = Array.from(
+            { length: 32 },
+            (_, index) => `第 ${index + 1} 段还在生成。雨水沿着檐角落进旧巷。`
+          ).join('\n\n');
+          const eventData = JSON.stringify({ event: 'content', data: text });
+          controller.enqueue(new TextEncoder().encode(`data: ${eventData}\n\n`));
+        },
+      });
+      return Promise.resolve(
+        new Response(stream, {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      );
+    };
+  });
+
+  await page.goto(`/projects/${id}/workbench`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('spinbutton', { name: /章节号/ }).fill('7');
+  await page.getByRole('textbox', { name: '本章目标' }).fill('寻找失落的信');
+  await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await page.getByRole('button', { name: '确认并生成' }).click();
+  await page.getByRole('button', { name: '确认大纲', exact: true }).click();
+  await page.getByRole('button', { name: '生成正文', exact: true }).click();
+  await page.getByRole('button', { name: '确认并生成' }).click();
+
+  await expect(page.getByText('第 32 段还在生成。雨水沿着檐角落进旧巷。')).toBeVisible();
+  const interrupt = page.getByRole('button', { name: '中断', exact: true });
+  await expect(interrupt).toHaveCount(1);
+  await expect(interrupt).toBeEnabled();
+
+  const draftTab = page.getByRole('tab', { name: /正文草稿/ });
+  await draftTab.focus();
+  const initialScroll = await page.evaluate(() => window.scrollY);
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(initialScroll);
+  await page.keyboard.press('Tab');
+  await expect(interrupt).toBeFocused();
+  await expect(interrupt).toBeInViewport();
+
+  const outlineTab = page.getByRole('tab', { name: /章节大纲/ });
+  await outlineTab.click();
+  await expect(outlineTab).toHaveAttribute('aria-selected', 'true');
+  await expect(draftTab).toContainText('生成中');
+  await expect(interrupt).toHaveCount(1);
+  await expect(interrupt).toBeEnabled();
+  await draftTab.focus();
+  await page.keyboard.press('Tab');
+  await expect(interrupt).toBeFocused();
+  await page.keyboard.press('Enter');
+
+  await expect(interrupt).toHaveCount(0);
+  await expect(outlineTab).toHaveAttribute('aria-selected', 'true');
+  await draftTab.click();
+  await expect(page.getByText('正文生成已中断', { exact: true })).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as Window & { workbenchDraftAbortCount?: number }).workbenchDraftAbortCount
+    )
+  ).toBe(1);
+  expect(saved).toHaveLength(0);
+  expect(afterSave).toHaveLength(0);
 });

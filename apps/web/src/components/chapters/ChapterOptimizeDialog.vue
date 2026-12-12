@@ -94,6 +94,27 @@ const emit = defineEmits<{
 
 const step = shallowRef<OptimizeStep>('instruction');
 const rewriteMode = shallowRef<WritingOptimizeRewriteMode>('from-plan');
+const rewriteModeOptions: Array<{
+  mode: WritingOptimizeRewriteMode;
+  label: string;
+  purpose: string;
+}> = [
+  {
+    mode: 'from-plan',
+    label: '方案改写',
+    purpose: '先审方案，再按确认的方案改写整章。',
+  },
+  {
+    mode: 'direct',
+    label: '直接改写',
+    purpose: '按要求直接改写整章，支持连续生成或逐段核对。',
+  },
+  {
+    mode: 'auto-loop',
+    label: '自动循环',
+    purpose: '反复检查并改写有缺口的段落，可随时停下。',
+  },
+];
 const directExecution = shallowRef<'continuous' | 'review'>('continuous');
 const directExecutionOptions = [
   { value: 'continuous', label: '连续生成', description: '整章生成后一起核对' },
@@ -2367,34 +2388,21 @@ async function applyDraft() {
         <p v-if="step === 'instruction'" class="modal-subtitle">{{ modeSubtitle }}</p>
         <div class="mode-toggle" role="group" aria-label="文笔优化模式">
           <button
+            v-for="option in rewriteModeOptions"
+            :key="option.mode"
             type="button"
-            class="mode-toggle-button"
-            :class="{ active: rewriteMode === 'from-plan' }"
-            :aria-pressed="rewriteMode === 'from-plan'"
+            class="mode-toggle-button mode-choice"
+            :class="{ active: rewriteMode === option.mode }"
+            :aria-pressed="rewriteMode === option.mode"
+            :aria-label="option.label"
+            :aria-describedby="'writing-optimize-purpose-' + option.mode"
             :disabled="isBusy"
-            @click="setRewriteMode('from-plan')"
+            @click="setRewriteMode(option.mode)"
           >
-            方案改写
-          </button>
-          <button
-            type="button"
-            class="mode-toggle-button"
-            :class="{ active: rewriteMode === 'direct' }"
-            :aria-pressed="rewriteMode === 'direct'"
-            :disabled="isBusy"
-            @click="setRewriteMode('direct')"
-          >
-            直接改写
-          </button>
-          <button
-            type="button"
-            class="mode-toggle-button"
-            :class="{ active: rewriteMode === 'auto-loop' }"
-            :aria-pressed="rewriteMode === 'auto-loop'"
-            :disabled="isBusy"
-            @click="setRewriteMode('auto-loop')"
-          >
-            自动循环
+            <span class="mode-choice-label">{{ option.label }}</span>
+            <span :id="'writing-optimize-purpose-' + option.mode" class="mode-choice-purpose">
+              {{ option.purpose }}
+            </span>
           </button>
         </div>
 
@@ -3204,11 +3212,12 @@ async function applyDraft() {
 }
 
 .mode-toggle {
-  display: flex;
-  gap: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
   margin: 0 0 8px;
   padding: 3px;
-  width: fit-content;
+  width: min(100%, 44rem);
   max-width: 100%;
   border: 1px solid var(--aq-border);
   border-radius: var(--aq-radius-sm);
@@ -3225,6 +3234,27 @@ async function applyDraft() {
   transition:
     background-color 180ms ease,
     color 180ms ease;
+}
+
+.mode-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.mode-choice-label {
+  flex: none;
+  font-weight: 600;
+}
+
+.mode-choice-purpose {
+  color: var(--aq-text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
 }
 
 .mode-toggle-button:hover:not(:disabled) {
@@ -3755,6 +3785,16 @@ async function applyDraft() {
 }
 
 @media (max-width: 520px) {
+  .mode-toggle {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mode-choice {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
+  }
+
   .segment-state-fields--timeline .segment-state-value,
   .segment-state-fields--timeline .segment-state-field:last-child {
     grid-column: 1 / -1;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef, watch } from 'vue';
+import { computed, onBeforeUnmount, shallowRef, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { apiClient } from '../services/api';
 import { usePromptConfigStore } from '../stores/promptConfig';
@@ -25,17 +25,18 @@ const loading = shallowRef(false);
 const errorMessage = shallowRef('');
 let loadSeq = 0;
 
-async function loadData() {
+async function loadData(id: string) {
   const seq = ++loadSeq;
   loading.value = true;
   errorMessage.value = '';
+  promptConfigStore.selectProject(id);
+  taskPromptConfigStore.selectProject(id);
   try {
-    await apiClient.getWorkspace(projectId.value);
-    await promptConfigStore.loadConfig(projectId.value);
-    await taskPromptConfigStore.loadList(projectId.value);
-    if (seq !== loadSeq) {
-      return;
-    }
+    await apiClient.getWorkspace(id);
+    if (seq !== loadSeq) return;
+    await promptConfigStore.loadConfig(id);
+    if (seq !== loadSeq) return;
+    await taskPromptConfigStore.loadList(id);
   } catch (error) {
     if (seq !== loadSeq) {
       return;
@@ -52,11 +53,17 @@ watch(
   projectId,
   (id) => {
     if (id) {
-      void loadData();
+      void loadData(id);
     }
   },
   { immediate: true }
 );
+
+onBeforeUnmount(() => {
+  loadSeq++;
+  promptConfigStore.selectProject('');
+  taskPromptConfigStore.selectProject('');
+});
 </script>
 
 <template>
@@ -78,13 +85,16 @@ watch(
     <template v-if="!loading">
       <WritingStatsPanel :project-id="projectId" />
       <OutlineSummaryEditor :project-id="projectId" />
-      <ProjectGenerationPreferences :project-id="projectId" />
+      <ProjectGenerationPreferences :project-id="projectId">
+        <template #advanced>
+          <SystemPromptEditor :project-id="projectId" />
+          <TaskPromptSection :project-id="projectId" />
+          <PromptVersionHistory :project-id="projectId" />
+        </template>
+      </ProjectGenerationPreferences>
       <ProjectWritingStyleGuideManager :key="projectId" :project-id="projectId" />
       <ProjectChapterReviewRulesEditor :key="projectId" :project-id="projectId" />
       <WritingStyleSampleManager :project-id="projectId" />
-      <SystemPromptEditor :project-id="projectId" />
-      <TaskPromptSection :project-id="projectId" />
-      <PromptVersionHistory :project-id="projectId" />
     </template>
   </div>
 </template>

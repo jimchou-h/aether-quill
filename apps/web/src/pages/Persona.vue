@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useAuthStore } from '../stores/auth';
 import {
   apiClient,
   type DocumentItem,
@@ -30,6 +31,8 @@ import {
 type PersonaViewMode = 'table' | 'cards' | 'graph';
 
 const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
 const projectId = computed(() => String(route.params.id || ''));
 
 const personas = ref<PersonaItem[]>([]);
@@ -49,6 +52,10 @@ const statusAsOfChapterNo = ref<number | null>(null);
 const relationEvents = ref<RelationEventItem[]>([]);
 const identityRelations = ref<PersonaIdentityRelationItem[]>([]);
 const documents = ref<DocumentItem[]>([]);
+const cardLinkStatus = shallowRef<'loading' | 'ready' | 'failed'>('loading');
+let pageEpoch = 0;
+let cardLinkRequest = 0;
+let workspaceRequest = 0;
 
 const personaName = shallowRef('');
 const personaProfile = shallowRef('');
@@ -100,7 +107,43 @@ const publishedPersona = computed(
 );
 
 function linkedCardTitle(personaId: string): string {
+  if (cardLinkStatus.value === 'loading') return '正在查询关联';
+  if (cardLinkStatus.value === 'failed') return '关联待确认';
   return linkedPersonaCardTitle(linkedPersonaCardByPersonaId.value, personaId);
+}
+
+function openPersonaCard(personaId: string) {
+  if (cardLinkStatus.value !== 'ready' || !personas.value.some((item) => item.id === personaId))
+    return;
+  const documentId = linkedPersonaCardByPersonaId.value.get(personaId)?.id;
+  void router.push({
+    name: 'knowledge',
+    params: { id: projectId.value },
+    query: { from: 'personas', personaId, ...(documentId ? { documentId } : {}) },
+  });
+}
+
+async function loadCardLinks() {
+  const id = projectId.value;
+  const epoch = pageEpoch;
+  const request = ++cardLinkRequest;
+  const current = () =>
+    epoch === pageEpoch && request === cardLinkRequest && id === projectId.value;
+  cardLinkStatus.value = 'loading';
+  try {
+    const result = normalizeDocumentList(await apiClient.documents.list(id)) as
+      | DocumentItem[]
+      | null;
+    if (!current()) return;
+    if (!result || result.some((doc) => doc.projectId !== id)) {
+      cardLinkStatus.value = 'failed';
+      return;
+    }
+    documents.value = result.map((doc) => ({ ...doc, content: doc.content ?? '' }));
+    cardLinkStatus.value = 'ready';
+  } catch {
+    if (current()) cardLinkStatus.value = 'failed';
+  }
 }
 
 const personaModalTitle = computed(() =>
@@ -159,15 +202,20 @@ function closePersonaModal() {
 }
 
 async function loadData() {
+  const id = projectId.value;
+  const epoch = pageEpoch;
+  const request = ++workspaceRequest;
+  const current = () =>
+    epoch === pageEpoch && request === workspaceRequest && id === projectId.value;
   loading.value = true;
   errorMessage.value = '';
+  void loadCardLinks();
   try {
-    const [workspace, events, docsResponse] = await Promise.all([
-      apiClient.getWorkspace(projectId.value),
-      apiClient.getRelationEvents(projectId.value),
-      apiClient.documents.list(projectId.value),
+    const [workspace, events] = await Promise.all([
+      apiClient.getWorkspace(id),
+      apiClient.getRelationEvents(id),
     ]);
-    const docsPayload = normalizeDocumentList(docsResponse);
+    if (!current()) return;
     personas.value = workspace.personas.map((persona) => ({
       ...persona,
       relationEventIds: persona.relationEventIds ?? [],
@@ -180,21 +228,14 @@ async function loadData() {
       .sort((a, b) => a - b);
     relationEvents.value = events;
     identityRelations.value = workspace.identityRelations ?? [];
-    documents.value = docsPayload.map((doc) => ({
-      ...(doc as DocumentItem),
-      content: (doc as DocumentItem).content ?? '',
-      version: (doc as DocumentItem).version ?? 1,
-      createdAt: (doc as DocumentItem).createdAt ?? '',
-      updatedAt: (doc as DocumentItem).updatedAt ?? '',
-    }));
     projectName.value = workspace.project.name || 'project';
     if (!selectedPersonaId.value && personas.value.length > 0) {
       selectedPersonaId.value = personas.value[0]?.id ?? null;
     }
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载人物设定失败');
+    if (current()) errorMessage.value = presentErrorFromCaught(error, '加载人物设定失败');
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
@@ -316,8 +357,49 @@ async function handlePublishPersona(personaId: string) {
   }
 }
 
-onMounted(() => {
-  void loadData();
+function resetProjectView() {
+  pageEpoch++;
+  personas.value = [];
+  knowledgeChapterNos.value = [];
+  documents.value = [];
+  relationEvents.value = [];
+  identityRelations.value = [];
+  selectedPersonaId.value = null;
+  statusAsOfChapterNo.value = null;
+  showPersonaModal.value = false;
+  resetPersonaForm();
+  if (auth.isAuthenticated) void loadData();
+}
+
+watch(projectId, () => void resetProjectView(), { immediate: true });
+watch(
+  () => auth.user?.userId,
+  (actor, previous) => {
+    if (previous && actor !== previous) resetProjectView();
+  },
+  { flush: 'sync' }
+);
+onBeforeUnmount(() => {
+  pageEpoch++;
+});
+
+watch([() => route.query.personaId, personas, loading], async ([personaId, people, pending]) => {
+  if (pending || typeof personaId !== 'string' || !people.some((item) => item.id === personaId))
+    return;
+  const id = projectId.value;
+  const epoch = pageEpoch;
+  const actor = auth.user?.userId;
+  selectedPersonaId.value = personaId;
+  await nextTick();
+  if (
+    epoch === pageEpoch &&
+    id === projectId.value &&
+    actor === auth.user?.userId &&
+    route.name === 'personas' &&
+    route.query.personaId === personaId
+  ) {
+    document.getElementById('persona-row-' + personaId)?.focus();
+  }
 });
 </script>
 
@@ -414,6 +496,10 @@ onMounted(() => {
           暂无可选章节；请先在知识库中录入章节。
         </p>
 
+        <div v-if="cardLinkStatus === 'failed'" class="message">
+          角色卡关联查询失败。
+          <button class="table-button" type="button" @click="loadCardLinks">重试关联角色卡</button>
+        </div>
         <p v-if="personas.length === 0" class="empty-state">暂无人物设定，请点击右上角新增。</p>
 
         <PersonaCardView
@@ -422,6 +508,7 @@ onMounted(() => {
           :personas="personas"
           :relation-events="relationEvents"
           :documents="documents"
+          :card-links-ready="cardLinkStatus === 'ready'"
           :selected-persona-id="selectedPersonaId"
           :status-as-of-chapter-no="statusAsOfChapterNo"
           @select-persona="handleSelectPersona"
@@ -449,7 +536,12 @@ onMounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="persona in personas" :key="persona.id">
+              <tr
+                v-for="persona in personas"
+                :id="'persona-row-' + persona.id"
+                :key="persona.id"
+                tabindex="-1"
+              >
                 <td class="name-cell">{{ persona.name }}</td>
                 <td>
                   <span
@@ -463,11 +555,21 @@ onMounted(() => {
                 <td>
                   <span
                     :class="
-                      linkedPersonaCardByPersonaId.has(persona.id) ? 'link-ok' : 'link-missing'
+                      cardLinkStatus === 'ready' && linkedPersonaCardByPersonaId.has(persona.id)
+                        ? 'link-ok'
+                        : 'link-missing'
                     "
                   >
                     {{ linkedCardTitle(persona.id) }}
                   </span>
+                  <button
+                    v-if="cardLinkStatus === 'ready'"
+                    class="table-button"
+                    type="button"
+                    @click="openPersonaCard(persona.id)"
+                  >
+                    {{ linkedPersonaCardByPersonaId.has(persona.id) ? '打开角色卡' : '创建角色卡' }}
+                  </button>
                 </td>
                 <td>
                   <div>{{ personaStatusViews.get(persona.id)?.text }}</div>
@@ -526,7 +628,9 @@ onMounted(() => {
       </label>
       <p v-if="editingPersonaId" class="field-hint">
         关联静态卡：{{ linkedCardTitle(editingPersonaId) }}
-        <template v-if="!linkedPersonaCardByPersonaId.has(editingPersonaId)">
+        <template
+          v-if="cardLinkStatus === 'ready' && !linkedPersonaCardByPersonaId.has(editingPersonaId)"
+        >
           · 建议在知识库创建角色卡并选择本人物
         </template>
       </p>

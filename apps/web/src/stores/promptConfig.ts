@@ -33,7 +33,7 @@ function latestPublished(versions: PromptConfigVersionItem[]): PromptConfigVersi
  */
 export const usePromptConfigStore = defineStore('promptConfig', () => {
   /** 最近一次成功加载的项目，防止跨项目误存 */
-  const loadedProjectId = shallowRef('');
+  let projectVisit = { id: '' };
   /** 系统模板ID */
   const systemTemplateId = shallowRef('');
   /** 草稿文本 */
@@ -90,16 +90,18 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
     if (!text.trim()) {
       throw new Error('系统提示词不能为空');
     }
-    if (loadedProjectId.value && loadedProjectId.value !== projectId) {
+    if (projectVisit.id !== projectId) {
       throw new Error('项目已切换，请重新加载后再保存');
     }
   }
 
   async function persistDraft(projectId: string) {
+    const visit = projectVisit;
     assertCanPersist(projectId, draftText.value);
     const result = await apiClient.promptConfig.update(projectId, {
       systemPromptText: draftText.value,
     });
+    if (visit !== projectVisit) return;
     const data = apiClient.unwrapPayload<{
       systemPromptText?: string;
       templateId?: string;
@@ -119,15 +121,29 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
     return data;
   }
 
-  /**
-   * 加载提示词配置
-   * @param {string} projectId - 项目ID
-   */
+  function selectProject(projectId: string) {
+    if (projectVisit.id === projectId) return;
+    projectVisit = { id: projectId };
+    systemTemplateId.value = '';
+    draftText.value = '';
+    currentVersion.value = 0;
+    isPublished.value = false;
+    versions.value = [];
+    status.value = 'loading';
+    saving.value = false;
+    publishing.value = false;
+    rollingBack.value = false;
+    clearMessages();
+  }
+
   async function loadConfig(projectId: string) {
+    selectProject(projectId);
+    const visit = projectVisit;
     status.value = 'loading';
     errorMessage.value = '';
     try {
       const configResult = await apiClient.promptConfig.get(projectId);
+      if (visit !== projectVisit) return;
       const configData = apiClient.unwrapPayload<{
         systemPromptText?: string;
         templates?: PromptTemplateItem[];
@@ -136,41 +152,43 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
         ? configData.templates
         : [];
       const systemTemplate = pickSystemTemplate(templates);
+      const nextVersions = systemTemplate ? await readVersions(projectId, systemTemplate.id) : [];
+      if (visit !== projectVisit) return;
 
-      if (systemTemplate) {
-        systemTemplateId.value = systemTemplate.id;
-        currentVersion.value = systemTemplate.version;
-        isPublished.value = systemTemplate.isPublished;
-        status.value = systemTemplate.isPublished ? 'published' : 'draft';
-        await loadVersions(projectId);
-        const published = latestPublished(versions.value);
-        draftText.value =
-          systemTemplate.content.trim() || published?.content || configData.systemPromptText || '';
-      } else {
-        systemTemplateId.value = '';
-        versions.value = [];
-        draftText.value = configData.systemPromptText || '';
-        status.value = 'draft';
-      }
-      loadedProjectId.value = projectId;
+      systemTemplateId.value = systemTemplate?.id ?? '';
+      currentVersion.value = systemTemplate?.version ?? 0;
+      isPublished.value = systemTemplate?.isPublished === true;
+      versions.value = nextVersions;
+      draftText.value =
+        systemTemplate?.content.trim() ||
+        latestPublished(nextVersions)?.content ||
+        configData.systemPromptText ||
+        '';
+      status.value = isPublished.value ? 'published' : 'draft';
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '加载配置失败');
       status.value = 'error';
     }
   }
 
-  /**
-   * 加载版本历史
-   * @param {string} projectId - 项目ID
-   */
-  async function loadVersions(projectId: string) {
-    if (!systemTemplateId.value) return;
+  async function readVersions(projectId: string, templateId: string) {
     try {
-      const result = await apiClient.getTemplateVersions(projectId, systemTemplateId.value);
+      const result = await apiClient.getTemplateVersions(projectId, templateId);
       const payload = apiClient.unwrapPayload<PromptConfigVersionItem[]>(result);
-      versions.value = Array.isArray(payload) ? payload : [];
+      return Array.isArray(payload) ? payload : [];
     } catch {
-      versions.value = [];
+      return [];
+    }
+  }
+
+  async function loadVersions(projectId: string) {
+    const visit = projectVisit;
+    const templateId = systemTemplateId.value;
+    if (visit.id !== projectId || !templateId) return;
+    const nextVersions = await readVersions(projectId, templateId);
+    if (visit === projectVisit && templateId === systemTemplateId.value) {
+      versions.value = nextVersions;
     }
   }
 
@@ -179,16 +197,20 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
    * @param {string} projectId - 项目ID
    */
   async function saveDraft(projectId: string) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     saving.value = true;
     errorMessage.value = '';
     message.value = '';
     try {
       await persistDraft(projectId);
+      if (visit !== projectVisit) return;
       message.value = presentSuccess(isPublished.value ? '已保存' : '草稿已保存');
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '保存草稿失败');
     } finally {
-      saving.value = false;
+      if (visit === projectVisit) saving.value = false;
     }
   }
 
@@ -197,6 +219,8 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
    * @param {string} projectId - 项目ID
    */
   async function publish(projectId: string) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     publishing.value = true;
     errorMessage.value = '';
     message.value = '';
@@ -205,6 +229,7 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
       const result = await apiClient.promptConfig.publish(projectId, {
         systemPromptText: draftText.value,
       });
+      if (visit !== projectVisit) return;
       const data = apiClient.unwrapPayload<{ version?: number }>(result);
       if (data.version) {
         currentVersion.value = data.version;
@@ -212,11 +237,13 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
       isPublished.value = true;
       status.value = 'published';
       await loadConfig(projectId);
+      if (visit !== projectVisit) return;
       message.value = presentSuccess(`已发布版本 ${data.version || currentVersion.value}`);
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '发布失败');
     } finally {
-      publishing.value = false;
+      if (visit === projectVisit) publishing.value = false;
     }
   }
 
@@ -226,17 +253,22 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
    * @param {number} targetVersion - 目标版本号
    */
   async function rollback(projectId: string, targetVersion: number) {
+    const visit = projectVisit;
+    if (visit.id !== projectId) return;
     rollingBack.value = true;
     errorMessage.value = '';
     message.value = '';
     try {
       await apiClient.promptConfig.rollback(projectId, { version: targetVersion });
+      if (visit !== projectVisit) return;
       message.value = presentSuccess(`已回滚到版本 ${targetVersion}`);
       await loadConfig(projectId);
+      if (visit !== projectVisit) return;
     } catch (error) {
+      if (visit !== projectVisit) return;
       errorMessage.value = presentErrorFromCaught(error, '回滚失败');
     } finally {
-      rollingBack.value = false;
+      if (visit === projectVisit) rollingBack.value = false;
     }
   }
 
@@ -266,6 +298,7 @@ export const usePromptConfigStore = defineStore('promptConfig', () => {
     currentVersionInfo,
     isDraftModified,
     canPublish,
+    selectProject,
     loadConfig,
     loadVersions,
     saveDraft,

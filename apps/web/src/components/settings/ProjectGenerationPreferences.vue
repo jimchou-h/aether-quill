@@ -3,6 +3,7 @@ import { computed, onMounted, shallowRef, watch } from 'vue';
 import { apiClient, type ProjectContentSafetyRule, type ProjectSettings } from '../../services/api';
 import { presentErrorFromCaught, presentSuccess } from '../../utils/pageFeedback';
 import { CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE_HINT } from './generationPreferencesCopy';
+import SettingsCollapsiblePanel from './SettingsCollapsiblePanel.vue';
 
 const CONTENT_SAFETY_CUSTOM_RULES_MAX = 200;
 const CONTENT_SAFETY_PATTERN_MAX_LENGTH = 64;
@@ -17,6 +18,7 @@ const props = defineProps<{
   projectId: string;
 }>();
 
+const advancedOpen = shallowRef(false);
 const summaryCount = shallowRef(3);
 const memoryCount = shallowRef(3);
 const priorTailChars = shallowRef(800);
@@ -407,155 +409,6 @@ onMounted(() => {
     <p v-if="loading" class="message">正在加载生成偏好...</p>
 
     <template v-if="!loading">
-      <div class="row">
-        <label class="field-label" for="aq-summary-count">Prompt 携带章节摘要数</label>
-        <input
-          id="aq-summary-count"
-          v-model.number="summaryCount"
-          class="field-input"
-          type="number"
-          min="0"
-          max="10"
-          step="1"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        范围 0~10；默认 3。选取「章号 &lt;
-        当前写作章节」的章节；无摘要时使用正文摘录降级（近期连续性池）。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-memory-count">语义记忆章节数</label>
-        <input
-          id="aq-memory-count"
-          v-model.number="memoryCount"
-          class="field-input"
-          type="number"
-          min="0"
-          max="10"
-          step="1"
-        />
-      </div>
-      <p class="field-hint inline-hint">范围 0~10；默认 3。对历史章节摘要做向量检索的相关条数。</p>
-      <div class="memory-rebuild-row">
-        <button
-          class="primary-button memory-action-button"
-          type="button"
-          :disabled="rebuildingMemory"
-          @click="handleSyncExistingSummaryMemory"
-        >
-          {{ rebuildingMemory ? '同步中...' : '同步已有摘要到向量库' }}
-        </button>
-        <button
-          class="secondary-button"
-          type="button"
-          :disabled="rebuildingMemory"
-          @click="handleRebuildSummaryMemoryFromContent"
-        >
-          从正文截取重建
-        </button>
-      </div>
-      <p class="field-hint inline-hint memory-rebuild-hint">
-        已用「生成摘要」产生 LLM 摘要时，点「同步已有摘要」即可写入
-        Qdrant，不再次调用模型。批量同步会自动限速，章数多时请耐心等待。无摘要的章会跳过。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-prior-tail">前章衔接字数</label>
-        <input
-          id="aq-prior-tail"
-          v-model.number="priorTailChars"
-          class="field-input"
-          type="number"
-          min="0"
-          max="2000"
-          step="50"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        写第 N 章时注入第 N-1 章正文末尾字符数；范围 0~2000，默认 800。0 表示关闭（不推荐）。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-outline-max">大纲注入预算（字）</label>
-        <input
-          id="aq-outline-max"
-          v-model.number="outlineMaxChars"
-          class="field-input"
-          type="number"
-          min="0"
-          max="8000"
-          step="100"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        【大纲总结】最大字符；0 不注入。超预算时按本章匹配文本做区段裁剪，默认 4000。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-persona-max">人物静态卡预算（字）</label>
-        <input
-          id="aq-persona-max"
-          v-model.number="personaProfileMaxChars"
-          class="field-input"
-          type="number"
-          min="0"
-          max="8000"
-          step="100"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        出场人物每人静态设定卡（或简介回退）上限；默认 2000。0 表示不注入静态正文。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-relation-max">关系备忘预算（字）</label>
-        <input
-          id="aq-relation-max"
-          v-model.number="relationMemoMaxChars"
-          class="field-input"
-          type="number"
-          min="0"
-          max="8000"
-          step="100"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        身份关系 + 已选关系事件合计上限；默认 2000。0 表示不注入。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-excerpt-max">无摘要摘录字数</label>
-        <input
-          id="aq-excerpt-max"
-          v-model.number="excerptMaxChars"
-          class="field-input"
-          type="number"
-          min="200"
-          max="800"
-          step="50"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        前序章节无摘要时，从正文尾部截取的 excerpt 长度；范围 200~800，默认 400。
-      </p>
-
-      <div class="row">
-        <label class="field-label" for="aq-optimize-segment">章节优化分段字数</label>
-        <input
-          id="aq-optimize-segment"
-          v-model.number="chapterOptimizeSegmentCharSize"
-          class="field-input"
-          type="number"
-          min="0"
-          max="20000"
-          step="100"
-        />
-      </div>
-      <p class="field-hint inline-hint">
-        {{ CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE_HINT }}
-      </p>
-
       <div class="toggle-row">
         <label class="toggle-label">
           <input v-model="updatePersonaOnSave" type="checkbox" class="toggle-checkbox" />
@@ -691,6 +544,167 @@ onMounted(() => {
           {{ saving ? '保存中...' : '保存生成偏好' }}
         </button>
       </div>
+
+      <SettingsCollapsiblePanel
+        v-model:open="advancedOpen"
+        panel-id="project-advanced-settings"
+        title="高级设置"
+        description="上下文预算、提示词与版本"
+      >
+        <div>
+          <div class="row">
+            <label class="field-label" for="aq-summary-count">Prompt 携带章节摘要数</label>
+            <input
+              id="aq-summary-count"
+              v-model.number="summaryCount"
+              class="field-input"
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            范围 0~10；默认 3。选取「章号 &lt;
+            当前写作章节」的章节；无摘要时使用正文摘录降级（近期连续性池）。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-memory-count">语义记忆章节数</label>
+            <input
+              id="aq-memory-count"
+              v-model.number="memoryCount"
+              class="field-input"
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            范围 0~10；默认 3。对历史章节摘要做向量检索的相关条数。
+          </p>
+          <div class="memory-rebuild-row">
+            <button
+              class="primary-button memory-action-button"
+              type="button"
+              :disabled="rebuildingMemory"
+              @click="handleSyncExistingSummaryMemory"
+            >
+              {{ rebuildingMemory ? '同步中...' : '同步已有摘要到向量库' }}
+            </button>
+            <button
+              class="secondary-button"
+              type="button"
+              :disabled="rebuildingMemory"
+              @click="handleRebuildSummaryMemoryFromContent"
+            >
+              从正文截取重建
+            </button>
+          </div>
+          <p class="field-hint inline-hint memory-rebuild-hint">
+            已用「生成摘要」产生 LLM 摘要时，点「同步已有摘要」即可写入
+            Qdrant，不再次调用模型。批量同步会自动限速，章数多时请耐心等待。无摘要的章会跳过。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-prior-tail">前章衔接字数</label>
+            <input
+              id="aq-prior-tail"
+              v-model.number="priorTailChars"
+              class="field-input"
+              type="number"
+              min="0"
+              max="2000"
+              step="50"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            写第 N 章时注入第 N-1 章正文末尾字符数；范围 0~2000，默认 800。0 表示关闭（不推荐）。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-outline-max">大纲注入预算（字）</label>
+            <input
+              id="aq-outline-max"
+              v-model.number="outlineMaxChars"
+              class="field-input"
+              type="number"
+              min="0"
+              max="8000"
+              step="100"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            【大纲总结】最大字符；0 不注入。超预算时按本章匹配文本做区段裁剪，默认 4000。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-persona-max">人物静态卡预算（字）</label>
+            <input
+              id="aq-persona-max"
+              v-model.number="personaProfileMaxChars"
+              class="field-input"
+              type="number"
+              min="0"
+              max="8000"
+              step="100"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            出场人物每人静态设定卡（或简介回退）上限；默认 2000。0 表示不注入静态正文。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-relation-max">关系备忘预算（字）</label>
+            <input
+              id="aq-relation-max"
+              v-model.number="relationMemoMaxChars"
+              class="field-input"
+              type="number"
+              min="0"
+              max="8000"
+              step="100"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            身份关系 + 已选关系事件合计上限；默认 2000。0 表示不注入。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-excerpt-max">无摘要摘录字数</label>
+            <input
+              id="aq-excerpt-max"
+              v-model.number="excerptMaxChars"
+              class="field-input"
+              type="number"
+              min="200"
+              max="800"
+              step="50"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            前序章节无摘要时，从正文尾部截取的 excerpt 长度；范围 200~800，默认 400。
+          </p>
+
+          <div class="row">
+            <label class="field-label" for="aq-optimize-segment">章节优化分段字数</label>
+            <input
+              id="aq-optimize-segment"
+              v-model.number="chapterOptimizeSegmentCharSize"
+              class="field-input"
+              type="number"
+              min="0"
+              max="20000"
+              step="100"
+            />
+          </div>
+          <p class="field-hint inline-hint">
+            {{ CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE_HINT }}
+          </p>
+        </div>
+        <slot name="advanced" />
+      </SettingsCollapsiblePanel>
     </template>
   </section>
 </template>

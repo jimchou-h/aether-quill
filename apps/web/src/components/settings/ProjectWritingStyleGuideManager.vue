@@ -78,6 +78,7 @@ const ruleForm = ref({ text: '', example: '', enabled: true });
 const ruleEntry = ref<WritingStyleGuideEntry | null>(null);
 const ruleSaving = ref(false);
 let loadSeq = 0;
+let disposed = false;
 
 const savedChapters = computed(() =>
   chapters.value.filter((chapter) => chapter.content.trim().length > 0)
@@ -530,12 +531,14 @@ async function openRuleModal(entry: WritingStyleGuideEntry) {
     return;
   }
   ruleEntry.value = entry;
+  const projectId = props.projectId;
   try {
-    const settings = await apiClient.getSettings(props.projectId);
+    const settings = await apiClient.getSettings(projectId);
+    if (disposed || props.projectId !== projectId) return;
     const existing = findReviewRuleForEntry(settings.chapterReviewRules, entry.id);
     if (existing) {
       message.value = '该偏好已加入验收规则，请在下方「AI 验收规则」中查看或编辑';
-      focusReviewRules(existing);
+      focusReviewRules(projectId, existing);
       return;
     }
   } catch (error) {
@@ -556,6 +559,7 @@ async function saveRule() {
     errorMessage.value = '验收规则正文不能为空';
     return;
   }
+  const projectId = props.projectId;
   ruleSaving.value = true;
   resetMessages();
   try {
@@ -566,9 +570,10 @@ async function saveRule() {
       ...(ruleForm.value.example.trim() ? { example: ruleForm.value.example.trim() } : {}),
       enabled: ruleForm.value.enabled,
     };
-    const settings = await apiClient.updateSettings(props.projectId, {
+    const settings = await apiClient.updateSettings(projectId, {
       chapterReviewRulesAppend: savedRule,
     });
+    if (disposed || props.projectId !== projectId) return;
     const applied =
       settings.chapterReviewRules.find((rule) => rule.id === savedRule.id) ?? savedRule;
     ruleModalOpen.value = false;
@@ -577,7 +582,7 @@ async function saveRule() {
     message.value = existedBefore
       ? '该偏好已存在验收规则，已为你定位到该规则'
       : presentSuccess('已加入项目验收规则，可在下方规则中继续编辑');
-    focusReviewRules(applied);
+    focusReviewRules(projectId, applied);
   } catch (error) {
     errorMessage.value = presentErrorFromCaught(error, '加入验收规则失败');
   } finally {
@@ -585,9 +590,14 @@ async function saveRule() {
   }
 }
 
-function focusReviewRules(rule: { id: string; text: string; example?: string; enabled?: boolean }) {
+function focusReviewRules(
+  projectId: string,
+  rule: { id: string; text: string; example?: string; enabled?: boolean }
+) {
   window.dispatchEvent(
-    new CustomEvent('chapter-review-rules:focus', { detail: { ruleId: rule.id, rule } })
+    new CustomEvent('chapter-review-rules:focus', {
+      detail: { projectId, ruleId: rule.id, rule },
+    })
   );
 }
 
@@ -640,6 +650,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
   window.removeEventListener('beforeunload', handleBeforeUnload);
 });
 </script>

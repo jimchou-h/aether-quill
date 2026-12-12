@@ -10,6 +10,7 @@ const props = defineProps<{
   personas: PersonaItem[];
   relationEvents: RelationEventItem[];
   documents: DocumentItem[];
+  cardLinksReady: boolean;
   selectedPersonaId: string | null;
   statusAsOfChapterNo?: number | null;
 }>();
@@ -174,7 +175,8 @@ function jumpToChapter(chapterNo: number) {
 
       <section class="card-section">
         <h4>关联静态设定卡</h4>
-        <template v-if="linkedPersonaCard">
+        <p v-if="!cardLinksReady" class="empty-hint">关联尚未确认。</p>
+        <template v-else-if="linkedPersonaCard">
           <p class="meta">
             <button
               type="button"
@@ -225,7 +227,7 @@ function jumpToChapter(chapterNo: number) {
         <p v-else class="empty-hint">暂无时间线记录</p>
       </section>
 
-      <section class="card-section">
+      <section v-if="cardLinksReady" class="card-section">
         <h4>关联文档（{{ linkedDocuments.length }} 篇）</h4>
         <ul v-if="linkedDocuments.length > 0" class="doc-list">
           <li v-for="doc in linkedDocuments" :key="doc.id">

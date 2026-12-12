@@ -5,19 +5,25 @@ export type PersonaCardLinkDoc = {
   personaId?: string | null;
 };
 
-export function normalizeDocumentList(payload: unknown): PersonaCardLinkDoc[] {
-  if (Array.isArray(payload)) {
-    return payload as PersonaCardLinkDoc[];
-  }
+export function normalizeDocumentList(payload: unknown): PersonaCardLinkDoc[] | null {
+  const items =
+    payload && typeof payload === 'object' && 'data' in payload ? payload.data : payload;
   if (
-    payload &&
-    typeof payload === 'object' &&
-    'data' in payload &&
-    Array.isArray((payload as { data?: unknown }).data)
+    !Array.isArray(items) ||
+    !items.every(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        item.id.trim() &&
+        typeof item.title === 'string' &&
+        (item.docType === undefined || typeof item.docType === 'string') &&
+        (item.personaId == null || typeof item.personaId === 'string')
+    )
   ) {
-    return (payload as { data: PersonaCardLinkDoc[] }).data;
+    return null;
   }
-  return [];
+  return items;
 }
 
 export function buildLinkedPersonaCardMap(
