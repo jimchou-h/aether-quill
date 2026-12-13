@@ -271,7 +271,7 @@ AQ-425 完成本地验收，等待共享交付。
 
 - 按批准使用固定合成语料与 DeepSeek Flash 非思考模式执行四次请求。首文本 332–798 ms，整体 1,012–7,934 ms，共 3,561 输入和 1,973 输出 Token。四次流都收到完成回执。
 - 大纲和正文保留主要拍点、人物左腕状态和灯号。已记录大纲推断林舟整夜攥钥匙及正文补写钥匙返还。正常审稿样本无发现，冲突样本的第 5 段引文可逐字定位。
-- 已产出可执行生成器和 [抽样报告](../../../docs/rag-evaluation/harden-writing-platform-live.md)。#38 离线基线独立保留，#46 真实长章回归和盲评仍待完整验证。报告记录模板来源、固定样本、实际服务用量和未覆盖范围。没有运行生产工作区或变更默认模型。
+- 已产出可执行生成器和 [抽样报告](../../../../docs/rag-evaluation/harden-writing-platform-live.md)。#38 离线基线独立保留，#46 真实长章回归和盲评仍待完整验证。报告记录模板来源、固定样本、实际服务用量和未覆盖范围。没有运行生产工作区或变更默认模型。
 
 AQ-426 完成批准范围内的测量与交付记录，等待共享交付。
 
@@ -361,7 +361,7 @@ AQ-433 完成本地验收。AQ-407 至 AQ-433 的开发与本地验收记录齐�
 
 ## 2026-12-13 · 两轮整体验收
 
-作者指示「先验收吧，后续有问题再单独开 change 处理」。对候选 9de2345 完成两轮独立验收和相关复验，共核对 27 项任务。本次结论见 [逐项验收记录](acceptance.md)。默认开发启动及插章后的逐段会话归属各有复现。两项 PostgreSQL 原夹具失败有临时真实文档服务对照。分别登记 [AQ-434](../fix-local-api-workspace-startup/proposal.md)、[AQ-435](../repair-postgres-acceptance-fixtures/proposal.md) 和 [AQ-436](../keep-segment-review-on-chapter-moves/proposal.md)。候选源码保持固定，共享发布与最终签收待复验。
+作者指示「先验收吧，后续有问题再单独开 change 处理」。对候选 9de2345 完成两轮独立验收和相关复验，共核对 27 项任务。本次结论见 [逐项验收记录](acceptance.md)。默认开发启动及插章后的逐段会话归属各有复现。两项 PostgreSQL 原夹具失败有临时真实文档服务对照。分别登记 [AQ-434](../2026-12-13-fix-local-api-workspace-startup/proposal.md)、[AQ-435](../2026-12-13-repair-postgres-acceptance-fixtures/proposal.md) 和 [AQ-436](../2026-12-13-keep-segment-review-on-chapter-moves/proposal.md)。候选源码保持固定，共享发布与最终签收待复验。
 
 ## 2026-12-13 · PostgreSQL 验收夹具复验
 
@@ -370,3 +370,11 @@ AQ-435 更新章节提交和项目设置两套 HTTP 测试的 PostgreSQL 文档�
 ## 2026-12-13 · 三项修复复验
 
 作者确认按 AQ-434、AQ-435、AQ-436 分别处理，在隔离候选复验并重跑发布冒烟。本地发布冒烟已通过，候选与证据登记在 [修复复验记录](acceptance.md#2026-12-13--三项修复复验)。共享构建和最终签收仍待记录。
+
+## 2026-12-13 · 共享 CI 最终复验
+
+作者授权为当前候选开公开草稿 PR 并跑完 CI。[PR #102](https://github.com/jimchou-h/aether-quill/pull/102) 的文件树与本地验收候选一致，两个 GitHub 工作流均通过。标准发布冒烟从零构建通过，旧事件卡迁移在隔离 PostgreSQL 补跑通过。已汇总[整包技术验收](acceptance.md#2026-12-13--共享-ci-最终复验)。
+
+## 2026-12-13 · 签收与归档
+
+作者确认整包验收通过，授权归档、合并并删除此次 PR 的开发分支。签收对象与增量规格版本已登记在 [作者签收](acceptance.md#2026-12-13--作者签收)。27 项任务全部对账，公开工单 [#101](https://github.com/jimchou-h/aether-quill/issues/101) 绑定 PR #102，在合并时关闭。
