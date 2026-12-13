@@ -467,10 +467,16 @@ export class ProjectsController {
   async getSegmentReview(
     @Param('id') id: string,
     @Param('chapterNo') chapterNo: string,
-    @Request() req: AuthenticatedRequest
+    @Request() req: AuthenticatedRequest,
+    @Query('expectedChapterId') expectedChapterId?: string
   ) {
     if (!req.user?.userId) throw new BadRequestException('缺少作者身份');
-    return this.projectsService.getSegmentReview(id, Number(chapterNo), req.user.userId);
+    return this.projectsService.getSegmentReview(
+      id,
+      Number(chapterNo),
+      req.user.userId,
+      expectedChapterId
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -494,7 +500,8 @@ export class ProjectsController {
       selectedEventIds?: string[];
     },
     @Request() req: AuthenticatedRequest,
-    callbacks?: SegmentReviewCallbacks
+    callbacks?: SegmentReviewCallbacks,
+    @Query('expectedChapterId') expectedChapterId?: string
   ) {
     const userId = req.user?.userId;
     if (!userId) throw new BadRequestException('缺少作者身份');
@@ -505,7 +512,8 @@ export class ProjectsController {
         id,
         Number(chapterNo),
         data.startRequestId,
-        userId
+        userId,
+        expectedChapterId
       );
     }
     if (
@@ -522,7 +530,16 @@ export class ProjectsController {
         data.appearingCharacters,
         data.selectedEventIds,
         data.clientRequestId,
-        callbacks
+        callbacks,
+        expectedChapterId
+      );
+    }
+    if (expectedChapterId !== undefined) {
+      await this.projectsService.assertSegmentReviewChapterIdentity(
+        id,
+        Number(chapterNo),
+        userId,
+        expectedChapterId
       );
     }
     if (data.action === 'rewrite' && data.sessionId && Number.isInteger(data.expectedIndex)) {
@@ -598,23 +615,31 @@ export class ProjectsController {
     @Param('chapterNo') chapterNo: string,
     @Body() data: Parameters<ProjectsController['segmentReview']>[2],
     @Request() req: AuthenticatedRequest,
-    @Res() res: ExpressResponse
+    @Res() res: ExpressResponse,
+    @Query('expectedChapterId') expectedChapterId?: string
   ) {
     const sse = createSseStreamContext(req, res);
     try {
       if (!['start', 'continue', 'rewrite'].includes(data.action ?? ''))
         throw new BadRequestException('无效的流式逐段改写请求');
-      const result = await this.segmentReview(id, chapterNo, data, req, {
-        onSegmentStart: (info) => {
-          sse.writeEvent({ event: 'segment_start', ...info });
+      const result = await this.segmentReview(
+        id,
+        chapterNo,
+        data,
+        req,
+        {
+          onSegmentStart: (info) => {
+            sse.writeEvent({ event: 'segment_start', ...info });
+          },
+          onContent: (chunk) => {
+            sse.writeEvent({ event: 'content', data: chunk });
+          },
+          onStage: (stage) => {
+            sse.writeEvent({ event: 'stage', stage });
+          },
         },
-        onContent: (chunk) => {
-          sse.writeEvent({ event: 'content', data: chunk });
-        },
-        onStage: (stage) => {
-          sse.writeEvent({ event: 'stage', stage });
-        },
-      });
+        expectedChapterId
+      );
       if ('status' in result && (result.status === 'generating' || result.status === 'failed'))
         throw new BadRequestException('会话尚未生成完成，请重新读取状态');
       sse.writeEvent({ event: 'end', data: result });

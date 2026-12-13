@@ -5,6 +5,7 @@ import axios from 'axios';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { identifyChapter } from './chapter-directory';
 import { FileReviewSessionRepository } from './chapter-review-session.repository';
 import { ChapterSegmentReview } from './chapter-segment-review';
 import { ProjectsService } from './projects.service';
@@ -653,7 +654,13 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       join(dir, 'review.json')
     );
     const interrupted = await repo.save(
-      { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' },
+      {
+        id: first.id,
+        projectId: 'p',
+        chapterNo: 1,
+        chapterId: identifyChapter('p', { chapterNo: 1 }),
+        userId: 'u',
+      },
       first.revision,
       { status: 'generating' }
     );
@@ -668,7 +675,13 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       restarted.retrySegmentReview('p', 1, first.id, interrupted.revision, 'u', 'retry-key')
     );
     const failed = await repo.save(
-      { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' },
+      {
+        id: first.id,
+        projectId: 'p',
+        chapterNo: 1,
+        chapterId: identifyChapter('p', { chapterNo: 1 }),
+        userId: 'u',
+      },
       interrupted.revision,
       { status: 'failed' }
     );
@@ -744,6 +757,8 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
         create: durable.create.bind(durable),
         get: durable.get.bind(durable),
         findLatest: durable.findLatest.bind(durable),
+        findIdentityCandidates: durable.findIdentityCandidates.bind(durable),
+        bind: durable.bind.bind(durable),
         save: async (...args: Parameters<typeof durable.save>) => {
           if (args[2].status === 'applied' && failApplied) {
             failApplied = false;
@@ -796,7 +811,13 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
       '作者编辑稿'
     );
     assert.equal(replay.status, 'applied');
-    const key = { id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' };
+    const key = {
+      id: first.id,
+      projectId: 'p',
+      chapterNo: 1,
+      chapterId: identifyChapter('p', { chapterNo: 1 }),
+      userId: 'u',
+    };
     const stored = await durable.get(key);
     assert.ok(stored);
     await durable.save(key, stored.revision, {
@@ -821,7 +842,7 @@ test('文件会话跨服务重启恢复并从确认段继续，不重新梳理',
   }
 });
 
-test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确认段', async () => {
+test('生成过程中移动章节后可从新章号取消，旧位置和迟到结果不能覆盖草稿', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'aq-segment-cancel-'));
   let started!: () => void;
   let release!: () => void;
@@ -833,26 +854,20 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
   });
   let calls = 0;
   const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  const original = {
+    chapterId: 'original-chapter',
+    chapterNo: 1,
+    title: '同名章',
+    content: '第一段。\n\n第二段。',
+    updatedAt: new Date('2026-01-01'),
+  };
+  const chapters = [original];
   Object.assign(service, {
     reviewRepository: new FileReviewSessionRepository(join(dir, 'review.json')),
     checkAccess: () => undefined,
     getProjectOrThrow: () => ({}),
     ensureProjectState: () => undefined,
-    knowledgeStore: new Map([
-      [
-        'p',
-        {
-          chapters: [
-            {
-              chapterNo: 1,
-              title: '章',
-              content: '第一段。\n\n第二段。',
-              updatedAt: new Date('2026-01-01'),
-            },
-          ],
-        },
-      ],
-    ]),
+    knowledgeStore: new Map([['p', { chapters }]]),
     settingsStore: new Map([['p', {}]]),
     personasStore: new Map([['p', []]]),
     syncProjectContextToOrchestrator: async () => undefined,
@@ -897,9 +912,22 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
       'continue'
     );
     await called;
+    original.chapterNo = 2;
+    chapters.push({ ...original, chapterNo: 1, chapterId: 'replacement-chapter' });
+    assert.equal(await service.getSegmentReview('p', 1, 'u'), null);
+    await assert.rejects(
+      service.getSegmentReview('p', 1, 'u', original.chapterId),
+      /章节目录已变更/
+    );
+    await assert.rejects(
+      service.cancelSegmentReview('p', 1, first.id, first.revision, 'u', 'stale-cancel')
+    );
+    const sameStart = await service.startSegmentReview('p', 2, '改善表达', 'u', [], [], 'start');
+    assert.ok('id' in sameStart);
+    assert.equal(sameStart.id, first.id);
     const cancelled = await service.cancelSegmentReview(
       'p',
-      1,
+      2,
       first.id,
       first.revision,
       'u',
@@ -908,7 +936,7 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
     assert.equal(cancelled.status, 'cancelled');
     const replay = await service.cancelSegmentReview(
       'p',
-      1,
+      2,
       first.id,
       first.revision,
       'u',
@@ -917,11 +945,12 @@ test('真实服务继续时用旧版本取消，迟到正文不能覆盖待确�
     assert.equal(replay.revision, cancelled.revision);
     release();
     await assert.rejects(pending);
-    const restored = await service.getSegmentReview('p', 1, 'u');
+    const restored = await service.getSegmentReview('p', 2, 'u');
     assert.equal(restored?.pending, '作者修改后的正文');
     assert.equal(restored?.status, 'cancelled');
     assert.equal(calls, 2);
   } finally {
+    release();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1158,6 +1187,8 @@ test('正式正文已落盘后人物同步失败，应用仍可按安全处理�
         create: repo.create.bind(repo),
         get: repo.get.bind(repo),
         findLatest: repo.findLatest.bind(repo),
+        findIdentityCandidates: repo.findIdentityCandidates.bind(repo),
+        bind: repo.bind.bind(repo),
         save: async (...args: Parameters<typeof repo.save>) => {
           if (args[2].status === 'applied' && failApplied) {
             failApplied = false;
@@ -1225,7 +1256,15 @@ test('正式正文已落盘后人物同步失败，应用仍可按安全处理�
       /章节写入失败/
     );
     assert.equal(
-      (await repo.get({ id: 's3', projectId: 'p', chapterNo: 1, userId: 'u' }))?.status,
+      (
+        await repo.get({
+          id: 's3',
+          projectId: 'p',
+          chapterNo: 1,
+          chapterId: identifyChapter('p', { chapterNo: 1 }),
+          userId: 'u',
+        })
+      )?.status,
       'waiting'
     );
   } finally {

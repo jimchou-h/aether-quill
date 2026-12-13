@@ -17,12 +17,14 @@ import { ResponseInterceptor } from '../../interceptors/response.interceptor';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { JwtStrategy } from '../auth/jwt.strategy';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
+import { segmentReviewStartKey } from './chapter-segment-review.repository';
 import { ProjectsController } from './projects.controller';
 import { ProjectsService } from './projects.service';
 
 const alpha = '1780000000001';
 const beta = '1780000000002';
 const owner = 'owner';
+const peerAuthor = 'peer-author';
 const date = '2026-06-01T00:00:00.000Z';
 const base = `/api/projects/${alpha}`;
 const knowledgePath = `${base}/knowledge`;
@@ -83,13 +85,13 @@ function editBasis(chapter: Chapter, stable = true) {
   };
 }
 
-async function startApi(prisma = {} as PrismaService) {
+async function startApi(prisma = {} as PrismaService, author = owner) {
   const projects = new ProjectsService(
     prisma,
     { findAll: () => [] } as never,
     { resolveProjectSystemPromptText: () => 'Synthetic fixture' } as never,
     { getEffectivePublishedTaskPromptsMap: () => ({}) } as never,
-    { hasUser: (id: string) => id === owner } as never
+    { hasUser: (id: string) => id === owner || id === author } as never
   );
   // tsx omits constructor metadata supplied by the production TypeScript compiler.
   Reflect.defineMetadata(
@@ -120,7 +122,7 @@ async function startApi(prisma = {} as PrismaService) {
       fetch(`${baseUrl}${path}`, {
         method,
         headers: {
-          Authorization: `Bearer ${jwt.sign({ sub: owner })}`,
+          Authorization: `Bearer ${jwt.sign({ sub: author })}`,
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -181,8 +183,8 @@ async function isolate(t: TestContext) {
   Object.assign(process.env, overrides);
   return {
     fixtureRoot,
-    async start(prisma?: PrismaService) {
-      const app = await startApi(prisma);
+    async start(prisma?: PrismaService, author?: string) {
+      const app = await startApi(prisma, author);
       apps.add(app);
       return app;
     },
@@ -290,7 +292,7 @@ async function postgresFixture(t: TestContext, chapterNos: number[]) {
     });
   }
   process.env.DATABASE_URL = connectionString;
-  return { ...fixture, db, start: () => fixture.start(db as PrismaService) };
+  return { ...fixture, db, start: (author?: string) => fixture.start(db as PrismaService, author) };
 }
 
 async function readKnowledge(api: TestApi, path = knowledgePath) {
@@ -725,5 +727,204 @@ test(
     );
     assert.deepEqual(await history(fresh, 2), winningHistory);
     assert.equal((await readVersion(fresh, 2, winningHistory[0]!.id)).content, sameContent);
+  }
+);
+
+function reviewPath(chapterNo: number, project = alpha, expectedChapterId?: string) {
+  const path = `/api/projects/${project}/knowledge/chapters/${chapterNo}/optimize/segment-review`;
+  return expectedChapterId
+    ? `${path}?expectedChapterId=${encodeURIComponent(expectedChapterId)}`
+    : path;
+}
+
+async function seedReview(
+  db: PrismaClient,
+  chapter: Chapter,
+  chapterId?: string,
+  startRequestId?: string
+) {
+  const id = startRequestId
+    ? segmentReviewStartKey(alpha, chapter.chapterNo, owner, startRequestId).id
+    : `fixture-review-${randomUUID()}`;
+  const requestHash = startRequestId
+    ? createHash('sha256')
+        .update(
+          JSON.stringify({
+            projectId: alpha,
+            normalizedChapterNo: chapter.chapterNo,
+            instruction: '合成指令',
+          })
+        )
+        .digest('hex')
+    : undefined;
+  return db.chapterReviewSession.create({
+    data: {
+      id,
+      projectId: alpha,
+      chapterNo: chapter.chapterNo,
+      chapterId,
+      userId: owner,
+      revision: 1,
+      status: 'waiting',
+      baseUpdatedAt: new Date(chapter.updatedAt),
+      baseContentHash: editBasis(chapter).contentHash,
+      operationId: 'synthetic-review',
+      snapshotJson: {},
+      checkpointJson: {
+        requestHash,
+        session: {
+          id,
+          pending: '合成待确认段',
+          confirmed: ['合成已确认段'],
+          segments: [sameContent, nextContent],
+          segmentTotal: 2,
+          changes: [],
+          stateKnown: false,
+          inheritedState: '',
+          timelineOptions: [],
+        },
+      },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  });
+}
+
+test(
+  'PostgreSQL restores an earlier ordinal-only segment draft to the original chapter after insertion',
+  { skip: !pgUrl },
+  async (t) => {
+    const fixture = await postgresFixture(t, [1, 2]);
+    await indexStub(t);
+    await fixture.db.chapter.updateMany({
+      where: { projectId: alpha, chapterNo: 1 },
+      data: { updatedAt: new Date('2026-06-02') },
+    });
+    const author = await fixture.start();
+    const peer = await fixture.start();
+    const before = await readKnowledge(author);
+    requireDirectory(before);
+    const original = before.chapters[1]!;
+    const startRequestId = 'original-ordinal-start';
+    const session = await seedReview(fixture.db, original, undefined, startRequestId);
+    const inserted = await peer.request<Chapter>('POST', chaptersPath + '/insert', {
+      chapterNo: 2,
+      title: '合成新插章节',
+      content: nextContent,
+      expectedDirectoryVersion: before.chapterDirectoryVersion,
+    });
+    assert.equal(inserted.status, 201, inserted.msg);
+    const after = await readKnowledge(author);
+    const moved = after.chapters.find((chapter) => chapter.chapterId === original.chapterId);
+    assert.equal(moved?.chapterNo, 3);
+    assert.equal(moved.content, original.content);
+    type Review = { id: string; revision: number; confirmed: string[]; pending: string };
+    const insertedRead = await author.request<Review>('GET', reviewPath(2));
+    const startAgain = await author.request<Review>(
+      'POST',
+      reviewPath(3, alpha, original.chapterId),
+      {
+        action: 'start',
+        clientRequestId: startRequestId,
+        instruction: '合成指令',
+      }
+    );
+    assert.equal(startAgain.status, 201, startAgain.msg);
+    assert.equal(startAgain.data?.id, session.id);
+    const movedRead = await author.request<Review>('GET', reviewPath(3));
+    assert.equal(movedRead.status, 200);
+    assert.equal(insertedRead.status, 200);
+    assert.equal(insertedRead.data, null);
+    assert.equal(movedRead.data?.id, session.id);
+    assert.equal(movedRead.data?.revision, session.revision);
+    assert.equal(movedRead.data?.pending, '合成待确认段');
+    assert.deepEqual(movedRead.data?.confirmed, ['合成已确认段']);
+    assert.equal(
+      (await fixture.db.chapterReviewSession.findUnique({ where: { id: session.id } }))?.chapterId,
+      original.chapterId
+    );
+    assert.equal(
+      (await author.request('GET', reviewPath(2, alpha, original.chapterId))).status,
+      409
+    );
+    const rejected = await author.request('POST', reviewPath(2), {
+      action: 'cancel',
+      sessionId: session.id,
+      revision: 1,
+      clientRequestId: 'wrong-chapter',
+    });
+    assert.equal(rejected.status, 409);
+    assert.equal(
+      (await fixture.db.chapterReviewSession.findUnique({ where: { id: session.id } }))?.status,
+      'waiting'
+    );
+  }
+);
+
+test(
+  'PostgreSQL renumbering preserves a stable review independently for each project and author',
+  { skip: !pgUrl },
+  async (t) => {
+    const fixture = await postgresFixture(t, [1, 3]);
+    await fixture.db.user.create({
+      data: {
+        id: peerAuthor,
+        name: peerAuthor,
+        email: 'peer@aq436.test',
+        password: '',
+        createdAt: date,
+        updatedAt: date,
+      },
+    });
+    await fixture.db.projectMember.create({
+      data: { projectId: alpha, userId: peerAuthor, role: 'editor', createdAt: date },
+    });
+    const author = await fixture.start();
+    const peer = await fixture.start(peerAuthor);
+    const before = await readKnowledge(author);
+    const original = before.chapters[1]!;
+    assert.ok(original.chapterId);
+    const review = await seedReview(fixture.db, original, original.chapterId);
+    const renumber = await peer.request('POST', `${chaptersPath}/renumber`, {
+      expectedDirectoryVersion: before.chapterDirectoryVersion,
+    });
+    assert.equal(renumber.status, 201, renumber.msg);
+    assert.equal(
+      (await author.request<{ id: string }>('GET', reviewPath(2, alpha, original.chapterId))).data
+        ?.id,
+      review.id
+    );
+    assert.equal((await peer.request('GET', reviewPath(2))).data, null);
+    assert.equal((await author.request('GET', reviewPath(1, beta))).data, null);
+    assert.equal((await author.request('GET', reviewPath(1))).data, null);
+  }
+);
+
+test(
+  'PostgreSQL leaves ambiguous ordinal-only drafts intact when chapter contents and timestamps match',
+  { skip: !pgUrl },
+  async (t) => {
+    const fixture = await postgresFixture(t, [1, 2]);
+    const author = await fixture.start();
+    const snapshot = await readKnowledge(author);
+    const draft = await seedReview(fixture.db, snapshot.chapters[1]!);
+    for (const chapterNo of [1, 2]) {
+      const restore = await author.request('GET', reviewPath(chapterNo));
+      assert.equal(restore.status, 409);
+      assert.match(restore.msg, /旧逐段草稿已保留/);
+      assert.equal(restore.data, null);
+    }
+    const apply = await author.request('POST', reviewPath(2), {
+      action: 'apply',
+      sessionId: draft.id,
+      revision: 1,
+      clientRequestId: 'ambiguous',
+    });
+    assert.equal(apply.status, 409);
+    assert.deepEqual(
+      await fixture.db.chapterReviewSession.findUnique({ where: { id: draft.id } }),
+      draft
+    );
+    assert.deepEqual(await readKnowledge(author), snapshot);
   }
 );

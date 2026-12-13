@@ -25,7 +25,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { captureChapterHistory } from './chapter-history.util';
 import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
-import { REVIEW_CANCELLED_BEFORE_START } from './chapter-review-session.repository';
+import {
+  REVIEW_CANCELLED_BEFORE_START,
+  type ReviewKey,
+  type ReviewScope,
+} from './chapter-review-session.repository';
 import {
   createSegmentReviewRepository,
   segmentReviewStartKey,
@@ -936,17 +940,147 @@ export class ProjectsService implements OnModuleInit {
     return (this.reviewRepository ??= createSegmentReviewRepository(this.prisma));
   }
 
+  async assertSegmentReviewChapterIdentity(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    expectedChapterId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+  }
+
+  private async readSegmentReviewChapter(
+    projectId: string,
+    chapterNo: number,
+    expectedChapterId?: string
+  ) {
+    const chapter = await this.readCommittedChapterByNumber(
+      projectId,
+      this.normalizeChapterNo(chapterNo)
+    );
+    if (
+      expectedChapterId !== undefined &&
+      (!chapter || identifyChapter(projectId, chapter) !== expectedChapterId)
+    )
+      throw new ConflictException('章节目录已变更，请刷新后重新打开原章节');
+    return chapter;
+  }
+
+  private async findSegmentReview(
+    projectId: string,
+    chapter: ChapterRecord,
+    userId: string,
+    id?: string
+  ) {
+    const chapterId = identifyChapter(projectId, chapter);
+    const scope: ReviewScope = { projectId, chapterNo: chapter.chapterNo, chapterId, userId };
+    const repository = this.getReviewRepository();
+    const findBound = () => (id ? repository.get({ ...scope, id }) : repository.findLatest(scope));
+    const bound = await findBound();
+    if (bound) return bound;
+    const legacy = await repository.findIdentityCandidates(
+      scope,
+      chapter.updatedAt.toISOString(),
+      id
+    );
+    if (!legacy.length) return null;
+
+    // Dates narrow the committed read. The original hash and uniqueness establish identity.
+    const dates = [...new Set(legacy.map((entry) => entry.baseUpdatedAt))];
+    const chapters = usePostgresPersistence()
+      ? await this.prisma.chapter.findMany({
+          where: { projectId, updatedAt: { in: dates.map((date) => new Date(date)) } },
+          select: { id: true, content: true, updatedAt: true },
+        })
+      : (this.knowledgeStore.get(projectId)?.chapters ?? [])
+          .filter((entry) => dates.includes(entry.updatedAt.toISOString()))
+          .map((entry) => ({ ...entry, id: identifyChapter(projectId, entry) }));
+    const versions = chapters.map((entry) => ({
+      id: entry.id,
+      updatedAt: entry.updatedAt.toISOString(),
+      hash: hashChapterContent(entry.content),
+    }));
+    let unresolved = false;
+    for (const original of legacy) {
+      const matches = versions.filter(
+        (version) =>
+          version.updatedAt === original.baseUpdatedAt && version.hash === original.baseContentHash
+      );
+      if (matches.length === 1 && matches[0]?.id === chapterId) {
+        const binding = await repository.bind(original, original.revision, chapterId);
+        return binding ?? (await findBound());
+      }
+      if (
+        matches.length !== 1 &&
+        (original.chapterNo === chapter.chapterNo ||
+          matches.some((match) => match.id === chapterId))
+      )
+        unresolved = true;
+    }
+    if (unresolved) throw new ConflictException('旧逐段草稿已保留，暂时无法确认归属，请核对原章节');
+    return null;
+  }
+
+  private async segmentReviewActionKey(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    id: string
+  ): Promise<ReviewKey & { chapterId: string }> {
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo);
+    if (!chapter) throw new NotFoundException('章节不存在');
+    await this.findSegmentReview(projectId, chapter, userId, id);
+    return {
+      id,
+      projectId,
+      chapterNo: chapter.chapterNo,
+      chapterId: identifyChapter(projectId, chapter),
+      userId,
+    };
+  }
+
+  private async findLegacySegmentStart(
+    chapter: ChapterRecord,
+    scope: ReviewScope,
+    startRequestId: string
+  ) {
+    const repository = this.getReviewRepository();
+    const candidates = await repository.findIdentityCandidates(
+      scope,
+      chapter.updatedAt.toISOString(),
+      undefined,
+      true
+    );
+    const record = candidates.find(
+      (entry) =>
+        entry.id ===
+        segmentReviewStartKey(scope.projectId, entry.chapterNo, scope.userId, startRequestId).id
+    );
+    if (!record || record.chapterId || record.status === REVIEW_CANCELLED_BEFORE_START)
+      return record;
+    const bound = await this.findSegmentReview(scope.projectId, chapter, scope.userId, record.id);
+    if (!bound) throw new ConflictException('旧逐段请求的原章节已变更，请重新打开原章节');
+    return bound;
+  }
+
   private async generateSegmentReviewCheckpoint(
     record: SegmentReviewRecord,
     generate: (signal: AbortSignal) => Promise<PersistedSegmentReviewCheckpoint>
   ) {
-    const { id, projectId, chapterNo, userId } = record;
+    const { id, projectId, chapterNo, chapterId, userId } = record;
     const controller = new AbortController();
     const controllers = (this.segmentReviewControllers ??= new Map());
     controllers.set(id, controller);
     try {
       // A cancel can commit after the generation claim but before this process registers its signal.
-      const current = await this.getReviewRepository().get({ id, projectId, chapterNo, userId });
+      const current = await this.getReviewRepository().get({
+        id,
+        projectId,
+        chapterNo,
+        chapterId,
+        userId,
+      });
       if (!current || current.revision !== record.revision || current.status !== 'generating')
         throw new ConflictException('会话已变更');
       controller.signal.throwIfAborted();
@@ -964,7 +1098,8 @@ export class ProjectsService implements OnModuleInit {
     appearingCharacters?: string[],
     selectedEventIds?: string[],
     clientRequestId?: string,
-    callbacks?: SegmentReviewCallbacks
+    callbacks?: SegmentReviewCallbacks,
+    expectedChapterId?: string
   ) {
     if (!clientRequestId)
       return this.startSegmentReviewInMemory(
@@ -978,10 +1113,50 @@ export class ProjectsService implements OnModuleInit {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.ensureProjectState(projectId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
-    const chapter = this.knowledgeStore
-      .get(projectId)
-      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
-    if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
+    const chapter = await this.readSegmentReviewChapter(
+      projectId,
+      normalizedChapterNo,
+      expectedChapterId
+    );
+    if (!chapter) throw new BadRequestException('章节正文为空或不存在');
+    const chapterId = identifyChapter(projectId, chapter);
+    const hashRequest = (identity: { chapterId: string } | { normalizedChapterNo: number }) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify({
+            projectId,
+            ...identity,
+            instruction,
+            appearingCharacters,
+            selectedEventIds,
+          })
+        )
+        .digest('hex');
+    let requestHash = hashRequest({ chapterId });
+    let key = segmentReviewStartKey(
+      projectId,
+      normalizedChapterNo,
+      userId,
+      clientRequestId,
+      chapterId
+    );
+    const repository = this.getReviewRepository();
+    let record = await repository.get(key);
+    if (!record) {
+      record = (await this.findLegacySegmentStart(chapter, key, clientRequestId)) ?? null;
+      if (record) {
+        key = record;
+        requestHash = hashRequest({ normalizedChapterNo: record.chapterNo });
+      }
+    }
+    if (record) {
+      if (record.status === REVIEW_CANCELLED_BEFORE_START) return toSegmentReviewView(record);
+      if (record.checkpoint.requestHash !== requestHash)
+        throw new ConflictException('操作标识已用于其他请求');
+      if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
+        return toSegmentReviewView(record);
+    }
+    if (!chapter.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
     const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
     const execution = resolveOptimizeDraftExecution({
       rewriteMode: 'direct',
@@ -993,27 +1168,6 @@ export class ProjectsService implements OnModuleInit {
         .length < 2
     )
       return { single: true as const };
-    const requestHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          projectId,
-          normalizedChapterNo,
-          instruction,
-          appearingCharacters,
-          selectedEventIds,
-        })
-      )
-      .digest('hex');
-    const key = segmentReviewStartKey(projectId, normalizedChapterNo, userId, clientRequestId);
-    const repository = this.getReviewRepository();
-    let record = await repository.get(key);
-    if (record) {
-      if (record.status === REVIEW_CANCELLED_BEFORE_START) return toSegmentReviewView(record);
-      if (record.checkpoint.requestHash !== requestHash)
-        throw new ConflictException('操作标识已用于其他请求');
-      if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
-        return toSegmentReviewView(record);
-    }
     const now = new Date().toISOString();
     try {
       if (!record) {
@@ -1052,7 +1206,8 @@ export class ProjectsService implements OnModuleInit {
             selectedEventIds,
             key.id,
             signal,
-            callbacks
+            callbacks,
+            chapter
           );
           if ('single' in view) throw new BadRequestException('章节分段已变化');
           const runtime = this.segmentReviews!.get(key.id)!;
@@ -1077,14 +1232,16 @@ export class ProjectsService implements OnModuleInit {
     selectedEventIds?: string[],
     sessionId?: string,
     signal?: AbortSignal,
-    callbacks?: SegmentReviewCallbacks
+    callbacks?: SegmentReviewCallbacks,
+    committedChapter?: ChapterRecord
   ): Promise<SegmentReviewView | { single: true }> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const chapter =
+      committedChapter ?? knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
     const request = assertOptimizeDraftRequest({ rewriteMode: 'direct', instruction });
     const settings = this.settingsStore.get(projectId)!;
@@ -1479,7 +1636,7 @@ export class ProjectsService implements OnModuleInit {
         stateUnknown
       );
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const fingerprint = createHash('sha256')
       .update(JSON.stringify({ action: 'continue', text, expectedIndex, changes, stateUnknown }))
       .digest('hex');
@@ -1519,13 +1676,16 @@ export class ProjectsService implements OnModuleInit {
     return toSegmentReviewView(result);
   }
 
-  async getSegmentReview(projectId: string, chapterNo: number, userId: string) {
+  async getSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    expectedChapterId?: string
+  ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const record = await this.getReviewRepository().findLatest({
-      projectId,
-      chapterNo: this.normalizeChapterNo(chapterNo),
-      userId,
-    });
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+    if (!chapter) return null;
+    const record = await this.findSegmentReview(projectId, chapter, userId);
     if (record?.checkpoint.snapshot) {
       const snapshot = record.checkpoint.snapshot;
       (this.authorOperations ??= new Map()).set(
@@ -1540,17 +1700,25 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     startRequestId: string,
-    userId: string
+    userId: string,
+    expectedChapterId?: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = segmentReviewStartKey(
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+    if (!chapter) throw new NotFoundException('章节不存在');
+    let key = segmentReviewStartKey(
       projectId,
       this.normalizeChapterNo(chapterNo),
       userId,
-      startRequestId
+      startRequestId,
+      identifyChapter(projectId, chapter)
     );
     const repository = this.getReviewRepository();
     let record = await repository.get(key);
+    if (!record) {
+      record = (await this.findLegacySegmentStart(chapter, key, startRequestId)) ?? null;
+      if (record) key = record;
+    }
     if (!record) {
       const now = new Date().toISOString();
       try {
@@ -1607,7 +1775,7 @@ export class ProjectsService implements OnModuleInit {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const result = await cancelReviewAttempt(
       this.getReviewRepository(),
-      { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId },
+      await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId),
       revision,
       clientRequestId
     );
@@ -1624,7 +1792,7 @@ export class ProjectsService implements OnModuleInit {
     clientRequestId: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const repository = this.getReviewRepository();
     const record = await repository.get(key);
     if (
@@ -1660,7 +1828,7 @@ export class ProjectsService implements OnModuleInit {
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
-    const key = { id: sessionId, projectId, chapterNo: normalizedChapterNo, userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const repository = this.getReviewRepository();
     const record = await repository.get(key);
     if (!record) throw new NotFoundException('未找到逐段改写');
@@ -1674,9 +1842,8 @@ export class ProjectsService implements OnModuleInit {
     const applyFingerprint = createHash('sha256')
       .update(JSON.stringify({ action: 'apply', text: target }))
       .digest('hex');
-    let chapter = this.knowledgeStore
-      .get(projectId)
-      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const readOriginalChapter = () => this.readChapterById(projectId, key.chapterId);
+    let chapter = await readOriginalChapter();
     if (!chapter) throw new NotFoundException('章节不存在');
     const sameAttempt =
       record.checkpoint.attemptId === clientRequestId &&
@@ -1698,7 +1865,7 @@ export class ProjectsService implements OnModuleInit {
     if (record.status === 'generating' && sameAttempt && record.checkpoint.applyPrepared) {
       const durable = await this.segmentApplyDurableChapter(
         projectId,
-        normalizedChapterNo,
+        key.chapterId,
         record.checkpoint.applyPrepared
       );
       if (durable) {
@@ -1745,6 +1912,7 @@ export class ProjectsService implements OnModuleInit {
           draftText: target,
           expectedChapterUpdatedAt: record.baseUpdatedAt,
           preserveSummary: true,
+          expectedChapterId: key.chapterId,
         },
         userId,
         {
@@ -1762,9 +1930,7 @@ export class ProjectsService implements OnModuleInit {
           },
         }
       );
-      chapter = this.knowledgeStore
-        .get(projectId)!
-        .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+      chapter = (await readOriginalChapter()) ?? chapter;
     } catch (error) {
       let durable: { content: string; updatedAt: Date } | null = null;
       if (!committed && preparedApply) {
@@ -1775,13 +1941,9 @@ export class ProjectsService implements OnModuleInit {
           await repository.save(key, claimRevision, { status: 'waiting' });
           throw error;
         }
-        durable = await this.segmentApplyDurableChapter(
-          projectId,
-          normalizedChapterNo,
-          preparedApply
-        );
+        durable = await this.segmentApplyDurableChapter(projectId, key.chapterId, preparedApply);
         if (!durable) {
-          const original = await this.segmentApplyDurableChapter(projectId, normalizedChapterNo, {
+          const original = await this.segmentApplyDurableChapter(projectId, key.chapterId, {
             contentHash: record.baseContentHash,
             updatedAt: record.baseUpdatedAt,
           });
@@ -1796,9 +1958,7 @@ export class ProjectsService implements OnModuleInit {
           checkpoint: { ...claimCheckpoint, postprocessWarning },
         });
         if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
-        chapter = this.knowledgeStore
-          .get(projectId)!
-          .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+        chapter = (await readOriginalChapter()) ?? chapter;
         return {
           ...toSegmentReviewView(applied),
           chapter: durable ? { ...chapter, ...durable } : chapter,
@@ -1815,12 +1975,12 @@ export class ProjectsService implements OnModuleInit {
 
   private async segmentApplyDurableChapter(
     projectId: string,
-    chapterNo: number,
+    chapterId: string,
     prepared: { contentHash: string; updatedAt: string }
   ): Promise<{ content: string; updatedAt: Date } | null> {
     if (usePostgresPersistence()) {
-      const chapter = await this.prisma.chapter.findUnique({
-        where: { projectId_chapterNo: { projectId, chapterNo } },
+      const chapter = await this.prisma.chapter.findFirst({
+        where: { projectId, id: chapterId },
         select: { content: true, updatedAt: true },
       });
       return chapter &&
@@ -1832,7 +1992,7 @@ export class ProjectsService implements OnModuleInit {
     try {
       const persisted = JSON.parse(readFileSync(this.storagePath, 'utf8')) as PersistedProjectState;
       const chapter = persisted.knowledge[projectId]?.chapters.find(
-        (item) => item.chapterNo === chapterNo
+        (item) => identifyChapter(projectId, item) === chapterId
       );
       return chapter &&
         chapter.updatedAt === prepared.updatedAt &&
@@ -1856,12 +2016,7 @@ export class ProjectsService implements OnModuleInit {
   ): Promise<SegmentReviewView> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     if (revision !== undefined && clientRequestId) {
-      const key = {
-        id: sessionId,
-        projectId,
-        chapterNo: this.normalizeChapterNo(chapterNo),
-        userId,
-      };
+      const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
       const fingerprint = createHash('sha256')
         .update(JSON.stringify({ action: 'rewrite', expectedIndex }))
         .digest('hex');
@@ -8211,6 +8366,7 @@ export class ProjectsService implements OnModuleInit {
       expectedChapterUpdatedAt?: string;
       planId?: string;
       preserveSummary?: boolean;
+      expectedChapterId?: string;
     },
     userId?: string,
     segmentApplyHooks?: {
@@ -8226,11 +8382,18 @@ export class ProjectsService implements OnModuleInit {
 
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const storedChapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const storedChapter = payload.expectedChapterId
+      ? await this.readChapterById(projectId, payload.expectedChapterId)
+      : knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!storedChapter) {
       throw new NotFoundException(`未找到第${normalizedChapterNo}章`);
     }
-    const basis = formalChapterBasis(storedChapter, true);
+    const basis = formalChapterBasis(
+      payload.expectedChapterId
+        ? { ...storedChapter, chapterId: payload.expectedChapterId }
+        : storedChapter,
+      true
+    );
     const baseUpdatedAt = new Date(storedChapter.updatedAt);
 
     const draftText = typeof payload.draftText === 'string' ? payload.draftText.trim() : '';

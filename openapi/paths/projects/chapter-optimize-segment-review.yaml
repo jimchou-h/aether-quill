@@ -7,6 +7,10 @@ parameters:
     in: path
     required: true
     schema: { type: integer, minimum: 1 }
+  - name: expectedChapterId
+    in: query
+    description: Stable chapter identity currently shown to the author.
+    schema: { type: string, minLength: 1 }
 get:
   operationId: restoreSegmentReview
   tags: [Projects]
@@ -36,6 +40,11 @@ get:
           schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
     '404':
       description: Authorized project, chapter or session not found.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
+    '409':
+      description: The chapter moved or an older draft requires the author to verify its original chapter.
       content:
         application/json:
           schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }

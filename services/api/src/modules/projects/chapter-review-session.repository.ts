@@ -5,7 +5,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { usePostgresPersistence } from '../../persistence/use-postgres';
 
-export type ReviewScope = { projectId: string; chapterNo: number; userId: string };
+export type ReviewScope = {
+  projectId: string;
+  chapterNo: number;
+  chapterId?: string;
+  userId: string;
+};
 export type ReviewKey = ReviewScope & { id: string };
 export const REVIEW_CANCELLED_BEFORE_START = 'cancelled-before-start';
 export type ReviewSessionRecord<S, C> = ReviewKey & {
@@ -26,6 +31,17 @@ export interface ReviewSessionRepository<S, C> {
   create(record: ReviewSessionRecord<S, C>): Promise<ReviewSessionRecord<S, C>>;
   get(key: ReviewKey): Promise<ReviewSessionRecord<S, C> | null>;
   findLatest(scope: ReviewScope): Promise<ReviewSessionRecord<S, C> | null>;
+  findIdentityCandidates(
+    scope: ReviewScope,
+    baseUpdatedAt: string,
+    id?: string,
+    includeBound?: boolean
+  ): Promise<ReviewSessionRecord<S, C>[]>;
+  bind(
+    key: ReviewKey,
+    revision: number,
+    chapterId: string
+  ): Promise<ReviewSessionRecord<S, C> | null>;
   save(
     key: ReviewKey,
     expectedRevision: number,
@@ -49,9 +65,17 @@ function serial<T>(file: string, task: () => Promise<T>): Promise<T> {
 function matches(record: ReviewKey, scope: ReviewScope) {
   return (
     record.projectId === scope.projectId &&
-    record.chapterNo === scope.chapterNo &&
-    record.userId === scope.userId
+    record.userId === scope.userId &&
+    (scope.chapterId
+      ? record.chapterId === scope.chapterId
+      : !record.chapterId && record.chapterNo === scope.chapterNo)
   );
+}
+function latestFirst(
+  left: ReviewSessionRecord<unknown, unknown>,
+  right: ReviewSessionRecord<unknown, unknown>
+) {
+  return right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id);
 }
 export class FileReviewSessionRepository<S, C> implements ReviewSessionRepository<S, C> {
   private readonly file: string;
@@ -115,9 +139,45 @@ export class FileReviewSessionRepository<S, C> implements ReviewSessionRepositor
       async () =>
         (await this.read())
           .filter((r) => r.status !== REVIEW_CANCELLED_BEFORE_START && matches(r, scope))
-          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))[0] ??
-        null
+          .sort(latestFirst)[0] ?? null
     );
+  }
+  findIdentityCandidates(
+    scope: ReviewScope,
+    baseUpdatedAt: string,
+    id?: string,
+    includeBound = false
+  ) {
+    return serial(this.file, async () =>
+      (await this.read())
+        .filter(
+          (record) =>
+            record.projectId === scope.projectId &&
+            record.userId === scope.userId &&
+            (id === undefined || record.id === id) &&
+            (record.chapterId
+              ? includeBound && record.chapterId === scope.chapterId
+              : (record.chapterNo === scope.chapterNo || record.baseUpdatedAt === baseUpdatedAt) &&
+                (includeBound || record.status !== REVIEW_CANCELLED_BEFORE_START))
+        )
+        .sort(latestFirst)
+    );
+  }
+  bind(key: ReviewKey, revision: number, chapterId: string) {
+    return serial(this.file, async () => {
+      const records = await this.read();
+      const record = records.find(
+        (entry) =>
+          entry.id === key.id &&
+          !entry.chapterId &&
+          matches(entry, key) &&
+          entry.revision === revision
+      );
+      if (!record) return null;
+      record.chapterId = chapterId;
+      await this.write(records);
+      return structuredClone(record);
+    });
   }
   save(
     key: ReviewKey,
@@ -147,6 +207,7 @@ type Row = {
   id: string;
   projectId: string;
   chapterNo: number;
+  chapterId: string | null;
   userId: string;
   revision: number;
   status: string;
@@ -163,6 +224,7 @@ function fromRow<S, C>(row: Row): ReviewSessionRecord<S, C> {
     id: row.id,
     projectId: row.projectId,
     chapterNo: row.chapterNo,
+    ...(row.chapterId ? { chapterId: row.chapterId } : {}),
     userId: row.userId,
     revision: row.revision,
     status: row.status,
@@ -175,6 +237,15 @@ function fromRow<S, C>(row: Row): ReviewSessionRecord<S, C> {
     updatedAt: row.updatedAt.toISOString(),
   };
 }
+function pgScope(scope: ReviewScope): Prisma.ChapterReviewSessionWhereInput {
+  return {
+    projectId: scope.projectId,
+    userId: scope.userId,
+    ...(scope.chapterId
+      ? { chapterId: scope.chapterId }
+      : { chapterId: null, chapterNo: scope.chapterNo }),
+  };
+}
 export class PgReviewSessionRepository<S, C> implements ReviewSessionRepository<S, C> {
   constructor(private readonly prisma: PrismaClient) {}
   async create(record: ReviewSessionRecord<S, C>) {
@@ -183,6 +254,7 @@ export class PgReviewSessionRepository<S, C> implements ReviewSessionRepository<
         id: record.id,
         projectId: record.projectId,
         chapterNo: record.chapterNo,
+        chapterId: record.chapterId,
         userId: record.userId,
         revision: record.revision,
         status: record.status,
@@ -198,20 +270,57 @@ export class PgReviewSessionRepository<S, C> implements ReviewSessionRepository<
     return fromRow<S, C>(row);
   }
   async get(key: ReviewKey) {
-    const row = await this.prisma.chapterReviewSession.findFirst({ where: key });
+    const row = await this.prisma.chapterReviewSession.findFirst({
+      where: { ...pgScope(key), id: key.id },
+    });
     return row ? fromRow<S, C>(row) : null;
   }
   async findLatest(scope: ReviewScope) {
     const row = await this.prisma.chapterReviewSession.findFirst({
-      where: { ...scope, status: { not: REVIEW_CANCELLED_BEFORE_START } },
+      where: { ...pgScope(scope), status: { not: REVIEW_CANCELLED_BEFORE_START } },
       orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     });
     return row ? fromRow<S, C>(row) : null;
   }
-  async save(key: ReviewKey, expectedRevision: number, patch: ReviewSessionPatch<S, C>) {
+  async findIdentityCandidates(
+    scope: ReviewScope,
+    baseUpdatedAt: string,
+    id?: string,
+    includeBound = false
+  ) {
+    const unbound: Prisma.ChapterReviewSessionWhereInput = {
+      chapterId: null,
+      OR: [{ chapterNo: scope.chapterNo }, { baseUpdatedAt: new Date(baseUpdatedAt) }],
+      ...(!includeBound ? { status: { not: REVIEW_CANCELLED_BEFORE_START } } : {}),
+    };
+    const rows = await this.prisma.chapterReviewSession.findMany({
+      where: {
+        id,
+        projectId: scope.projectId,
+        userId: scope.userId,
+        ...(includeBound ? { OR: [unbound, { chapterId: scope.chapterId }] } : unbound),
+      },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    });
+    return rows.map((row) => fromRow<S, C>(row));
+  }
+  async bind(key: ReviewKey, revision: number, chapterId: string) {
     return this.prisma.$transaction(async (tx) => {
       const result = await tx.chapterReviewSession.updateMany({
-        where: { ...key, revision: expectedRevision },
+        where: { ...pgScope(key), id: key.id, chapterId: null, revision },
+        data: { chapterId },
+      });
+      if (result.count !== 1) return null;
+      return fromRow<S, C>(
+        await tx.chapterReviewSession.findUniqueOrThrow({ where: { id: key.id } })
+      );
+    });
+  }
+  async save(key: ReviewKey, expectedRevision: number, patch: ReviewSessionPatch<S, C>) {
+    return this.prisma.$transaction(async (tx) => {
+      const where = { ...pgScope(key), id: key.id };
+      const result = await tx.chapterReviewSession.updateMany({
+        where: { ...where, revision: expectedRevision },
         data: {
           ...(patch.status !== undefined ? { status: patch.status } : {}),
           ...(patch.snapshot !== undefined
@@ -225,7 +334,7 @@ export class PgReviewSessionRepository<S, C> implements ReviewSessionRepository<
         },
       });
       if (result.count !== 1) return null;
-      const row = await tx.chapterReviewSession.findFirstOrThrow({ where: key });
+      const row = await tx.chapterReviewSession.findFirstOrThrow({ where });
       return fromRow<S, C>(row);
     });
   }

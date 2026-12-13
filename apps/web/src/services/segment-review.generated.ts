@@ -2,7 +2,10 @@
 export interface paths {
   '/api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review': {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Stable chapter identity currently shown to the author. */
+        expectedChapterId?: string;
+      };
       header?: never;
       path: {
         id: string;
@@ -26,7 +29,10 @@ export interface paths {
   };
   '/api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review/stream': {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Stable chapter identity currently shown to the author. */
+        expectedChapterId?: string;
+      };
       header?: never;
       path: {
         id: string;
@@ -271,7 +277,10 @@ export type $defs = Record<string, never>;
 export interface operations {
   restoreSegmentReview: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Stable chapter identity currently shown to the author. */
+        expectedChapterId?: string;
+      };
       header?: never;
       path: {
         id: string;
@@ -310,11 +319,23 @@ export interface operations {
           'application/json': components['schemas']['ErrorResponse'];
         };
       };
+      /** @description The chapter moved or an older draft requires the author to verify its original chapter. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorResponse'];
+        };
+      };
     };
   };
   actOnSegmentReview: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Stable chapter identity currently shown to the author. */
+        expectedChapterId?: string;
+      };
       header?: never;
       path: {
         id: string;
@@ -379,7 +400,10 @@ export interface operations {
   };
   streamSegmentReview: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Stable chapter identity currently shown to the author. */
+        expectedChapterId?: string;
+      };
       header?: never;
       path: {
         id: string;

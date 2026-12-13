@@ -117,10 +117,11 @@ export function segmentReviewStartKey(
   projectId: string,
   chapterNo: number,
   userId: string,
-  startRequestId: string
+  startRequestId: string,
+  chapterId?: string
 ): ReviewKey {
   const id = createHash('sha256')
-    .update(JSON.stringify([projectId, chapterNo, userId, startRequestId]))
+    .update(JSON.stringify([projectId, chapterId ?? chapterNo, userId, startRequestId]))
     .digest('hex');
-  return { id, projectId, chapterNo, userId };
+  return { id, projectId, chapterNo, userId, chapterId };
 }

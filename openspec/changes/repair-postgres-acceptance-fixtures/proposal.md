@@ -15,6 +15,8 @@
 
 ### Modified Capabilities
 
+- `workspace-write-reliability` 增补真实 PostgreSQL 持久化回归的验收要求。
+
 ## Impact
 
 涉及章节提交及项目设置的 HTTP 测试夹具、隔离 PostgreSQL 测试和验收记录。

@@ -37,23 +37,29 @@ export function createSegmentReviewApi({
   unwrapPayload,
   requestAuthorizedSse,
 }: SegmentReviewTransport) {
+  function path(projectId: string, chapterNo: number, expectedChapterId?: string, stream = false) {
+    const route = `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review${stream ? '/stream' : ''}`;
+    return expectedChapterId
+      ? `${route}?expectedChapterId=${encodeURIComponent(expectedChapterId)}`
+      : route;
+  }
+
   return {
-    async getSegmentReview(projectId: string, chapterNo: number) {
-      const response = await http.get(
-        `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`
-      );
+    async getSegmentReview(projectId: string, chapterNo: number, expectedChapterId?: string) {
+      const response = await http.get(path(projectId, chapterNo, expectedChapterId));
       return unwrapPayload<SegmentReviewRead>(response.data);
     },
     async segmentReview(
       projectId: string,
       chapterNo: number,
       payload: SegmentReviewRequest,
-      options?: { signal?: AbortSignal; timeout?: number }
+      options?: { signal?: AbortSignal; timeout?: number; expectedChapterId?: string }
     ) {
+      const { expectedChapterId, ...requestOptions } = options ?? {};
       const response = await http.post(
-        `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
+        path(projectId, chapterNo, expectedChapterId),
         payload,
-        options
+        requestOptions
       );
       return unwrapPayload<SegmentReviewResult>(response.data);
     },
@@ -66,10 +72,11 @@ export function createSegmentReviewApi({
         onContent: (text: string) => void;
         onStage: (stage: 'draft' | 'continuity') => void;
       },
-      signal: AbortSignal
+      signal: AbortSignal,
+      expectedChapterId?: string
     ) {
       let result: Extract<SegmentReviewEvent, { event: 'end' }>['data'] | undefined;
-      const url = `${getApiBaseURL()}/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review/stream`;
+      const url = `${getApiBaseURL()}${path(projectId, chapterNo, expectedChapterId, true)}`;
       await requestAuthorizedSse(
         url,
         { method: 'POST', body: JSON.stringify(payload), signal },

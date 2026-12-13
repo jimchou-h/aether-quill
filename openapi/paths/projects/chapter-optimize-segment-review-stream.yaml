@@ -7,6 +7,10 @@ parameters:
     in: path
     required: true
     schema: { type: integer, minimum: 1 }
+  - name: expectedChapterId
+    in: query
+    description: Stable chapter identity currently shown to the author.
+    schema: { type: string, minLength: 1 }
 post:
   operationId: streamSegmentReview
   tags: [Projects]

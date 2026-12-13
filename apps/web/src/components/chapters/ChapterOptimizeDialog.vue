@@ -226,7 +226,8 @@ async function sendSegmentRequest(payload: WithoutRequestId<SegmentReviewRequest
     epoch !== segmentRead ||
     !props.visible ||
     project !== props.projectId ||
-    chapter.chapterNo !== props.chapter?.chapterNo;
+    chapter.chapterNo !== props.chapter?.chapterNo ||
+    chapter.chapterId !== props.chapter?.chapterId;
   segmentRequestAction.value = payload.action;
   const session = segmentReview.value;
   const generatingSegment =
@@ -262,9 +263,15 @@ async function sendSegmentRequest(payload: WithoutRequestId<SegmentReviewRequest
               if (!isStale()) segmentStreamStage.value = stage;
             },
           },
-          segmentStream.begin()
+          segmentStream.begin(),
+          chapter.chapterId
         )
-      : segmentReviewApi.segmentReview(project, chapter.chapterNo, { ...payload, clientRequestId });
+      : segmentReviewApi.segmentReview(
+          project,
+          chapter.chapterNo,
+          { ...payload, clientRequestId },
+          { expectedChapterId: chapter.chapterId }
+        );
     const result = await response.finally(async () => {
       // 等取消回执后再消费先返回的首段，避免短暂打开已经取消的会话。
       if (start?.cancellation) await start.cancellation;
@@ -288,13 +295,15 @@ async function sendSegmentRequest(payload: WithoutRequestId<SegmentReviewRequest
 function cancelStartingSegmentReview() {
   const start = pendingSegmentStart.value;
   const chapterNo = props.chapter?.chapterNo;
+  const chapterId = props.chapter?.chapterId;
   const project = props.projectId;
   if (!start || chapterNo === undefined || start.cancellation) return;
   const isCurrent = () =>
     pendingSegmentStart.value === start &&
     props.visible &&
     props.projectId === project &&
-    props.chapter?.chapterNo === chapterNo;
+    props.chapter?.chapterNo === chapterNo &&
+    props.chapter?.chapterId === chapterId;
   cancellingSegmentStart.value = true;
   errorMessage.value = '';
   start.cancellation = segmentReviewApi
@@ -305,7 +314,7 @@ function cancelStartingSegmentReview() {
         action: 'cancel-start',
         startRequestId: start.requestId,
       },
-      { timeout: 15_000 }
+      { timeout: 15_000, expectedChapterId: chapterId }
     )
     .then((result) => {
       if (!isCurrent()) return;
@@ -360,12 +369,13 @@ async function restoreSegmentSession(polling = false) {
   const project = props.projectId;
   const chapterNo = chapter.chapterNo;
   try {
-    const session = await segmentReviewApi.getSegmentReview(project, chapterNo);
+    const session = await segmentReviewApi.getSegmentReview(project, chapterNo, chapter.chapterId);
     if (
       read !== segmentRead ||
       !props.visible ||
       props.projectId !== project ||
-      props.chapter?.chapterNo !== chapterNo
+      props.chapter?.chapterNo !== chapterNo ||
+      props.chapter?.chapterId !== chapter.chapterId
     )
       return;
     if (session && !['cancelled', 'applied'].includes(session.status)) {
@@ -1318,12 +1328,15 @@ watch(
   { immediate: true }
 );
 
-watch([() => props.projectId, () => props.chapter?.chapterNo], () => {
-  if (props.visible) {
-    resetState();
-    void restoreSegmentSession();
+watch(
+  [() => props.projectId, () => props.chapter?.chapterNo, () => props.chapter?.chapterId],
+  () => {
+    if (props.visible) {
+      resetState();
+      void restoreSegmentSession();
+    }
   }
-});
+);
 
 watch(
   () => [props.visible, rewriteMode.value, props.projectId, props.chapter?.chapterNo] as const,
@@ -2095,8 +2108,10 @@ async function applySegmentSession() {
     let updated: ChapterItem | undefined = result.chapter;
     if (!updated) {
       try {
-        updated = (await apiClient.getWorkspace(project)).knowledge.chapters.find(
-          (item) => item.chapterNo === chapter.chapterNo
+        updated = (await apiClient.getWorkspace(project)).knowledge.chapters.find((item) =>
+          chapter.chapterId
+            ? item.chapterId === chapter.chapterId
+            : item.chapterNo === chapter.chapterNo
         );
       } catch {
         presentInfo('正文已应用，但刷新章节失败，请稍后重新加载');
@@ -2105,7 +2120,8 @@ async function applySegmentSession() {
     if (
       !props.visible ||
       props.projectId !== project ||
-      props.chapter?.chapterNo !== chapter.chapterNo
+      props.chapter?.chapterNo !== chapter.chapterNo ||
+      props.chapter?.chapterId !== chapter.chapterId
     )
       return;
     if (updated) emit('applied', updated);

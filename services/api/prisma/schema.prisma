@@ -347,6 +347,7 @@ model ChapterReviewSession {
   id              String   @id
   projectId       String   @map("project_id")
   chapterNo       Int      @map("chapter_no")
+  chapterId       String?  @map("chapter_id")
   userId          String   @map("user_id")
   revision        Int
   status          String
@@ -359,5 +360,6 @@ model ChapterReviewSession {
   updatedAt       DateTime @map("updated_at")
 
   @@index([projectId, chapterNo, userId, updatedAt], map: "chapter_review_sessions_scope_idx")
+  @@index([projectId, chapterId, userId, updatedAt], map: "chapter_review_sessions_identity_idx")
   @@map("chapter_review_sessions")
 }

@@ -72,14 +72,21 @@ test('真实 PG 隔离 schema 的迁移和 CAS', { skip: !process.env.REVIEW_PG_
   url.searchParams.set('schema', schema);
   const client = new PrismaClient({ datasources: { db: { url: url.toString() } } });
   try {
-    const sql = await readFile(
+    const initial = await readFile(
       path.resolve(
         __dirname,
         '../../../prisma/migrations/20261212000000_chapter_review_sessions/migration.sql'
       ),
       'utf8'
     );
-    for (const statement of sql
+    const identity = await readFile(
+      path.resolve(
+        __dirname,
+        '../../../prisma/migrations/20261213130000_segment_review_chapter_identity/migration.sql'
+      ),
+      'utf8'
+    );
+    for (const statement of (initial + '\n' + identity)
       .split(';')
       .map((x) => x.trim())
       .filter(Boolean))
