@@ -5,11 +5,22 @@
  * 只读契约：绝不修改章节、角色卡或项目 Prompt。
  */
 
-import { Body, Controller, HttpCode, Param, Post, Request, Res, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  HttpCode,
+  Param,
+  Post,
+  Request,
+  Res,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { createSseStreamContext } from '../../common/sse-stream.util';
 import { EditorChatService } from './editor-chat.service';
+import { ProjectAccessInterceptor } from './project-access.interceptor';
 import type { EditorChatHistoryMessage } from './editor-chat-prompt.util';
 
 interface AuthenticatedRequest extends ExpressRequest {
@@ -17,12 +28,13 @@ interface AuthenticatedRequest extends ExpressRequest {
 }
 
 interface EditorChatStreamBody {
-  question: string;
+  question?: unknown;
   history?: EditorChatHistoryMessage[];
   currentChapterNo?: number;
 }
 
 @Controller('api/projects')
+@UseInterceptors(ProjectAccessInterceptor)
 export class EditorChatController {
   constructor(private readonly editorChatService: EditorChatService) {}
 
@@ -39,16 +51,15 @@ export class EditorChatController {
     const input = {
       projectId: id,
       userId,
-      question: body?.question ?? '',
+      question: body?.question,
       history: Array.isArray(body?.history) ? body.history : undefined,
       currentChapterNo: body?.currentChapterNo,
     };
-    // SSE 头写出后无法再改 HTTP 状态码：越权/缺章必须在建流前抛出。
-    this.editorChatService.validate(input);
+    const question = this.editorChatService.validate(input);
 
     const sse = createSseStreamContext(req, res);
     try {
-      await this.editorChatService.streamChat({ ...input, sse });
+      await this.editorChatService.streamChat({ ...input, question, sse });
     } finally {
       sse.end();
     }

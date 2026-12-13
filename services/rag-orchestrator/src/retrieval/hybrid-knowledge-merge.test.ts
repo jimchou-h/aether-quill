@@ -143,6 +143,20 @@ describe('mergeTitleAndVectorEvidence', () => {
     assert.ok(merged.chunks.some((c) => c.id === 'chunk:ws-harbor:1'));
   });
 
+  it('records a chunk-only dual hit while using just the title evidence', () => {
+    const structured = structuredHit(['ws-harbor']);
+    structured.fullDocuments![0].docType = 'world_setting';
+    const vector = { ...vectorHit(['ws-harbor']), fullDocuments: [] };
+    const merged = mergeTitleAndVectorEvidence(structured, vector);
+    assert.equal(merged.retrievalMode, 'hybrid');
+    assert.deepEqual(merged.vectorDocumentIds, ['ws-harbor']);
+    assert.deepEqual(merged.dualHitDocumentIds, ['ws-harbor']);
+    assert.deepEqual(merged.evidenceDocumentIds, ['ws-harbor']);
+    assert.equal(merged.fullDocuments.length, 1);
+    assert.match(merged.evidenceText, /content-ws-harbor/);
+    assert.doesNotMatch(merged.evidenceText, /vec-ws-harbor/);
+  });
+
   it('falls back to vector when structured skipped', () => {
     const skipped: StructuredKnowledgeRetrievalResult = {
       chunks: [],

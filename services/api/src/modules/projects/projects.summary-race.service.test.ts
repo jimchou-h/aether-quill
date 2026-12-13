@@ -2,16 +2,32 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { chapterSummaryFingerprint } from '@aether-quill/config';
-import { ProjectsService } from './projects.service';
+import { ProjectsService, type SummaryJobRecord } from './projects.service';
 
 function makeService() {
-  // 覆盖 runSummaryJob 的依赖，避免构造器读取或初始化工作区。
-  return Object.create(ProjectsService.prototype) as ProjectsService;
+  const service = Object.create(ProjectsService.prototype) as ProjectsService;
+  const jobs: SummaryJobRecord[] = [];
+  const run = (service as unknown as { runSummaryJob: (...args: unknown[]) => Promise<unknown> })
+    .runSummaryJob;
+  Object.assign(service, {
+    getProjectOrThrow: () => undefined,
+    ensureProjectState: () => undefined,
+    personasStore: new Map(),
+    identityRelationsStore: new Map(),
+    summarizeJobsStore: new Map([['p1', jobs]]),
+    writeSummaryChangeJson: () => undefined,
+    runSummaryJob(projectId: string, job: SummaryJobRecord, ...args: unknown[]) {
+      jobs.push(job);
+      return run.call(service, projectId, job, ...args);
+    },
+  });
+  return service;
 }
 
+let nextJobId = 0;
 function jobRecord() {
   return {
-    id: 'job-1',
+    id: `job-${++nextJobId}`,
     projectId: 'p1',
     scope: 'single',
     chapterNo: 1,
@@ -20,7 +36,7 @@ function jobRecord() {
     totalChapters: 1,
     processedChapters: 0,
     summaries: [],
-    createdAt: new Date().toISOString(),
+    createdAt: new Date(),
     completedAt: null,
     errorMessage: null,
   } as never;
@@ -46,10 +62,8 @@ describe('摘要任务晚到写回', () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
       return { chapterNo: 1, summary: '情节：AI新版', summarySource: 'llm' };
     };
-    internals.indexChapterSummaryVectorWithRateLimit = async () => undefined;
-    internals.extractAndMergeIdentityRelationsFromChapter = async () => undefined;
-    internals.persistState = () => undefined;
-    internals.persistStateAndAwaitPgSync = async () => undefined;
+    internals.indexChapterSummaryVectorWithRateLimit = async () => true;
+    internals.requestIdentityRelationsFromChapter = async () => [];
 
     const staleCopy = { ...live };
     const job = jobRecord();
@@ -92,10 +106,8 @@ describe('摘要任务晚到写回', () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
       return { chapterNo: 1, summary: '情节：AI新版', summarySource: 'llm' };
     };
-    internals.indexChapterSummaryVectorWithRateLimit = async () => undefined;
-    internals.extractAndMergeIdentityRelationsFromChapter = async () => undefined;
-    internals.persistState = () => undefined;
-    internals.persistStateAndAwaitPgSync = async () => undefined;
+    internals.indexChapterSummaryVectorWithRateLimit = async () => true;
+    internals.requestIdentityRelationsFromChapter = async () => [];
 
     const staleCopy = { ...live };
     const job = jobRecord();
@@ -143,12 +155,12 @@ it('批量任务复用输入未变化的有效 AI 摘要且不调用下游', asy
   };
   internals.indexChapterSummaryVectorWithRateLimit = async () => {
     downstream++;
+    return true;
   };
-  internals.extractAndMergeIdentityRelationsFromChapter = async () => {
+  internals.requestIdentityRelationsFromChapter = async () => {
     downstream++;
+    return [];
   };
-  internals.persistState = () => undefined;
-  internals.persistStateAndAwaitPgSync = async () => undefined;
   const run = (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).bind(service);
   const first = { ...(jobRecord() as object), scope: 'batch', summaries: [] };
   await run('p1', first, [live]);
@@ -183,10 +195,8 @@ it('批量任务使用权威章节而非过期队列副本', async () => {
     seen = chapter.title;
     return { summary: '情节：事件\n人物：甲\n未收线：无', summarySource: 'llm' };
   };
-  internals.indexChapterSummaryVectorWithRateLimit = async () => undefined;
-  internals.extractAndMergeIdentityRelationsFromChapter = async () => undefined;
-  internals.persistState = () => undefined;
-  internals.persistStateAndAwaitPgSync = async () => undefined;
+  internals.indexChapterSummaryVectorWithRateLimit = async () => true;
+  internals.requestIdentityRelationsFromChapter = async () => [];
   await (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).call(
     service,
     'p1',
@@ -217,12 +227,12 @@ it('索引失败后批量任务只重试索引', async () => {
   };
   internals.indexChapterSummaryVectorWithRateLimit = async () => {
     if (++indexes === 1) throw new Error('index failed');
+    return true;
   };
-  internals.extractAndMergeIdentityRelationsFromChapter = async () => {
+  internals.requestIdentityRelationsFromChapter = async () => {
     identities++;
+    return [];
   };
-  internals.persistState = () => undefined;
-  internals.persistStateAndAwaitPgSync = async () => undefined;
   const run = (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).bind(service);
   await run('p1', { ...(jobRecord() as object), scope: 'batch', summaries: [] }, [live]);
   await run('p1', { ...(jobRecord() as object), scope: 'batch', summaries: [] }, [live]);
@@ -256,12 +266,12 @@ it('身份关系失败后仅重试身份关系', async () => {
   };
   internals.indexChapterSummaryVectorWithRateLimit = async () => {
     indexes++;
+    return true;
   };
-  internals.extractAndMergeIdentityRelationsFromChapter = async () => {
+  internals.requestIdentityRelationsFromChapter = async () => {
     if (++identities === 1) throw new Error('failed');
+    return [];
   };
-  internals.persistState = () => undefined;
-  internals.persistStateAndAwaitPgSync = async () => undefined;
   const run = (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).bind(service);
   await run('p1', { ...(jobRecord() as object), scope: 'batch', summaries: [] }, [live]);
   await run('p1', { ...(jobRecord() as object), scope: 'batch', summaries: [] }, [live]);
@@ -295,10 +305,8 @@ it('多章节批量只重算变更及旧记录，保护人工摘要并允许单�
       summarySource: 'llm',
     };
   };
-  internals.indexChapterSummaryVectorWithRateLimit = async () => undefined;
-  internals.extractAndMergeIdentityRelationsFromChapter = async () => undefined;
-  internals.persistState = () => undefined;
-  internals.persistStateAndAwaitPgSync = async () => undefined;
+  internals.indexChapterSummaryVectorWithRateLimit = async () => true;
+  internals.requestIdentityRelationsFromChapter = async () => [];
   const run = (internals.runSummaryJob as (...args: unknown[]) => Promise<void>).bind(service);
   const job = (scope: string) => ({ ...(jobRecord() as object), scope, summaries: [] });
 

@@ -1,0 +1,54 @@
+# Only used by scripts/deploy-smoke.mjs with a generated env file and project name.
+x-smoke-app: &smoke-app
+  image: ${AQ_SMOKE_PROJECT:?Use scripts/deploy-smoke.mjs}-app:smoke
+  build:
+    args: &smoke-build-args
+      AQ_DEBIAN_MIRROR: ${AQ_SMOKE_DEBIAN_MIRROR:-deb.debian.org}
+      AQ_NPM_REGISTRY: ${AQ_SMOKE_NPM_REGISTRY:-https://registry.npmjs.org}
+      AQ_PRISMA_ENGINES_MIRROR: ${AQ_SMOKE_PRISMA_ENGINES_MIRROR:-https://binaries.prisma.sh}
+      AQ_BCRYPT_BINARY_HOST_MIRROR: ${AQ_SMOKE_BCRYPT_BINARY_HOST_MIRROR:-https://github.com/kelektiv/node.bcrypt.js/releases/download}
+
+services:
+  migrate:
+    <<: *smoke-app
+
+  api:
+    <<: *smoke-app
+    env_file: !override ['${AQ_SMOKE_ENV_FILE:?Use scripts/deploy-smoke.mjs}']
+
+  rag-orchestrator:
+    <<: *smoke-app
+    env_file: !override ['${AQ_SMOKE_ENV_FILE:?Use scripts/deploy-smoke.mjs}']
+
+  worker:
+    <<: *smoke-app
+    env_file: !override ['${AQ_SMOKE_ENV_FILE:?Use scripts/deploy-smoke.mjs}']
+
+  smoke-provider:
+    image: ${AQ_SMOKE_PROJECT:?Use scripts/deploy-smoke.mjs}-app:smoke
+    command: ['node', '/app/scripts/fixtures/deployment-smoke-provider.mjs']
+    environment:
+      AQ_DEPLOYMENT_SMOKE: '1'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3003/health',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 4s
+      retries: 15
+
+  nginx:
+    image: ${AQ_SMOKE_PROJECT:?Use scripts/deploy-smoke.mjs}-nginx:smoke
+    build:
+      args: *smoke-build-args
+    ports: !override ['127.0.0.1::80']
+    networks: [default, smoke_ingress]
+
+networks:
+  default:
+    internal: true
+  smoke_ingress: {}

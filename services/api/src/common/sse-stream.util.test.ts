@@ -55,6 +55,19 @@ test('createSseStreamContext 正常 end 后的 close 不再二次 abort', () => 
   assert.equal(ctx.abortSignal.aborted, false);
 });
 
+test('请求体正常收完后的 close 保持写作响应可用', () => {
+  const req = Object.assign(new EventEmitter(), { complete: true }) as Request;
+  const { res } = createMockResponse();
+  const ctx = createSseStreamContext(req, res);
+  try {
+    req.emit('close');
+    assert.equal(ctx.abortSignal.aborted, false);
+    assert.equal(ctx.writeEvent({ event: 'end' }), true);
+  } finally {
+    ctx.end();
+  }
+});
+
 test('createSseStreamContext 提前断开（destroyed 且未 end）仍会 abort', () => {
   const req = new EventEmitter() as Request;
   const { res, state, emitter } = createMockResponse();

@@ -2,7 +2,7 @@ get:
   tags:
     - Projects
   summary: List projects
-  description: Get all projects for the authenticated user
+  description: Get all projects the authenticated account belongs to.
   security:
     - BearerAuth: []
   responses:
@@ -12,7 +12,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -20,17 +20,17 @@ get:
                     items:
                       $ref: '../../openapi.yaml#/components/schemas/Project'
     '401':
-      description: Unauthorized
+      description: A JWT with a valid account subject is required.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 post:
   tags:
     - Projects
   summary: Create project
-  description: Create a new project
+  description: Create a project, its default settings, and its initiating owner in one commit.
   security:
     - BearerAuth: []
   requestBody:
@@ -48,12 +48,12 @@ post:
               type: string
   responses:
     '201':
-      description: Project created
+      description: Project and its initial workspace committed.
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -63,10 +63,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
-      description: Unauthorized
+      description: A JWT with a valid account subject is required.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The project creation did not commit.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

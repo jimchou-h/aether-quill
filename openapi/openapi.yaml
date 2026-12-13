@@ -31,6 +31,8 @@ tags:
     description: Service observability, metrics, and tracing
 
 paths:
+  /ready:
+    $ref: './paths/observability/api-readiness.yaml'
   /api/auth/login:
     $ref: './paths/auth/login.yaml'
   /api/auth/me:
@@ -41,6 +43,10 @@ paths:
     $ref: './paths/projects/index.yaml'
   /api/projects/{id}:
     $ref: './paths/projects/by-id.yaml'
+  /api/projects/{id}/members:
+    $ref: './paths/projects/members.yaml'
+  /api/projects/{id}/members/{memberId}:
+    $ref: './paths/projects/member-by-id.yaml'
   /api/projects/{id}/author-operations/{operationId}/usage:
     $ref: './paths/projects/author-operation-usage.yaml'
   /api/projects/{id}/token-usage:
@@ -61,6 +67,18 @@ paths:
     $ref: './paths/documents/chunks.yaml'
   /api/documents/batch-get:
     $ref: './paths/documents/batch-get.yaml'
+  /api/documents/{id}/versions:
+    $ref: './paths/documents/versions.yaml'
+  /api/documents/{id}/index-result:
+    $ref: './paths/documents/index-result.yaml'
+  /api/internal/documents/{id}/ingestion-source:
+    $ref: './paths/documents/ingestion-source.yaml'
+  /api/internal/projects/{projectId}/documents/published-index:
+    $ref: './paths/documents/published-index.yaml'
+  /api/internal/projects/{projectId}/documents/retained-index-attempts:
+    $ref: './paths/documents/retained-index-attempts.yaml'
+  /api/internal/projects/{projectId}/documents/batch-get:
+    $ref: './paths/documents/internal-batch-get.yaml'
   /api/projects/{id}/prompt-config:
     $ref: './paths/projects/prompt-config.yaml'
   /api/projects/{id}/prompt-config/publish:
@@ -99,6 +117,14 @@ paths:
     $ref: './paths/projects/discussion-draft-stream.yaml'
   /api/projects/{id}/knowledge/chapters:
     $ref: './paths/projects/chapter-upsert.yaml'
+  /api/projects/{id}/knowledge/chapters/insert:
+    $ref: './paths/projects/chapter-directory-insert.yaml'
+  /api/projects/{id}/knowledge/chapters/renumber:
+    $ref: './paths/projects/chapter-directory-renumber.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}:
+    $ref: './paths/projects/chapter-directory-delete.yaml'
+  /api/projects/{id}/knowledge/outline:
+    $ref: './paths/projects/workspace-outline.yaml'
   /api/projects/{id}/personas:
     $ref: './paths/projects/personas.yaml'
   /api/projects/{id}/personas/{personaId}:
@@ -121,6 +147,10 @@ paths:
     $ref: './paths/projects/write-outline.yaml'
   /api/projects/{id}/write-context-readiness:
     $ref: './paths/projects/write-context-readiness.yaml'
+  /api/projects/{projectId}/context:
+    $ref: './paths/projects/workbench-rag-context.yaml'
+  /api/generate:
+    $ref: './paths/rag/generate.yaml'
   /api/generate/draft:
     $ref: './paths/drafts/generate-draft.yaml'
   /api/summarize:
@@ -226,7 +256,67 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    DocumentWorkerToken:
+      type: apiKey
+      in: header
+      name: x-aq-worker-token
+    DocumentRagToken:
+      type: apiKey
+      in: header
+      name: x-aq-rag-token
+    ApiDocumentScope:
+      type: apiKey
+      in: header
+      name: x-aq-docs-scope
+      description: Short-lived project scope issued by the API for an authorized request.
+  responses:
+    ProjectMembers:
+      description: Current members of the project.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectMember'
+    DocumentIdentityRequired:
+      description: Required identity is missing or invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    DocumentScopeNotFound:
+      description: The resource or active assignment is missing or outside the authorized project.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    DocumentInvalidRequest:
+      description: Required request fields are absent or invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
+    ProjectMember:
+      type: object
+      required: [projectId, userId, role, createdAt]
+      properties:
+        projectId:
+          type: string
+        userId:
+          type: string
+          description: Member account ID.
+        role:
+          type: string
+          enum: [owner, editor, viewer]
+        createdAt:
+          type: string
+          format: date-time
     ApiResponse:
       type: object
       description: Unified API response envelope
@@ -336,18 +426,17 @@ components:
       required:
         - id
         - name
-        - userId
+        - description
+        - createdAt
+        - updatedAt
       properties:
         id:
           type: string
-          format: uuid
+          description: Project identifier, including legacy numeric strings.
         name:
           type: string
         description:
           type: string
-        userId:
-          type: string
-          format: uuid
         createdAt:
           type: string
           format: date-time
@@ -370,10 +459,8 @@ components:
       properties:
         id:
           type: string
-          format: uuid
         projectId:
           type: string
-          format: uuid
         title:
           type: string
         content:
@@ -392,6 +479,12 @@ components:
           description: |
             索引生命周期：pending 待索引；indexing 进行中；completed 已索引；
             failed 失败；stale 正文已变更待重新索引（保存后自动排队）。
+        version:
+          type: integer
+          minimum: 1
+        publishedIndexAttemptId:
+          type: string
+          nullable: true
         publishedIndexVersion:
           type: integer
           nullable: true
@@ -500,11 +593,9 @@ components:
       type: object
       required:
         - projectId
-        - projectCtx
       properties:
         projectId:
           type: string
-          format: uuid
         prompt:
           type: string
         chapterNo:
@@ -516,11 +607,16 @@ components:
           description: 显式关闭后等价于 retrievalMode=vector_only
         retrievalMode:
           $ref: '#/components/schemas/RetrievalModeParam'
-        projectCtx:
-          type: object
-          description: 项目上下文快照（大纲摘要、人物设定、章节列表、知识库文档等），字段与 rag-orchestrator 内存上下文一致
+        goal: { type: string }
+        pov: { type: string }
+        mustInclude:
+          type: array
+          items: { type: string }
+        avoid:
+          type: array
+          items: { type: string }
         extraContext:
-          type: object
+          $ref: '#/components/schemas/WorkbenchAuthorContext'
     PreviewRetrievalItem:
       type: object
       required:
@@ -566,11 +662,16 @@ components:
         - tokenUsed
         - query
         - retrievalMode
+        - retrievalStatus
         - titleMatchedDocumentIds
         - vectorDocumentIds
         - mergedDocumentIds
         - dualHitDocumentIds
       properties:
+        retrievalStatus:
+          type: string
+          enum: [matched, no_match, degraded]
+          description: Degraded previews can still contain usable title matches.
         items:
           type: array
           items:
@@ -612,10 +713,8 @@ components:
       properties:
         id:
           type: string
-          format: uuid
         documentId:
           type: string
-          format: uuid
         content:
           type: string
         metadata:
@@ -717,7 +816,11 @@ components:
           type: string
         summarySource:
           type: string
-          enum: [llm, fallback]
+          enum: [llm, fallback, manual]
+        skipped:
+          type: boolean
+        reason:
+          type: string
     ChapterSummaryJob:
       type: object
       required:
@@ -1926,6 +2029,9 @@ components:
         - updatedAt
         - isLocked
       properties:
+        chapterId:
+          type: string
+          description: Stable chapter identity across directory position changes.
         chapterNo:
           type: integer
           minimum: 1
@@ -1939,7 +2045,7 @@ components:
           type: string
         summarySource:
           type: string
-          enum: [llm, fallback]
+          enum: [llm, fallback, manual]
         summaryUpdatedAt:
           type: string
           format: date-time
@@ -1963,6 +2069,10 @@ components:
         - indexVersion
         - lastIndexedAt
       properties:
+        chapterDirectoryVersion:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Opaque basis for the current ordered chapter directory.
         outlineSummary:
           type: string
         chapters:
@@ -1974,11 +2084,38 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/WorkspaceChapterStructuredInfo'
           description: 工作台预写章节的结构化匹配（键为章号字符串）
+        structuredParseTasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredParseTask'
+          description: 各章最近一次结构化处理的状态。处理失败后可用现有解析入口重试。
         indexVersion:
           type: integer
         lastIndexedAt:
           type: string
           format: date-time
+          nullable: true
+    StructuredParseTask:
+      type: object
+      required: [chapterNo, target, mode, status, updatedAt]
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        target:
+          type: string
+          enum: [chapter, workbench]
+        mode:
+          type: string
+          enum: [chapter, workbench]
+        status:
+          type: string
+          enum: [processing, completed, failed]
+        updatedAt:
+          type: string
+          format: date-time
+        errorMessage:
+          type: string
           nullable: true
     IndexJob:
       type: object
@@ -2178,6 +2315,36 @@ components:
       allOf:
         - $ref: '#/components/schemas/WriteChapterTaskFields'
         - $ref: '#/components/schemas/WriteChapterConfirmedOutline'
+    WorkbenchGenerationRequestError:
+      anyOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          required: [error]
+          properties:
+            error: { type: string }
+            code: { type: integer }
+    WorkbenchAuthorContext:
+      type: object
+      properties:
+        chapterNo: { type: integer, minimum: 1 }
+        goal: { type: string }
+        pov: { type: string }
+        mustInclude:
+          type: array
+          items: { type: string }
+        avoid:
+          type: array
+          items: { type: string }
+        task:
+          $ref: '#/components/schemas/WriteChapterTaskFields'
+    WorkbenchContextPreparation:
+      type: object
+      additionalProperties: false
+      properties:
+        chapterNo: { type: integer, minimum: 1 }
+        selectedEventIds:
+          type: array
+          items: { type: string }
     GenerateWorkbenchDraftRequest:
       type: object
       required:
@@ -2192,7 +2359,13 @@ components:
         projectId:
           type: string
         task:
-          $ref: '#/components/schemas/WriteChapterTaskFields'
+          allOf:
+            - $ref: '#/components/schemas/WriteChapterTaskFields'
+            - type: object
+              properties:
+                selectedEvidenceIds:
+                  type: array
+                  items: { type: string }
         confirmedOutlineText:
           type: string
           description: 已确认的章节大纲全文
@@ -2211,6 +2384,14 @@ components:
                 type: string
               snippet:
                 type: string
+        selectedEventIds:
+          type: array
+          items: { type: string }
+        selectedEvidenceIds:
+          type: array
+          items: { type: string }
+        operationType: { type: string }
+        phase: { type: string }
         discussionSources:
           type: array
           maxItems: 12
@@ -3383,6 +3564,9 @@ components:
         - updatedAt
         - isLocked
       properties:
+        chapterId:
+          type: string
+          description: Stable chapter identity across directory position changes.
         chapterNo:
           type: integer
           minimum: 1
@@ -3438,6 +3622,18 @@ components:
         contentPreview:
           type: string
           description: 章节内容前 200 字符预览
+    ChapterDirectoryTargetVersion:
+      type: object
+      required: [chapterNo, chapterId, updatedAt]
+      properties:
+        chapterNo:
+          type: integer
+          minimum: 1
+        chapterId:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
     ChapterImportPreviewResult:
       type: object
       required:
@@ -3445,6 +3641,13 @@ components:
         - detectedCount
         - chapters
       properties:
+        chapterDirectoryVersion:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        existingChapterVersions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChapterDirectoryTargetVersion'
         totalChars:
           type: integer
           description: 原文总字符数
@@ -3638,7 +3841,8 @@ components:
           minLength: 1
           maxLength: 20000
           description: |
-            The author's editing question, trimmed and non-empty. An explicit 「第 N 章」 mention
+            The question has at most 20,000 characters and must remain non-empty after
+            trimming. An explicit 「第 N 章」 mention
             (Arabic or Chinese numerals) overrides the session anchor for this turn.
         history:
           type: array

@@ -3,6 +3,7 @@ import { ref } from 'vue';
 
 const props = defineProps<{
   submitting: boolean;
+  blocked?: boolean;
   embedded?: boolean;
 }>();
 
@@ -91,7 +92,7 @@ defineExpose({
       </div>
 
       <div class="form-actions">
-        <button class="primary-button" type="submit" :disabled="props.submitting">
+        <button class="primary-button" type="submit" :disabled="props.submitting || props.blocked">
           {{ props.submitting ? '保存中...' : '保存章节' }}
         </button>
       </div>

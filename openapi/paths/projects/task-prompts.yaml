@@ -2,7 +2,7 @@ get:
   tags:
     - PromptConfig
   summary: List project task prompts
-  description: List task-level prompts with warehouse defaults and project override status
+  description: List task-level prompts for owners, editors, and viewers of the project.
   security:
     - BearerAuth: []
   parameters:
@@ -11,7 +11,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Task prompt list retrieved
@@ -19,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -31,10 +30,10 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project not found
+      description: The project is missing or the caller is outside the project.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

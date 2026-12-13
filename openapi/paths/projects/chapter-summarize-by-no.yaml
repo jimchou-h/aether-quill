@@ -6,7 +6,8 @@ post:
     Trigger semantic summary generation for one chapter. A manual summary is preserved unless the
     author explicitly confirms replacement with `confirmReplace=true` and `expectedVersion`
     matches the current summary fingerprint. If the model result fails the three-line template
-    check, the manual summary is kept and the job reports the skipped reason.
+    check, the manual summary is kept and the job reports the skipped reason. The job and its
+    progress are persisted. An interrupted job may be retried from this endpoint.
   security:
     - BearerAuth: []
   parameters:
@@ -38,13 +39,13 @@ post:
               type: string
               description: Chapter version shown to the author; replacement is rejected when the body changed meanwhile.
   responses:
-    '200':
+    '201':
       description: Summary job created
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -54,16 +55,22 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or chapter not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The change failed to commit. Previously committed body, history and derived content remain readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

@@ -12,6 +12,7 @@ function rule(id: string, text: string) {
 function createService(rules: ReturnType<typeof rule>[] = []) {
   const service = Object.create(ProjectsService.prototype) as ProjectsService;
   let persisted = 0;
+  const fixture = { failPersistence: false };
   Object.assign(service, {
     settingsStore: new Map([
       [
@@ -32,12 +33,14 @@ function createService(rules: ReturnType<typeof rule>[] = []) {
     checkAccess: () => undefined,
     getProjectOrThrow: () => undefined,
     ensureProjectState: () => undefined,
-    persistState: () => {
+    writeProjectSettingsJson: () => {
+      if (fixture.failPersistence) throw new Error('fixture settings write failed');
       persisted += 1;
     },
   });
   return {
     service,
+    fixture,
     get persisted() {
       return persisted;
     },
@@ -54,9 +57,9 @@ function errorMessage(error: unknown): string {
     : '';
 }
 
-test('append adds one rule without replacing existing rules', () => {
+test('append adds one rule without replacing existing rules', async () => {
   const harness = createService([rule('rule-a', '避免连续破折号')]);
-  const updated = harness.service.updateSettings(PROJECT_ID, {
+  const updated = await harness.service.updateSettings(PROJECT_ID, {
     chapterReviewRulesAppend: rule('rule-guide-entry-9', '短句推进冲突'),
   });
 
@@ -71,9 +74,9 @@ test('append adds one rule without replacing existing rules', () => {
   );
 });
 
-test('append keeps the existing rule when the id is already present', () => {
+test('append keeps the existing rule when the id is already present', async () => {
   const harness = createService([rule('rule-guide-entry-9', '作者手改后的规则')]);
-  const updated = harness.service.updateSettings(PROJECT_ID, {
+  const updated = await harness.service.updateSettings(PROJECT_ID, {
     chapterReviewRulesAppend: rule('rule-guide-entry-9', '原始预填文案'),
   });
 
@@ -81,9 +84,9 @@ test('append keeps the existing rule when the id is already present', () => {
   assert.equal(updated.chapterReviewRules[0]?.text, '作者手改后的规则');
 });
 
-test('append refuses ambiguous full replacement and append in one request', () => {
+test('append refuses ambiguous full replacement and append in one request', async () => {
   const harness = createService();
-  assert.throws(
+  await assert.rejects(
     () =>
       harness.service.updateSettings(PROJECT_ID, {
         chapterReviewRules: [rule('rule-a', '整表替换')],
@@ -93,17 +96,34 @@ test('append refuses ambiguous full replacement and append in one request', () =
   );
 });
 
-test('append refuses to exceed the rule limit', () => {
+test('append refuses to exceed the rule limit', async () => {
   const full = Array.from({ length: CHAPTER_REVIEW_RULES_MAX }, (_, index) =>
     rule(`rule-${index}`, `规则 ${index}`)
   );
   const harness = createService(full);
   try {
-    harness.service.updateSettings(PROJECT_ID, {
+    await harness.service.updateSettings(PROJECT_ID, {
       chapterReviewRulesAppend: rule('rule-overflow', '超限'),
     });
     assert.fail('expected capacity rejection');
   } catch (error) {
     assert.match(errorMessage(error), /最多 50 条/);
   }
+});
+
+test('a failed append keeps existing rules readable and only publishes a successful retry', async () => {
+  const harness = createService([rule('old', '保留原规则')]);
+  const update = { chapterReviewRulesAppend: rule('new', '新增规则') };
+  harness.fixture.failPersistence = true;
+  await assert.rejects(harness.service.updateSettings(PROJECT_ID, update), /项目设置未提交/);
+  assert.deepEqual(
+    harness.service.getSettings(PROJECT_ID).chapterReviewRules.map(({ id }) => id),
+    ['old']
+  );
+  harness.fixture.failPersistence = false;
+  const saved = await harness.service.updateSettings(PROJECT_ID, update);
+  assert.deepEqual(
+    saved.chapterReviewRules.map(({ id }) => id),
+    ['old', 'new']
+  );
 });

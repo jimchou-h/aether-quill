@@ -386,7 +386,11 @@ export class GenerationService {
     });
   }
 
-  async generateNonStream(trace: TraceRecord, context: GenerationContext): Promise<string> {
+  async generateNonStream(
+    trace: TraceRecord,
+    context: GenerationContext,
+    signal?: AbortSignal
+  ): Promise<string> {
     const messages = this.buildLlmMessages(context, trace.prompt);
     const systemMessage = messages.find((m) => m.role === 'system')?.content ?? '';
     const userMessage = messages.find((m) => m.role === 'user')?.content ?? trace.prompt;
@@ -396,7 +400,8 @@ export class GenerationService {
     const callOptions = this.resolveCallOptionsForTrace(trace);
 
     try {
-      let response = await this.callProviderApi(messages, callOptions);
+      let response = await this.callProviderApi(messages, callOptions, signal);
+      signal?.throwIfAborted();
       if (
         callOptions.allowThinkingFallback !== false &&
         shouldRetryChatWithoutThinking({
@@ -404,10 +409,12 @@ export class GenerationService {
           contentEmpty: !response.content.trim(),
         })
       ) {
-        response = await this.callProviderApi(messages, {
-          ...callOptions,
-          enableThinking: false,
-        });
+        response = await this.callProviderApi(
+          messages,
+          { ...callOptions, enableThinking: false },
+          signal
+        );
+        signal?.throwIfAborted();
       }
       if (!response.content.trim()) {
         throw new Error(formatEmptyChatContentError());
@@ -1292,12 +1299,14 @@ export class GenerationService {
 
   private async callProviderApi(
     promptOrMessages: string | LlmChatMessage[],
-    options?: ProviderCallOptions
+    options?: ProviderCallOptions,
+    signal?: AbortSignal
   ): Promise<{
     content: string;
     usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
     finishReason?: string;
   }> {
+    signal?.throwIfAborted();
     const provider = this.resolveProviderConfig(options?.provider);
     const messages =
       typeof promptOrMessages === 'string'
@@ -1317,6 +1326,7 @@ export class GenerationService {
           'Content-Type': 'application/json',
         },
         timeout: 180000,
+        ...(signal ? { signal } : {}),
       });
 
       const choice = response.data?.choices?.[0];

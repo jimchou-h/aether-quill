@@ -4,7 +4,7 @@
 
 **Aether Quill** 是一个面向中文小说创作者的 RAG（Retrieval-Augmented Generation）写作平台。围绕「世界观 / 人物 / 大纲 / 章节」四类知识，提供 AI 辅助章节续写、章节摘要、关系事件抽取、章节优化（plan → draft → apply）等能力。
 
-完整设计方案：`/.docs/RAG小说写作系统-实现方案-v1.md`（开工前必读）。
+开工前阅读[开发与架构](docs/development.md)。如工作区配有本地历史资料，可参考 `.docs/RAG小说写作系统-实现方案-v1.md`。
 
 ### 技术栈与 Monorepo 结构
 
@@ -25,7 +25,8 @@ aether-quill/
   infra/docker/                 # PostgreSQL / Qdrant / Redis / MinIO 一键启动
   openapi/                      # OpenAPI 合同（Contract First 唯一来源）
   scripts/                      # 本地 CI / 评测 / 迁移脚本
-  .docs/                        # 项目规范、需求、任务、评测、协作（开工前必读）
+  docs/                         # 架构、开发、治理与评测
+  openspec/                     # 主规格与进行中的变更
 ```
 
 ### 已实现能力（DONE）
@@ -37,11 +38,9 @@ aether-quill/
 - Prompt 配置：`systemPromptText` 草稿/发布/回滚；模板治理与运行时副本镜像
 - 工程基线：统一 envelope 响应、错误码体系（1000~1599）、全局 Toast、`request_id` / `trace_id` 贯穿
 
-详细完成度见 `/.docs/02-开发执行/任务开发进度清单-v1.md`（已完成阶段 P0~P18 内 AQ 条目）。
+当前规格与工作进度见 [OpenSpec 主规格](openspec/specs/)和[进行中的变更](openspec/changes/)。如工作区提供 `.docs/02-开发执行/任务开发进度清单-v1.md`，可查历史 AQ 条目。
 
-### 当前关键现状（必读，避免误判）
-
-代码现实与方案 v1 之间存在**结构性差距**，请勿误以为 RAG 已完整接入：
+### 当前数据与检索实现
 
 
 | 维度        | 方案 v1 设计                               | 当前代码                                                                                                                                                    |
@@ -51,25 +50,23 @@ aether-quill/
 | Embedding | 真模型（BGE / OpenAI）                      | **已接入** SiliconFlow 等真模型（`@aether-quill/model-providers`）；worker ingestion 使用 token 切分 + 真 embedding                                                          |
 | 切分        | 语义段 + token + overlap                  | worker 使用 `INGEST_CHUNK_TOKEN_SIZE` + overlap（见 `services/worker`）；非 500 字符硬切                                                                               |
 | 上下文注入     | query → retrieve → rerank → 注入相关证据     | 有章节锚定时走**标题匹配 + 向量补足融合**（AQ-360）；无结构化解析时向量兜底；叙事上下文含出场人物合并注入与块预算（AQ-362/365） |
-| Trace     | 落库可查询                                  | orchestrator **内存** TraceStore，重启即丢；`generation_tier` / model / temperature 已写入 trace 上下文（AQ-341）                                                          |
+| Trace     | 落库可查询                                  | 编排器在内存记录运行追踪并保存最近一部分生成记录摘要。生成档位、模型和采样参数随记录保存。 |
 
 
-结论：
-
-- 当前"RAG"实际是 long-context prompt 风格。**改链路前请勿引用「检索效果」作为论据**。
-- 已立项 `AQ-117 ~ AQ-122`（P0 真 RAG 落地）专项解决检索与持久化差距，方案见 `/.docs/新增需求/2026-05-13-真RAG落地.md` 第 0 节「执行决策」。**P18 内 AQ-117~AQ-122 已闭环**（含 AQ-121：可选 PG + 迁移脚本）。
-- P1 / P2 / P3 backlog 沉淀在 `/.docs/待做需求清单-v1.md`；**P0 完成前不引入 P1+ 条目**。
+检索效果以对应语料和入口验收为准。已有 `.docs/` 的工作区可在其中查阅 AQ-117 至 AQ-122 的历史设计和待办。
 
 ### 当前推进状态（动态）
 
-- **权威来源**：`/.docs/02-开发执行/任务开发进度清单-v1.md` 顶部「全局进度总览」（含已完成数、当前 DOING、下一队列、关键执行决策）
-- 接管前必须先读看板顶部确认当前队首任务，再读对应需求文档
+- 以对应 OpenSpec 变更目录内的 `tasks.md` 和验收记录确认前置条件和当前任务。
+- 如本地历史看板存在，接管时同步核对其全局进度总览与当前任务。
 
 ### 快速命令
 
 ```bash
 # 安装依赖
-pnpm install
+pnpm install --frozen-lockfile
+pnpm --filter @aether-quill/api exec prisma generate
+pnpm --filter "./packages/**" run build
 
 # 启动本地依赖容器（PG / Qdrant / Redis / MinIO）
 docker compose -f infra/docker/docker-compose.yml up -d
@@ -84,7 +81,7 @@ pnpm dev:packages
 pnpm -r lint && pnpm -r typecheck && pnpm -r test && pnpm -r build
 
 # 单包自检（按 AQ 任务范围更高效）
-pnpm --filter @aether-quill/api lint typecheck test
+pnpm --filter @aether-quill/api test
 pnpm --filter @aether-quill/web build
 pnpm --filter @aether-quill/rag-orchestrator test
 
@@ -114,23 +111,21 @@ pnpm --filter @aether-quill/api migrate:json-to-pg -- --dry-run
 
 ## 唯一入口与必读顺序（强制）
 
-开始任何开发前，必须按顺序阅读：
+开始开发前依次阅读以下入口。
 
-1. `/.docs/README.md`
-2. `/.docs/01-架构总览/README.md`
-3. `/.docs/02-开发执行/README.md`
-4. `/.docs/02-开发执行/任务开发进度清单-v1.md`
-5. `/.docs/03-接口与配置/README.md`
-6. `/.docs/04-质量与治理/README.md`
-7. `/.docs/05-协作规范/README.md`
+1. [开发与架构](docs/development.md)
+2. [领域词汇](CONTEXT.md)和[架构决策](docs/adr/README.md)
+3. [OpenSpec](openspec/config.yaml)及对应变更的需求与任务
+4. [OpenAPI](openapi/openapi.yaml)及对应接口
+5. [协作入口](docs/agents/issue-tracker.md)及任务验收要求
 
-禁止跳过阅读直接编码。
+已有 `.docs/` 的工作区按其中目录继续核对历史项目约定、任务看板及评测基线。
 
 ---
 
 ## 任务选择与边界（强制）
 
-- 必须绑定任务编号（`AQ-XXX`），来源：`/.docs/任务分配清单-v1.md`
+- 必须绑定 `AQ-XXX`，以当前变更的任务记录为准。已有本地任务分配清单时同步登记。
 - 若任务前置依赖未完成，禁止开始实现
 - 超出任务边界的改动必须显式说明原因并记录影响面
 - 若发现规范冲突，先更新规范文档再继续编码
@@ -145,22 +140,13 @@ pnpm --filter @aether-quill/api migrate:json-to-pg -- --dry-run
 4. **补齐测试**：至少一类自动化测试（单测/集成/E2E）
 5. **执行自检**：通过 lint/typecheck/test/build
 6. **登记交付**：输出证据、风险、下一步
-7. **同步看板**：更新 `/.docs/02-开发执行/任务开发进度清单-v1.md`
+7. **同步进度**：更新当前变更的任务与验收记录，并同步工作区已有的本地看板
 
 ---
 
 ## 增量需求统一流程（强制）
 
-当用户提出“后续新增需求”时，必须固定按以下顺序执行：
-
-1. 在 `/.docs/新增需求/` 新增当日需求文档（`YYYY-MM-DD.md`）
-2. 在该文档写清：背景、目标、任务清单、验收标准
-3. 在 `/.docs/任务分配清单-v1.md` 新增并绑定 `AQ-XXX`
-4. 在 `/.docs/02-开发执行/任务开发进度清单-v1.md` 置为 `DOING`
-5. 再开始编码实现
-6. 完成后回填需求文档并将进度改为 `DONE`
-
-未完成 1~4 步，禁止开始开发实现。
+开展新增需求前，先在对应 OpenSpec 变更写清背景、目标、AQ 任务、依赖和验收标准并登记开工。已有本地新增需求文档、任务分配清单和进度看板时同步登记。完成后回填验收记录。
 
 ---
 
@@ -177,28 +163,28 @@ pnpm --filter @aether-quill/api migrate:json-to-pg -- --dry-run
 ## 2) 配置一致性
 
 - 新增环境变量必须同步更新：
-  - `/.docs/环境变量与配置规范-v1.md`
-  - `.env.example`
+  - [本地配置示例](.env.example)
+  - 涉及生产配置时同步[生产配置示例](infra/deploy/.env.production.example)及部署文档
   - 启动配置校验代码
 
 ## 3) RAG 质量约束
 
 - 涉及检索/重排/模板/模型/一致性规则变更时：
-  - 必须执行 `/.docs/RAG评测与验收基线-v1.md` 对应回归
+  - 执行[开发与架构](docs/development.md)的对应回归和当前变更的评测条件
   - 未达阈值不得标记完成
 - 涉及模型供应商变更（如 DeepSeek / SiliconFlow）时：
-  - 必须同步更新 `/.docs/环境变量与配置规范-v1.md`
-  - 必须同步更新 `/.docs/API示例与错误码手册-v1.md`（若错误码语义变化）
-  - 必须同步更新 `/.docs/02-开发执行/任务开发进度清单-v1.md`
+  - 必须同步更新本地与生产配置示例
+  - 若错误码语义变化，同步 OpenAPI 错误合同
+  - 同步变更中的评测证据，并更新工作区已有的本地看板
 
 ## 4) Prompt 治理
 
-- 模板变更必须遵循：`/.docs/Prompt模板治理-v1.md`
+- 模板变更遵循[模板版本治理](docs/prompt-governance.md)，工作区已有的专项规则一并核对
 - 必须可追溯模板版本，可灰度，可回滚
 
 ## 5) 协作规范
 
-- 分支、提交、PR、冲突处理遵循：`/.docs/多AI协作协议-v1.md`
+- 按[协作入口](docs/agents/issue-tracker.md)同步工单。分支、提交和冲突处理沿用当前仓库约定。
 
 ---
 

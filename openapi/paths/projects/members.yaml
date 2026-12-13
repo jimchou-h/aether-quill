@@ -1,0 +1,83 @@
+parameters:
+  - name: id
+    in: path
+    required: true
+    schema:
+      type: string
+
+get:
+  tags: [Projects]
+  summary: List project members
+  description: Available to owners, editors, and viewers of the project.
+  security:
+    - BearerAuth: []
+  responses:
+    '200':
+      $ref: '../../openapi.yaml#/components/responses/ProjectMembers'
+    '400':
+      description: The project ID is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      description: A JWT with a valid account subject is required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: The project is missing or the caller is outside the project.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+
+post:
+  tags: [Projects]
+  summary: Grant or update project membership
+  description: An owner can assign another existing account as editor or viewer. Repeating the same assignment preserves the membership. A change is visible after it commits.
+  security:
+    - BearerAuth: []
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [userId, role]
+          properties:
+            userId:
+              type: string
+              minLength: 1
+              description: Nonblank account ID of the target member.
+            role:
+              type: string
+              enum: [editor, viewer]
+  responses:
+    '201':
+      $ref: '../../openapi.yaml#/components/responses/ProjectMembers'
+    '400':
+      description: The project ID or a required field is invalid, or the caller attempted to change their own role.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      description: A JWT with a valid account subject is required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: The project is missing, the caller lacks owner access, or the target account is missing.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The member change did not commit. Existing membership remains readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

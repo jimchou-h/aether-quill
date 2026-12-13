@@ -5,6 +5,7 @@ get:
   description: |
     返回项目写作工作区快照：项目信息、设置、人物、知识库、身份关系、最近索引/摘要任务。
     `identityRelations` 为项目级稳定身份关系（LLM 摘要抽取合并入库；语义为 from 是 to 的 relation）。
+    历史结构化工作台草稿通过只读兼容映射提供。
   security:
     - BearerAuth: []
   parameters:
@@ -13,7 +14,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Workspace snapshot retrieved
@@ -21,7 +21,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -31,10 +31,10 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

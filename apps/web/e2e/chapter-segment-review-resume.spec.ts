@@ -120,6 +120,64 @@ for (const delayed of [false, true]) {
   );
 }
 
+test('无法归属的旧逐段草稿显示核对提示', async ({ page }) => {
+  const projectId = 'review-legacy-identity';
+  const chapterId = 'inserted-chapter';
+  const base = `/api/projects/${projectId}`;
+  const notice = '旧逐段草稿已保留，暂时无法确认归属，请核对原章节';
+  const requests: { method: string; chapterId: string | null }[] = [];
+  await page.addInitScript(() => localStorage.setItem('token', 'fixture'));
+  await page.route('**/api/**', (route) => route.abort());
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ json: { code: 0, data: { userId: 'author', name: '作者' } } })
+  );
+  await page.route(`**${base}/workspace`, (route) =>
+    route.fulfill({
+      json: {
+        code: 0,
+        data: {
+          project: { name: '合成工作区' },
+          settings: {},
+          personas: [],
+          knowledge: {
+            outlineSummary: '',
+            chapters: [
+              {
+                chapterId,
+                chapterNo: 2,
+                title: '新插章节',
+                content: '新插章节的原文',
+                summary: '',
+                updatedAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+          },
+        },
+      },
+    })
+  );
+  await page.route(
+    (url) => url.pathname === `${base}/knowledge/chapters/2/optimize/segment-review`,
+    (route) => {
+      const request = route.request();
+      requests.push({
+        method: request.method(),
+        chapterId: new URL(request.url()).searchParams.get('expectedChapterId'),
+      });
+      return route.fulfill({ status: 409, json: { code: 409, msg: notice } });
+    }
+  );
+  await page.goto(`/projects/${projectId}/chapters`);
+  await page.getByRole('button', { name: /章节优化|文笔优化/ }).first().click();
+  const dialog = page.locator('.ant-modal').filter({ hasText: /文笔优化/ });
+  await expect(dialog.getByText(notice, { exact: true })).toBeVisible();
+  await expect(dialog.locator('.diff-pane--draft')).toHaveCount(0);
+  expect(requests.length).toBeGreaterThan(0);
+  for (const request of requests) {
+    expect(request).toEqual({ method: 'GET', chapterId });
+  }
+});
+
 test('逐段会话重新打开可恢复；重试幂等、冲突保留草稿并显式应用', async ({ page }) => {
   const projectId = 'resume-review';
   const base = `**/api/projects/${projectId}`;

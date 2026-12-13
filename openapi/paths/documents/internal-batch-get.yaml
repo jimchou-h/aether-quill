@@ -1,0 +1,51 @@
+post:
+  tags: [Documents]
+  summary: Read project documents for an authorized RAG request
+  description: IDs belonging to another project are omitted. The caller must be the orchestrator and act within the requested project.
+  security:
+    - DocumentRagToken: []
+      BearerAuth: []
+    - DocumentRagToken: []
+      ApiDocumentScope: []
+  parameters:
+    - name: projectId
+      in: path
+      required: true
+      schema: { type: string }
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [documentIds]
+          properties:
+            documentIds:
+              type: array
+              minItems: 1
+              description: Up to 50 distinct nonblank IDs are read.
+              items: { type: string }
+  responses:
+    '201':
+      description: Documents visible within the requested project scope
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    required: [documents]
+                    properties:
+                      documents:
+                        type: array
+                        items:
+                          $ref: '../../openapi.yaml#/components/schemas/DocumentBatchItem'
+    '400':
+      $ref: '../../openapi.yaml#/components/responses/DocumentInvalidRequest'
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'

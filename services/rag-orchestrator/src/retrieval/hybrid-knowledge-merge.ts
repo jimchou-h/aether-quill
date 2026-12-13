@@ -151,7 +151,14 @@ export function mergeTitleAndVectorEvidence(
     vectorDocs.push(withSource(d, isPersona(d.docType) ? 'vector_full_document' : 'vector'));
   }
 
-  const vectorIds = vectorDocs.map((d) => d.documentId);
+  // A title match owns the evidence text, but its matching chunks still
+  // count as a vector hit even when only persona cards have full documents.
+  const vectorIds = [
+    ...new Set([
+      ...vectorDocs.map((doc) => doc.documentId),
+      ...(vector?.chunks ?? []).map((chunk) => chunk.documentId).filter((id) => titleIds.has(id)),
+    ]),
+  ];
   const dualHitDocumentIds = vectorIds.filter((id) => titleIds.has(id));
 
   const titled = titleDocs.map((d) => {
@@ -224,7 +231,7 @@ export function mergeTitleAndVectorEvidence(
     fullDocuments,
     retrievalMode,
     titleMatchedDocumentIds,
-    vectorDocumentIds: Array.from(new Set(vectorIds)),
+    vectorDocumentIds: vectorIds,
     evidenceDocumentIds,
     dualHitDocumentIds,
     retrievalSkippedNoStructured:

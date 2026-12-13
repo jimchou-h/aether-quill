@@ -66,38 +66,19 @@ export interface RestoredDocumentsState {
 }
 
 export async function loadDocumentsFromPostgres(
-  prisma: PrismaClient
+  prisma: PrismaClient,
+  where?: Prisma.DocumentWhereInput
 ): Promise<RestoredDocumentsState | null> {
-  const count = await prisma.document.count();
-  if (count === 0) {
-    return null;
-  }
-
   const docs = await prisma.document.findMany({
+    where,
     include: {
       versions: { orderBy: { version: 'asc' } },
       chunks: { orderBy: { createdAt: 'asc' } },
     },
     orderBy: { createdAt: 'asc' },
   });
-
-  const documents: DocumentRecord[] = docs.map((d) => ({
-    id: d.id,
-    projectId: d.projectId,
-    title: d.title,
-    content: d.content,
-    docType: normalizeDocType(d.docType),
-    personaId: (d as { personaId?: string | null }).personaId ?? null,
-    indexStatus: d.indexStatus as DocumentRecord['indexStatus'],
-    version: d.version,
-    indexAttemptId: d.indexAttemptId,
-    indexAttemptVersion: d.indexAttemptVersion,
-    publishedIndexAttemptId: d.publishedIndexAttemptId,
-    publishedIndexVersion: d.publishedIndexVersion,
-    versionedIndexing: d.versionedIndexing,
-    createdAt: d.createdAt,
-    updatedAt: d.updatedAt,
-  }));
+  if (docs.length === 0) return null;
+  const documents = docs.map(documentFromPostgres);
 
   const versions: Record<string, DocumentVersion[]> = {};
   const chunks: Record<string, ChunkRecord[]> = {};
@@ -119,6 +100,28 @@ export async function loadDocumentsFromPostgres(
   }
 
   return { documents, versions, chunks };
+}
+
+export function documentFromPostgres(
+  d: Prisma.DocumentGetPayload<Record<string, never>>
+): DocumentRecord {
+  return {
+    id: d.id,
+    projectId: d.projectId,
+    title: d.title,
+    content: d.content,
+    docType: normalizeDocType(d.docType),
+    personaId: (d as { personaId?: string | null }).personaId ?? null,
+    indexStatus: d.indexStatus as DocumentRecord['indexStatus'],
+    version: d.version,
+    indexAttemptId: d.indexAttemptId,
+    indexAttemptVersion: d.indexAttemptVersion,
+    publishedIndexAttemptId: d.publishedIndexAttemptId,
+    publishedIndexVersion: d.publishedIndexVersion,
+    versionedIndexing: d.versionedIndexing,
+    createdAt: d.createdAt,
+    updatedAt: d.updatedAt,
+  };
 }
 
 export async function syncDocumentsToPostgres(
@@ -148,18 +151,49 @@ export async function syncDocumentsToPostgres(
 }
 
 /** 单文档增量同步：不触碰无关文档的 versions/chunks */
+export type DocumentWriteBasis = Pick<DocumentRecord, 'version' | 'indexStatus' | 'indexAttemptId'>;
+
+interface DocumentWriteOptions {
+  basis?: DocumentWriteBasis;
+  requireProject?: boolean;
+  versions?: boolean;
+  chunks?: boolean;
+}
+
 export async function syncSingleDocumentToPostgres(
   prisma: PrismaClient,
   payload: PersistedDocumentsPayload,
-  documentId: string
-): Promise<void> {
+  documentId: string,
+  options: DocumentWriteOptions = {}
+): Promise<boolean> {
   const doc = payload.documents.find((item) => item.id === documentId);
   if (!doc) {
     throw new Error(`syncSingleDocumentToPostgres: document not in payload: ${documentId}`);
   }
 
-  await prisma.$transaction(async (tx) => {
-    await upsertDocumentGraph(tx, payload, documentId);
+  return prisma.$transaction(async (tx) => {
+    if (options.requireProject) {
+      const project = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM projects WHERE id = ${doc.projectId} FOR KEY SHARE
+      `;
+      if (!project.length) return false;
+    }
+    const { basis } = options;
+    if (basis) {
+      // Acquire the document row and validate the snapshot before touching versions or chunks.
+      const claimed = await tx.document.updateMany({
+        where: {
+          id: documentId,
+          version: basis.version,
+          indexStatus: basis.indexStatus,
+          indexAttemptId: basis.indexAttemptId ?? null,
+        },
+        data: { indexStatus: doc.indexStatus },
+      });
+      if (!claimed.count) return false;
+    }
+    await upsertDocumentGraph(tx, payload, documentId, options);
+    return true;
   }, DOCUMENTS_PG_FULL_TX_OPTIONS);
 }
 
@@ -168,11 +202,7 @@ export async function deleteDocumentFromPostgres(
   prisma: PrismaClient,
   documentId: string
 ): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    await tx.docChunk.deleteMany({ where: { documentId } });
-    await tx.documentVersion.deleteMany({ where: { documentId } });
-    await tx.document.deleteMany({ where: { id: documentId } });
-  }, DOCUMENTS_PG_FULL_TX_OPTIONS);
+  await prisma.document.deleteMany({ where: { id: documentId } });
 }
 
 type PgTx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
@@ -180,7 +210,8 @@ type PgTx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 async function upsertDocumentGraph(
   tx: PgTx,
   payload: PersistedDocumentsPayload,
-  documentId: string
+  documentId: string,
+  { versions = true, chunks = true }: DocumentWriteOptions = {}
 ): Promise<void> {
   const d = payload.documents.find((item) => item.id === documentId);
   if (!d) {
@@ -223,10 +254,9 @@ async function upsertDocumentGraph(
     },
   });
 
-  await tx.documentVersion.deleteMany({ where: { documentId: d.id } });
-  const vers = payload.versions[d.id] ?? [];
-  if (vers.length > 0) {
-    const versionRows = vers.map((v) => ({
+  if (versions) {
+    await tx.documentVersion.deleteMany({ where: { documentId: d.id } });
+    const versionRows = (payload.versions[d.id] ?? []).map((v) => ({
       id: randomUUID(),
       documentId: d.id,
       version: v.version,
@@ -239,10 +269,9 @@ async function upsertDocumentGraph(
     );
   }
 
-  await tx.docChunk.deleteMany({ where: { documentId: d.id } });
-  const chs = payload.chunks[d.id] ?? [];
-  if (chs.length > 0) {
-    const chunkRows = chs.map((c) => ({
+  if (chunks) {
+    await tx.docChunk.deleteMany({ where: { documentId: d.id } });
+    const chunkRows = (payload.chunks[d.id] ?? []).map((c) => ({
       id: c.id,
       documentId: d.id,
       content: c.content,

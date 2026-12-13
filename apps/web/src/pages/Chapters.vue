@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   apiClient,
+  type ChapterDeleteBasis,
   type ChapterItem,
   type PersonaItem,
   type ChapterPendingAction,
@@ -48,6 +49,7 @@ import {
 import { confirmAction } from '../composables/useAppConfirm';
 import { chapterSummaryVersion } from '../utils/chapterSummaryForm';
 import { resolveOptimizeEntryGuard } from '../utils/chapterRefinement';
+import { isChapterConflict } from '../utils/chapterConflict';
 import {
   applyChapterLockResult,
   isSameChapterLockTarget,
@@ -61,6 +63,12 @@ const draftScope = computed(() =>
 );
 
 const chapters = ref<ChapterItem[]>([]);
+const hasWorkspace = ref(false);
+const chapterDirectoryVersion = ref<string>();
+const insertDirectoryVersion = ref<string>();
+const insertConflict = ref('');
+let workspaceRead = 0;
+let scopeRevision = 0;
 const personas = ref<PersonaItem[]>([]);
 const personasLoading = ref(false);
 const personasError = ref(false);
@@ -102,6 +110,9 @@ const latestSummaryJob = ref<SummaryJob | null>(null);
 const message = ref('');
 const errorMessage = ref('');
 const selectedChapterNo = ref<number | null>(null);
+const selectedChapter = computed(() =>
+  chapters.value.find((chapter) => chapter.chapterNo === selectedChapterNo.value)
+);
 const parsingStructuredChapterNo = ref<number | null>(null);
 const chapterLockTarget = ref<ChapterLockTarget | null>(null);
 const lockingChapterNo = computed(() =>
@@ -126,7 +137,8 @@ async function runChapterAfterSaveIfConfirmed(
   chapterNo: number,
   pendingActions: ChapterPendingAction[],
   confirmAfterSave = true,
-  expectedContentHash?: string
+  expectedContentHash?: string,
+  expectedChapterId?: string
 ): Promise<'ran' | 'skipped' | 'declined' | 'failed'> {
   if (pendingActions.length === 0) {
     return 'skipped';
@@ -181,7 +193,7 @@ async function runChapterAfterSaveIfConfirmed(
           completed = result.completed;
         },
       },
-      { signal, expectedContentHash }
+      { signal, expectedContentHash, expectedChapterId }
     );
     if (lastError || !completed) {
       const failure = lastError || `第 ${chapterNo} 章后处理未全部完成`;
@@ -251,27 +263,39 @@ function interruptPageAiActivity() {
 const importFormRef = ref<InstanceType<typeof ChapterImportForm> | null>(null);
 const chapterListRef = ref<InstanceType<typeof ChapterList> | null>(null);
 
-function syncSelectedChapter() {
-  if (chapters.value.length === 0) {
-    selectedChapterNo.value = null;
+function findChapter(target: Pick<ChapterItem, 'chapterId' | 'chapterNo'>) {
+  return chapters.value.find((chapter) =>
+    target.chapterId
+      ? chapter.chapterId === target.chapterId
+      : chapter.chapterNo === target.chapterNo
+  );
+}
+
+async function updateCommittedChapter(result: ChapterItem) {
+  const known = findChapter(result);
+  if (known?.chapterNo !== result.chapterNo) {
+    await loadWorkspace();
     return;
   }
-
-  const currentExists = chapters.value.some(
-    (chapter) => chapter.chapterNo === selectedChapterNo.value
-  );
-  if (!currentExists) {
-    selectedChapterNo.value = chapters.value[0]?.chapterNo ?? null;
-  }
+  chapters.value = chapters.value.map((chapter) => (chapter === known ? result : chapter));
 }
 
 function openImportModal() {
+  insertDirectoryVersion.value = chapterDirectoryVersion.value;
+  insertConflict.value = '';
   showImportModal.value = true;
   showMoreMenu.value = false;
 }
 
 function closeImportModal() {
   showImportModal.value = false;
+  insertConflict.value = '';
+}
+
+async function refreshInsertDirectory() {
+  if (!(await loadWorkspace()) || !showImportModal.value) return;
+  insertDirectoryVersion.value = chapterDirectoryVersion.value;
+  insertConflict.value = '';
 }
 
 function openImportNovelModal() {
@@ -337,55 +361,80 @@ function selectRouteChapter() {
 watch(() => route.query.chapterNo, selectRouteChapter);
 
 async function loadWorkspace() {
+  const read = ++workspaceRead;
   const scopeAtLoad = draftScope.value;
   const projectAtLoad = projectId.value;
+  const isCurrentRead = () =>
+    read === workspaceRead && scopeAtLoad === draftScope.value && projectAtLoad === projectId.value;
   loading.value = true;
   errorMessage.value = '';
   try {
     const workspace = await apiClient.getWorkspace(projectAtLoad);
-    if (scopeAtLoad !== draftScope.value || projectAtLoad !== projectId.value) return;
+    if (!isCurrentRead()) return false;
+    const previousSelection = selectedChapter.value;
     chapters.value = sortByChapterNo(workspace.knowledge.chapters);
+    chapterDirectoryVersion.value = workspace.knowledge.chapterDirectoryVersion;
+    hasWorkspace.value = true;
     latestSummaryJob.value = workspace.latestSummaryJob;
-    syncSelectedChapter();
-    selectRouteChapter();
+    selectedChapterNo.value =
+      (previousSelection && findChapter(previousSelection)?.chapterNo) ??
+      chapters.value[0]?.chapterNo ??
+      null;
+    if (!previousSelection) selectRouteChapter();
+    return true;
   } catch (error) {
-    if (scopeAtLoad === draftScope.value && projectAtLoad === projectId.value) {
-      errorMessage.value = presentErrorFromCaught(error, '加载章节失败');
-    }
+    if (isCurrentRead()) errorMessage.value = presentErrorFromCaught(error, '加载章节失败');
+    return false;
   } finally {
-    if (projectAtLoad === projectId.value) loading.value = false;
+    if (isCurrentRead()) loading.value = false;
   }
 }
 
 async function handleImportChapter(payload: { chapterNo: number; title: string; content: string }) {
+  if (insertConflict.value) return;
+  const revision = scopeRevision;
+  const isCurrent = () => scopeRevision === revision;
+  const projectAtInsert = projectId.value;
   submitting.value = true;
   errorMessage.value = '';
   message.value = '';
   try {
-    const result = await apiClient.insertChapter(projectId.value, payload);
+    const result = await apiClient.insertChapter(projectAtInsert, {
+      ...payload,
+      expectedDirectoryVersion: insertDirectoryVersion.value,
+    });
+    if (!isCurrent()) return;
+    const chapterNo = result.chapterNo;
     if (result.pendingActions && result.pendingActions.length > 0) {
       const outcome = await runChapterAfterSaveIfConfirmed(
-        payload.chapterNo,
-        result.pendingActions
+        chapterNo,
+        result.pendingActions,
+        true,
+        result.contentHash,
+        result.chapterId
       );
+      if (!isCurrent()) return;
       if (outcome === 'ran') {
-        message.value = presentSuccess(`第${payload.chapterNo}章已插入，后处理已完成`);
+        message.value = presentSuccess(`第${chapterNo}章已插入，后处理已完成`);
       } else if (outcome === 'declined') {
-        message.value = presentSuccess(`第${payload.chapterNo}章已插入（未执行后处理）`);
+        message.value = presentSuccess(`第${chapterNo}章已插入（未执行后处理）`);
       } else {
-        message.value = presentSuccess(`第${payload.chapterNo}章已插入`);
+        message.value = presentSuccess(`第${chapterNo}章已插入`);
       }
     } else {
-      message.value = presentSuccess(`第${payload.chapterNo}章已插入`);
+      message.value = presentSuccess(`第${chapterNo}章已插入`);
     }
     importFormRef.value?.resetForm();
-    selectedChapterNo.value = payload.chapterNo;
     closeImportModal();
-    await loadWorkspace();
+    if (await loadWorkspace())
+      selectedChapterNo.value = findChapter(result)?.chapterNo ?? chapterNo;
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '保存章节失败');
+    if (!isCurrent()) return;
+    const failure = presentErrorFromCaught(error, '保存章节失败');
+    if (isChapterConflict(error)) insertConflict.value = failure;
+    else errorMessage.value = failure;
   } finally {
-    submitting.value = false;
+    if (isCurrent()) submitting.value = false;
   }
 }
 
@@ -398,7 +447,8 @@ async function handleSaveChapter(payload: ChapterEditSubmission): Promise<boolea
     return false;
   }
   const projectAtSave = projectId.value;
-  const isCurrentScope = () => draftScope.value === scopeAtSave;
+  const revision = scopeRevision;
+  const isCurrentScope = () => scopeRevision === revision;
   savingChapterNo.value = payload.chapterNo;
   errorMessage.value = '';
   message.value = '';
@@ -417,38 +467,43 @@ async function handleSaveChapter(payload: ChapterEditSubmission): Promise<boolea
       chapterNo,
       title,
       content,
-      expectedEditBasis: { title: draft.basisTitle, contentHash },
+      expectedEditBasis: { title: draft.basisTitle, contentHash, chapterId: draft.chapterId },
     });
     if (!isCurrentScope()) return false;
-    chapters.value = chapters.value.map((chapter) =>
-      chapter.chapterNo === chapterNo ? result : chapter
-    );
+    if (result.chapterNo !== undefined) await updateCommittedChapter(result);
+    if (!isCurrentScope()) return false;
     chapterListRef.value?.clearEditing(draft);
+    const savedChapterNo = result.chapterNo ?? chapterNo;
     message.value = presentSuccess(
       result.contentChanged === false
-        ? `第${chapterNo}章无内容变更，已跳过自动处理`
-        : `第${chapterNo}章已更新`
+        ? `第${savedChapterNo}章无内容变更，已跳过自动处理`
+        : `第${savedChapterNo}章已更新`
     );
     void (async () => {
       try {
         await deleteChapterDraft(draft.id, draft.changedAt);
         if (restoredFrom) await deleteChapterDraft(restoredFrom.id, restoredFrom.changedAt);
+        if (isCurrentScope()) void chapterListRef.value?.refreshDrafts();
       } catch {
         if (isCurrentScope()) errorMessage.value = '章节已保存，但本地草稿清理失败';
       }
       if (!isCurrentScope() || result.contentChanged === false || !result.pendingActions?.length)
         return;
       try {
+        const currentChapterNo = result.chapterId ? findChapter(result)?.chapterNo : savedChapterNo;
+        if (currentChapterNo === undefined) return;
         const outcome = await runChapterAfterSaveIfConfirmed(
-          chapterNo,
+          currentChapterNo,
           result.pendingActions,
           true,
-          result.contentHash
+          result.contentHash,
+          result.chapterId
         );
         if (!isCurrentScope()) return;
-        if (outcome === 'ran') message.value = presentSuccess(`第${chapterNo}章后处理已完成`);
+        if (outcome === 'ran')
+          message.value = presentSuccess(`第${currentChapterNo}章后处理已完成`);
         else if (outcome === 'declined')
-          message.value = presentSuccess(`第${chapterNo}章已保存（未执行后处理）`);
+          message.value = presentSuccess(`第${currentChapterNo}章已保存（未执行后处理）`);
       } catch (error) {
         if (isCurrentScope())
           errorMessage.value = presentErrorFromCaught(error, '章节已保存，但后处理失败');
@@ -458,18 +513,12 @@ async function handleSaveChapter(payload: ChapterEditSubmission): Promise<boolea
   } catch (error) {
     if (isCurrentScope()) {
       const saveError = presentErrorFromCaught(error, '更新章节失败');
-      const code = (error as { code?: number; response?: { status?: number } })?.code;
-      if (
-        code === 1307 ||
-        (error as { response?: { status?: number } })?.response?.status === 409
-      ) {
-        await loadWorkspace();
-      }
+      if (isChapterConflict(error)) await loadWorkspace();
       if (isCurrentScope()) errorMessage.value = saveError;
     }
     return false;
   } finally {
-    savingChapterNo.value = null;
+    if (isCurrentScope()) savingChapterNo.value = null;
   }
 }
 
@@ -805,7 +854,8 @@ async function handleOpenWritingOptimizeDialog(chapter: ChapterItem) {
     return;
   }
   // 保存后章节对象可能已刷新（updatedAt 变化），取最新一份，避免精修基于旧版本
-  const fresh = chapters.value.find((item) => item.chapterNo === chapter.chapterNo) ?? chapter;
+  const fresh = findChapter(chapter);
+  if (!fresh) return;
   writingOptimizingChapter.value = fresh;
   showWritingOptimizeModal.value = true;
 }
@@ -822,7 +872,8 @@ async function handleOpenWorkbenchDialog(chapter: ChapterItem) {
   if (!(await ensureChapterSavedBeforeOptimize(chapter.chapterNo))) {
     return;
   }
-  const fresh = chapters.value.find((item) => item.chapterNo === chapter.chapterNo) ?? chapter;
+  const fresh = findChapter(chapter);
+  if (!fresh) return;
   workbenchChapter.value = fresh;
   showWorkbenchModal.value = true;
 }
@@ -834,34 +885,49 @@ function handleCloseWorkbenchDialog() {
 
 async function handleChapterContentApplied(updated: ChapterItem) {
   message.value = presentSuccess(`第${updated.chapterNo}章正文已更新`);
-  await loadWorkspace();
-  selectedChapterNo.value = updated.chapterNo;
+  if (await loadWorkspace()) {
+    selectedChapterNo.value = findChapter(updated)?.chapterNo ?? selectedChapterNo.value;
+  }
 }
 
-async function handleDeleteChapter(chapterNo: number) {
+async function handleDeleteChapter(chapterNo: number, basis: ChapterDeleteBasis) {
+  const revision = scopeRevision;
+  const project = projectId.value;
+  const isCurrent = () => scopeRevision === revision;
   errorMessage.value = '';
   message.value = '';
   try {
-    await apiClient.deleteChapter(projectId.value, chapterNo);
+    await apiClient.deleteChapter(project, chapterNo, basis);
+    if (!isCurrent()) return;
     message.value = presentSuccess(`第${chapterNo}章已删除`);
     await loadWorkspace();
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '删除章节失败');
+    if (!isCurrent()) return;
+    const failure = presentErrorFromCaught(error, '删除章节失败');
+    if (isChapterConflict(error)) await loadWorkspace();
+    if (isCurrent()) errorMessage.value = failure;
   }
 }
 
 async function handleRenumberChapters() {
+  const revision = scopeRevision;
+  const project = projectId.value;
+  const isCurrent = () => scopeRevision === revision;
   renumbering.value = true;
   errorMessage.value = '';
   message.value = '';
   try {
-    const result = await apiClient.renumberChapters(projectId.value);
+    const result = await apiClient.renumberChapters(project, chapterDirectoryVersion.value);
+    if (!isCurrent()) return;
     message.value = presentSuccess(`章节已重新编号，共调整 ${result.renumberedCount} 个章节`);
     await loadWorkspace();
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '章节重新编号失败');
+    if (!isCurrent()) return;
+    const failure = presentErrorFromCaught(error, '章节重新编号失败');
+    if (isChapterConflict(error)) await loadWorkspace();
+    if (isCurrent()) errorMessage.value = failure;
   } finally {
-    renumbering.value = false;
+    if (isCurrent()) renumbering.value = false;
   }
 }
 
@@ -945,12 +1011,33 @@ async function handleGenerateSummaries() {
   }
 }
 
+watch(
+  [projectId, draftScope],
+  ([project, scope]) => {
+    scopeRevision += 1;
+    workspaceRead += 1;
+    chapters.value = [];
+    chapterDirectoryVersion.value = undefined;
+    hasWorkspace.value = false;
+    selectedChapterNo.value = null;
+    savingChapterNo.value = null;
+    submitting.value = false;
+    renumbering.value = false;
+    showChapterHistory.value = false;
+    closeImportModal();
+    closeImportNovelModal();
+    if (project && scope) void loadWorkspace();
+  },
+  { immediate: true }
+);
+
 onMounted(() => {
-  void loadWorkspace();
   document.addEventListener('click', handleClickOutside);
 });
 
 onUnmounted(() => {
+  scopeRevision += 1;
+  workspaceRead += 1;
   document.removeEventListener('click', handleClickOutside);
   afterSaveSse.abort();
 });
@@ -1033,7 +1120,14 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
-        <button class="primary-button" type="button" @click="openImportModal">新增章节</button>
+        <button
+          class="primary-button"
+          type="button"
+          :disabled="!hasWorkspace"
+          @click="openImportModal"
+        >
+          新增章节
+        </button>
       </div>
     </div>
 
@@ -1059,33 +1153,21 @@ onUnmounted(() => {
       查看章节历史
     </button>
     <ChapterHistoryDialog
-      v-if="
-        showChapterHistory &&
-        selectedChapterNo !== null &&
-        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)
-      "
+      v-if="showChapterHistory && selectedChapter"
       :project-id="projectId"
-      :chapter-no="selectedChapterNo"
-      :current-title="
-        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.title ?? ''
-      "
-      :current-content="
-        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.content ?? ''
-      "
-      :current-hash="
-        chapters.find((chapter) => chapter.chapterNo === selectedChapterNo)?.contentHash
-      "
+      :chapter-no="selectedChapter.chapterNo"
+      :chapter-id="selectedChapter.chapterId"
+      :current-title="selectedChapter.title"
+      :current-content="selectedChapter.content"
+      :current-hash="selectedChapter.contentHash"
       @close="showChapterHistory = false"
-      @restored="
-        chapters = chapters.map((chapter) =>
-          chapter.chapterNo === $event.chapterNo ? $event : chapter
-        )
-      "
+      @restored="updateCommittedChapter"
     />
     <ChapterList
       ref="chapterListRef"
       :draft-scope="draftScope"
       :chapters="chapters"
+      :chapter-directory-version="chapterDirectoryVersion"
       :loading="loading"
       :personas="personas"
       :personas-loading="personasLoading"
@@ -1159,10 +1241,21 @@ onUnmounted(() => {
           </button>
         </header>
 
+        <p v-if="insertConflict" class="message message-error" role="alert">{{ insertConflict }}</p>
+        <button
+          v-if="insertConflict"
+          class="secondary-button"
+          type="button"
+          :disabled="loading"
+          @click="refreshInsertDirectory"
+        >
+          刷新目录并保留输入
+        </button>
         <ChapterImportForm
           ref="importFormRef"
           embedded
           :submitting="submitting"
+          :blocked="Boolean(insertConflict)"
           @submit="handleImportChapter"
         />
       </section>

@@ -3,13 +3,14 @@ post:
     - Projects
   summary: Create or update a chapter
   description: |
-    Saves chapter title and body. When `createOnly=true`, an existing chapter with the same number
-    causes a standard 409 conflict (code 1307); the saved chapter and the caller's unsaved draft
-    are both preserved. This is used when saving a draft that originated from a discussion whose
-    target chapter must still be new.
-    `expectedEditBasis` guards a manual edit with the saved title and SHA-256 body hash observed
-    when editing began. A missing or changed chapter causes a 409 conflict (code 1307).
+    Commits the chapter title, body, and corresponding history together. When `createOnly=true`,
+    an existing chapter with the same number causes a 409 conflict (code 1307). The saved chapter
+    and the author's draft are preserved. The writing workbench uses this when its target was new
+    when generation began.
+    `expectedEditBasis` guards a manual edit or generated draft with the saved title and SHA-256 body
+    hash observed when editing or generation began. A missing or changed chapter causes a 409 conflict (code 1307).
     Changes to summaries and other derived metadata do not change this basis.
+    Supplying the saved chapterId keeps the edit attached to that chapter when its directory number changes.
   security:
     - BearerAuth: []
   parameters:
@@ -47,13 +48,15 @@ post:
               type: object
               required: [title, contentHash]
               properties:
+                chapterId:
+                  type: string
                 title:
                   type: string
                 contentHash:
                   type: string
                   pattern: '^[0-9a-f]{64}$'
   responses:
-    '200':
+    '201':
       description: Saved chapter
       content:
         application/json:
@@ -65,6 +68,8 @@ post:
                 properties:
                   chapterNo:
                     type: integer
+                  chapterId:
+                    type: string
                   contentChanged:
                     type: boolean
     '400':
@@ -72,10 +77,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      description: An authenticated account is required.
+    '404':
+      description: The project is missing or the caller lacks write access.
     '409':
       description: Chapter already exists or manual-edit basis changed (code 1307)
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The chapter commit failed. Previously saved body and history remain readable.

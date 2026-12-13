@@ -32,7 +32,10 @@ export function createSseStreamContext(req: Request, res: Response): SseStreamCo
     abortController.abort();
   };
 
-  req.on('close', markAborted);
+  req.on('close', () => {
+    // Node 在完整读完请求体后也会发出 close，响应流此时仍可继续。
+    if (!req.complete || req.aborted) markAborted();
+  });
   res.on('close', markAborted);
 
   if (typeof req.socket?.setNoDelay === 'function') {

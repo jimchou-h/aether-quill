@@ -6,6 +6,7 @@ import { confirmAction } from '../../composables/useAppConfirm';
 const props = defineProps<{
   projectId: string;
   chapterNo: number;
+  chapterId?: string;
   currentTitle: string;
   currentContent: string;
   currentHash?: string;
@@ -27,7 +28,7 @@ onUnmounted(() => {
   mounted = false;
 });
 watch(
-  () => [props.projectId, props.chapterNo] as const,
+  () => [props.projectId, props.chapterNo, props.chapterId] as const,
   async ([projectId, chapterNo]) => {
     const token = ++request;
     loading.value = true;
@@ -73,9 +74,12 @@ watch(compared, async (id) => {
 });
 async function restore() {
   if (!selected.value || restoring.value) return;
-  const { projectId, chapterNo, currentTitle, currentContent, currentHash } = props;
+  const { projectId, chapterNo, chapterId, currentTitle, currentContent, currentHash } = props;
   const versionId = selected.value;
-  const sameScope = () => mounted && props.projectId === projectId && props.chapterNo === chapterNo;
+  const sameScope = () =>
+    mounted &&
+    props.projectId === projectId &&
+    (chapterId ? props.chapterId === chapterId : props.chapterNo === chapterNo);
   restoring.value = true;
   error.value = '';
   try {
@@ -100,6 +104,7 @@ async function restore() {
     const chapter = await apiClient.restoreChapterVersion(projectId, chapterNo, versionId, {
       title: currentTitle,
       contentHash: hash,
+      chapterId,
     });
     if (!sameScope()) return;
     emit('restored', chapter);

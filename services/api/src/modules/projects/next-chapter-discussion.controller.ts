@@ -11,15 +11,19 @@ import {
   Put,
   Request,
   Res,
+  UnauthorizedException,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { ragGatewayHeaders } from '../auth/rag-gateway-auth';
 import { createSseStreamContext } from '../../common/sse-stream.util';
 import type { DiscussionEvidenceRef } from '@aether-quill/config';
 import { NextChapterDiscussionService } from './next-chapter-discussion.service';
 import type { DiscussionHistoryMessage } from './next-chapter-discussion.prompt.util';
 import { ProjectsService } from './projects.service';
+import { ProjectAccessInterceptor } from './project-access.interceptor';
 
 interface AuthenticatedRequest extends ExpressRequest {
   user?: { userId: string; email: string; name: string };
@@ -77,6 +81,7 @@ interface DiscussionDraftBody {
 }
 
 @Controller('api/projects')
+@UseInterceptors(ProjectAccessInterceptor)
 export class NextChapterDiscussionController {
   constructor(
     private readonly discussion: NextChapterDiscussionService,
@@ -166,9 +171,11 @@ export class NextChapterDiscussionController {
     },
     @Request() req: AuthenticatedRequest
   ) {
+    const userId = req.user?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) throw new UnauthorizedException();
     return this.discussion.adoptOutline({
       projectId: id,
-      userId: req.user?.userId ?? '',
+      userId,
       targetChapterNo: body?.targetChapterNo,
       outlineText: body?.outlineText ?? '',
       goal: body?.goal ?? '',
@@ -190,7 +197,10 @@ export class NextChapterDiscussionController {
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
   ): Promise<void> {
-    const userId = req.user?.userId ?? '';
+    const userId = req.user?.userId;
+    if (!userId) throw new UnauthorizedException();
+    this.projects.checkAccess(id, userId, ['owner', 'editor']);
+    if (req.aborted || res.destroyed) return;
     const task = body?.task ?? {};
     const chapterNo = Math.trunc(Number(task.chapterNo));
     const confirmedOutlineText = String(body?.confirmedOutlineText ?? '').trim();
@@ -209,6 +219,7 @@ export class NextChapterDiscussionController {
       Array.isArray(body?.selectedEventIds) ? body.selectedEventIds : task.selectedEventIds
     );
 
+    if (req.aborted || res.destroyed) return;
     const sse = createSseStreamContext(req, res);
     if (reconciled.reselected) {
       // 复核改变了依据集合时，提示必须活到生成结束：编排器错误替代不了这条业务信号。
@@ -223,7 +234,8 @@ export class NextChapterDiscussionController {
         `${this.discussion.getRagOrchestratorUrl()}/api/generate/draft`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...ragGatewayHeaders(id) },
+          redirect: 'error',
           signal: sse.abortSignal,
           body: JSON.stringify({
             projectId: id,
@@ -317,6 +329,8 @@ export class NextChapterDiscussionController {
     },
     @Request() req: AuthenticatedRequest
   ) {
+    const userId = req.user?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) throw new UnauthorizedException();
     return this.summaries.updateManualSummary(
       id,
       Number(chapterNo),
@@ -328,7 +342,7 @@ export class NextChapterDiscussionController {
         expectedVersion: body?.expectedVersion,
         expectedChapterUpdatedAt: body?.expectedChapterUpdatedAt,
       },
-      req.user?.userId ?? ''
+      userId
     );
   }
 }

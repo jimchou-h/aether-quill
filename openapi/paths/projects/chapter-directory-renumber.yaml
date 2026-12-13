@@ -1,0 +1,39 @@
+post:
+  tags: [Projects]
+  summary: Renumber the chapter directory
+  description: Renumbers chapters in existing directory order while preserving chapter identities.
+  security:
+    - BearerAuth: []
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+  requestBody:
+    content:
+      application/json:
+        schema:
+          type: object
+          properties:
+            expectedDirectoryVersion: { type: string, pattern: '^[0-9a-f]{64}$' }
+  responses:
+    '201':
+      description: The directory order was committed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    required: [renumberedCount]
+                    properties:
+                      renumberedCount: { type: integer, minimum: 0 }
+    '401': { description: An authenticated account is required. }
+    '404': { description: The project is missing or the caller lacks write access. }
+    '409':
+      description: The chapter directory changed after the renumbering basis was captured (code 1307).
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500': { description: The directory update failed to commit. }

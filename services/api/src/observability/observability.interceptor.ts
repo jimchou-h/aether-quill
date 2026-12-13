@@ -1,4 +1,10 @@
-import { Injectable, NestInterceptor, ExecutionContext, CallHandler } from '@nestjs/common';
+import {
+  Injectable,
+  NestInterceptor,
+  ExecutionContext,
+  CallHandler,
+  HttpException,
+} from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { LoggerService } from './logger.service';
@@ -51,20 +57,21 @@ export class ObservabilityInterceptor implements NestInterceptor {
         },
         error: (err: Error) => {
           const durationMs = Date.now() - startTime;
+          const statusCode = err instanceof HttpException ? err.getStatus() : 500;
 
           this.metrics.increment('http_responses_total', {
             method,
             path,
-            status: '500',
+            status: String(statusCode),
           });
           this.metrics.increment('errors_total', { type: 'unhandled' });
 
-          this.logger.error(`${method} ${path} 500`, {
+          this.logger.error(`${method} ${path} ${statusCode}`, {
             requestId,
             traceId,
             method,
             path,
-            statusCode: 500,
+            statusCode,
             durationMs,
             error: err.message,
           });

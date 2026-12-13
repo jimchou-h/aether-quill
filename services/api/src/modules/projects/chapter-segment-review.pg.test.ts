@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { PrismaClient } from '@prisma/client';
@@ -19,21 +20,38 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
   const prompts: string[] = [];
   const previousDatabaseUrl = process.env.DATABASE_URL;
   try {
-    const sql = await readFile(
-      resolve(
-        __dirname,
-        '../../../prisma/migrations/20261212000000_chapter_review_sessions/migration.sql'
-      ),
-      'utf8'
+    await promisify(execFile)(
+      process.execPath,
+      [
+        require.resolve('prisma'),
+        'migrate',
+        'deploy',
+        '--schema',
+        resolve(__dirname, '../../../prisma/schema.prisma'),
+      ],
+      { env: { ...process.env, DATABASE_URL: url.toString() } }
     );
-    for (const statement of sql
-      .split(';')
-      .map((part) => part.trim())
-      .filter(Boolean))
-      await client.$executeRawUnsafe(statement);
+    const originalChapter = {
+      id: 'c',
+      chapterNo: 1,
+      title: '章',
+      content: '第一段。\n\n第二段。',
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    await client.project.create({
+      data: {
+        id: 'p',
+        name: '合成项目',
+        createdAt: originalChapter.updatedAt,
+        updatedAt: originalChapter.updatedAt,
+        chapters: { create: originalChapter },
+      },
+    });
+    process.env.DATABASE_URL = url.toString();
     const create = () => {
       const service = Object.create(ProjectsService.prototype) as ProjectsService;
       Object.assign(service, {
+        prisma: client,
         reviewRepository: new PgReviewSessionRepository(client),
         checkAccess: () => undefined,
         getProjectOrThrow: () => ({}),
@@ -42,14 +60,7 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
           [
             'p',
             {
-              chapters: [
-                {
-                  chapterNo: 1,
-                  title: '章',
-                  content: '第一段。\n\n第二段。',
-                  updatedAt: new Date('2026-01-01'),
-                },
-              ],
+              chapters: [{ ...originalChapter, chapterId: originalChapter.id }],
             },
           ],
         ]),
@@ -123,7 +134,13 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
     const stored = await new PgReviewSessionRepository<
       null,
       { runtime: { states: Array<{ entries: Array<[string, unknown]> }> } }
-    >(client).get({ id: first.id, projectId: 'p', chapterNo: 1, userId: 'u' });
+    >(client).get({
+      id: first.id,
+      projectId: 'p',
+      chapterNo: 1,
+      chapterId: originalChapter.id,
+      userId: 'u',
+    });
     const entries = stored?.checkpoint.runtime.states.flatMap((state) => state.entries) ?? [];
     assert.ok(
       entries.some(
@@ -181,16 +198,15 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
     assert.ok('status' in completed && 'completedDraft' in completed);
     assert.equal(completed.status, 'complete');
     assert.equal(completed.completedDraft, '成稿1\n\n成稿3');
-    await client.$executeRawUnsafe(
-      'CREATE TABLE chapters (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chapter_no INTEGER NOT NULL, content TEXT NOT NULL, updated_at TIMESTAMP(3) NOT NULL, UNIQUE(project_id, chapter_no))'
-    );
-    await client.$executeRawUnsafe(
-      "INSERT INTO chapters (id, project_id, chapter_no, content, updated_at) VALUES ('c', 'p', 1, '安全正文', '2026-01-02T00:00:00Z')"
-    );
+    const preparedDate = new Date('2026-01-02T00:00:00Z');
+    await client.chapter.update({
+      where: { id: originalChapter.id },
+      data: { content: '安全正文', updatedAt: preparedDate },
+    });
     const repo = new PgReviewSessionRepository<Record<string, unknown>, Record<string, unknown>>(
       client
     );
-    const base = new Date('2026-01-01T00:00:00Z').toISOString();
+    const base = originalChapter.updatedAt.toISOString();
     const session = {
       id: 'apply-s',
       segments: ['一', '二'],
@@ -209,6 +225,7 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
       id: 'apply-s',
       projectId: 'p',
       chapterNo: 1,
+      chapterId: originalChapter.id,
       userId: 'u',
       revision: 2,
       status: 'generating',
@@ -223,14 +240,12 @@ test('真实 PG 会话跨服务恢复并安全继续', { skip: !process.env.REVI
         activeKind: 'apply',
         applyPrepared: {
           contentHash: hashChapterContent('安全正文'),
-          updatedAt: new Date('2026-01-02T00:00:00Z').toISOString(),
+          updatedAt: preparedDate.toISOString(),
         },
       },
       createdAt: base,
       updatedAt: base,
     });
-    Object.assign(restarted, { prisma: client });
-    process.env.DATABASE_URL = url.toString();
     const recovered = await restarted.applySegmentReview('p', 1, 'apply-s', 0, 'apply', 'u');
     assert.equal(recovered.status, 'applied');
     assert.equal(recovered.chapter.content, '安全正文');

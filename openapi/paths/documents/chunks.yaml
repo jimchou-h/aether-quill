@@ -2,7 +2,7 @@ get:
   tags:
     - Documents
   summary: Get document chunks
-  description: Get all chunks for a document
+  description: Read published chunks as an owner, editor, or viewer of the document's project
   security:
     - BearerAuth: []
   parameters:
@@ -11,7 +11,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Chunks retrieved
@@ -19,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -31,10 +30,10 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Document not found
+      description: Document not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

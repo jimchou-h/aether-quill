@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { chapterSummaryFingerprint } from '@aether-quill/config';
 
 import { hashChapterContent } from './chapter-content-hash.util';
 import { ProjectsService, type ChapterRecord } from './projects.service';
@@ -19,8 +20,13 @@ interface ServiceInternals {
   relationEventsStore: Map<string, unknown>;
   identityRelationsStore: Map<string, unknown>;
   reservedProjectRouteNames: Set<string>;
-  persistStateAndAwaitPgSync: (scope: unknown) => Promise<void>;
-  indexChapterSummaryVector: (projectId: string, chapter: ChapterRecord) => Promise<void>;
+  persistStateAndAwaitPgSync: (scope: { onDurable?: () => void }) => Promise<void>;
+  indexChapterSummaryVector: (projectId: string, chapter: ChapterRecord) => Promise<boolean>;
+  writeSummaryChangeJson: () => void;
+  runContentSafetyForText: (
+    projectId: string,
+    text: string
+  ) => Promise<{ blocked: boolean; text: string }>;
 }
 
 function makeService(chapters: ChapterRecord[]) {
@@ -36,9 +42,11 @@ function makeService(chapters: ChapterRecord[]) {
   internals.relationEventsStore = new Map();
   internals.identityRelationsStore = new Map();
   internals.reservedProjectRouteNames = new Set();
-  internals.persistStateAndAwaitPgSync = async () => {};
-  internals.indexChapterSummaryVector = async () => {};
-  return { service, chapters };
+  internals.persistStateAndAwaitPgSync = async (scope) => scope.onDurable?.();
+  internals.indexChapterSummaryVector = async () => true;
+  internals.writeSummaryChangeJson = () => undefined;
+  internals.runContentSafetyForText = async (_projectId, text) => ({ blocked: false, text });
+  return { service, chapters, internals };
 }
 
 function manualChapter(
@@ -108,9 +116,10 @@ describe('手动章节编辑基准', () => {
     const persist = new Promise<void>((resolve) => {
       release = resolve;
     });
-    (service as unknown as ServiceInternals).persistStateAndAwaitPgSync = async () => {
+    (service as unknown as ServiceInternals).persistStateAndAwaitPgSync = async (scope) => {
       enter();
       await persist;
+      scope.onDurable?.();
     };
     const pending = service.upsertChapter(PROJECT_ID, {
       chapterNo: 1,
@@ -169,5 +178,66 @@ describe('手动章节编辑基准', () => {
     });
     assert.equal(saved.title, '修改后的标题');
     assert.equal(saved.summary, chapter.summary);
+  });
+});
+
+describe('正式章节提交', () => {
+  it('正文版本时间单调递增，旧时间基准仍拒绝改稿', async () => {
+    const future = new Date('2100-01-01T00:00:00.000Z');
+    const chapter = manualChapter(BASE_AT, future);
+    const { service } = makeService([chapter]);
+    await service.upsertChapter(PROJECT_ID, {
+      chapterNo: 1,
+      title: chapter.title,
+      content: '先保存的正文',
+    });
+    assert.equal(chapter.updatedAt.getTime(), future.getTime() + 1);
+    await assert.rejects(
+      service.applyChapterOptimization(PROJECT_ID, 1, {
+        draftText: '作者准备应用的候选正文，与先前版本使用同一编辑基准。',
+        expectedChapterUpdatedAt: future.toISOString(),
+      }),
+      (error: { getStatus: () => number; getResponse: () => { code: number } }) =>
+        error.getStatus() === 400 && error.getResponse().code === 1307
+    );
+  });
+
+  it('改稿前等待安全检查时提交的锁定和人工摘要照常保留', async () => {
+    const chapter = manualChapter(BASE_AT, LATER_AT);
+    const { service, internals } = makeService([chapter]);
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const safety = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    internals.runContentSafetyForText = async (_projectId, text) => {
+      entered();
+      await safety;
+      return { blocked: false, text };
+    };
+    const pending = service.applyChapterOptimization(PROJECT_ID, 1, {
+      draftText: '放行后提交的安全改稿，应用时保留作者单独保存的信息。',
+      expectedChapterUpdatedAt: chapter.updatedAt.toISOString(),
+    });
+    await started;
+    try {
+      await service.setChapterLock(PROJECT_ID, 1, true);
+      await service.updateChapterSummaryManual(PROJECT_ID, 1, {
+        plot: '复核期间的新摘要',
+        characters: '阿蘅',
+        openThreads: '无',
+        expectedVersion: chapterSummaryFingerprint(chapter.summary),
+      });
+    } finally {
+      release();
+      await pending;
+    }
+    assert.ok(chapter.isLocked);
+    assert.match(chapter.summary, /复核期间的新摘要/);
+    assert.equal(chapter.summarySource, 'manual');
+    assert.match(chapter.content, /放行后提交/);
   });
 });

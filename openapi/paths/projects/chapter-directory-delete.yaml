@@ -1,0 +1,35 @@
+delete:
+  tags: [Projects]
+  summary: Remove a chapter from the directory
+  security:
+    - BearerAuth: []
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+    - { name: chapterNo, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    - { name: expectedDirectoryVersion, in: query, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+    - { name: chapterId, in: query, schema: { type: string } }
+    - { name: expectedChapterUpdatedAt, in: query, schema: { type: string, format: date-time } }
+  responses:
+    '200':
+      description: The chapter removal was committed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    required: [id]
+                    properties:
+                      id: { type: integer, description: Former chapter number. }
+    '401': { description: An authenticated account is required. }
+    '404': { description: The project or chapter is missing, or the caller lacks write access. }
+    '409':
+      description: The directory or selected chapter changed after the deletion basis was captured (code 1307).
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500': { description: The chapter removal failed to commit. }

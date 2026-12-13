@@ -1,0 +1,22 @@
+openapi: 3.0.3
+info:
+  title: Aether Quill Segment Review
+  version: 1.0.0
+paths:
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review:
+    $ref: '../paths/projects/chapter-optimize-segment-review.yaml'
+  /api/projects/{id}/knowledge/chapters/{chapterNo}/optimize/segment-review/stream:
+    $ref: '../paths/projects/chapter-optimize-segment-review-stream.yaml'
+components:
+  securitySchemes:
+    BearerAuth:
+      $ref: '../openapi.yaml#/components/securitySchemes/BearerAuth'
+  schemas:
+    SegmentReviewSession:
+      $ref: '../schemas/segment-review.yaml#/Session'
+    SegmentReviewPreview:
+      $ref: '../schemas/segment-review.yaml#/Preview'
+    SegmentReviewChange:
+      $ref: '../schemas/segment-review.yaml#/Change'
+    SegmentReviewEvent:
+      $ref: '../schemas/segment-review.yaml#/Event'

@@ -2,7 +2,7 @@ get:
   tags:
     - Documents
   summary: Get document
-  description: Get a single document by id
+  description: Read a document as an owner, editor, or viewer of its project
   security:
     - BearerAuth: []
   parameters:
@@ -11,7 +11,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Document retrieved
@@ -19,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -29,19 +28,19 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Document not found
+      description: Document not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 put:
   tags:
     - Documents
   summary: Update document
-  description: Update title, content, docType, and/or persona link of a document
+  description: Update a document as the owner or editor of its project and durably schedule indexing if indexable content changes
   security:
     - BearerAuth: []
   parameters:
@@ -50,7 +49,6 @@ put:
       required: true
       schema:
         type: string
-        format: uuid
   requestBody:
     required: true
     content:
@@ -77,7 +75,7 @@ put:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -87,25 +85,32 @@ put:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Document not found
+      description: Document not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+
+    '409':
+      description: Document changed concurrently (1206). Reload and retry the update.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 delete:
   tags:
     - Documents
   summary: Delete document
-  description: Delete a document
+  description: Delete a document as the owner or editor of its project
   security:
     - BearerAuth: []
   parameters:
@@ -114,7 +119,6 @@ delete:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Document deleted
@@ -122,20 +126,21 @@ delete:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
-                    type: 'null'
+                    nullable: true
+                    enum: [null]
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Document not found
+      description: Document not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

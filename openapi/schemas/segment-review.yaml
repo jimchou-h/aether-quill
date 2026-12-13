@@ -1,0 +1,181 @@
+Change:
+  type: object
+  required: [subject, field, value, evidence]
+  properties:
+    subject: { type: string }
+    field: { type: string }
+    value: { type: string }
+    evidence: { type: string }
+    timeline: { type: string }
+
+Start:
+  type: object
+  required: [action, clientRequestId]
+  properties:
+    action: { type: string, enum: [start] }
+    clientRequestId: { type: string, minLength: 1 }
+    instruction: { type: string }
+    appearingCharacters: { type: array, items: { type: string } }
+    selectedEventIds: { type: array, items: { type: string } }
+Continue:
+  type: object
+  required: [action, clientRequestId, sessionId, revision, expectedIndex, text]
+  properties:
+    action: { type: string, enum: [continue] }
+    clientRequestId: { type: string, minLength: 1 }
+    sessionId: { type: string, minLength: 1 }
+    revision: { type: integer, minimum: 0 }
+    expectedIndex: { type: integer, minimum: 0 }
+    text: { type: string, description: Text to confirm for the current segment. }
+    changes:
+      type: array
+      items: { $ref: '#/Change' }
+    stateUnknown: { type: boolean }
+Rewrite:
+  type: object
+  required: [action, clientRequestId, sessionId, revision, expectedIndex]
+  properties:
+    action: { type: string, enum: [rewrite] }
+    clientRequestId: { type: string, minLength: 1 }
+    sessionId: { type: string, minLength: 1 }
+    revision: { type: integer, minimum: 0 }
+    expectedIndex: { type: integer, minimum: 0 }
+CancelStart:
+  type: object
+  required: [action, startRequestId]
+  properties:
+    action: { type: string, enum: [cancel-start] }
+    startRequestId:
+      type: string
+      minLength: 1
+      description: Exact clientRequestId of the start to cancel, scoped to the author and chapter.
+SessionAction:
+  type: object
+  required: [action, clientRequestId, sessionId, revision]
+  properties:
+    action: { type: string, enum: [cancel, retry] }
+    clientRequestId: { type: string, minLength: 1 }
+    sessionId: { type: string, minLength: 1 }
+    revision: { type: integer, minimum: 0 }
+Apply:
+  type: object
+  required: [action, clientRequestId, sessionId, revision]
+  properties:
+    action: { type: string, enum: [apply] }
+    clientRequestId: { type: string, minLength: 1 }
+    sessionId: { type: string, minLength: 1 }
+    revision: { type: integer, minimum: 0 }
+    text:
+      { type: string, description: Optional final edited chapter after all segments are confirmed. }
+Request:
+  oneOf:
+    - $ref: '#/Start'
+    - $ref: '#/Continue'
+    - $ref: '#/Rewrite'
+    - $ref: '#/CancelStart'
+    - $ref: '#/SessionAction'
+    - $ref: '#/Apply'
+StreamRequest:
+  oneOf:
+    - $ref: '#/Start'
+    - $ref: '#/Continue'
+    - $ref: '#/Rewrite'
+
+Session:
+  type: object
+  required:
+    [
+      id,
+      revision,
+      status,
+      baseUpdatedAt,
+      operationId,
+      confirmed,
+      pending,
+      changes,
+      stateKnown,
+      inheritedState,
+      timelineOptions,
+      segmentTotal,
+      canRetry,
+    ]
+  properties:
+    id: { type: string }
+    revision: { type: integer, minimum: 0 }
+    status: { type: string, enum: [waiting, generating, complete, cancelled, failed, applied] }
+    baseUpdatedAt: { type: string, format: date-time }
+    operationId: { type: string }
+    confirmed: { type: array, items: { type: string } }
+    pending: { type: string }
+    pendingOriginal: { type: string, description: Exact source text of the pending saved split. }
+    chapterOriginal: { type: string, description: Original chapter snapshot for a complete review. }
+    completedDraft: { type: string, description: Merged confirmed segments for a complete review. }
+    changes:
+      type: array
+      items: { $ref: '#/Change' }
+    stateKnown: { type: boolean }
+    inheritedState: { type: string }
+    timelineOptions:
+      type: array
+      items:
+        type: object
+        required: [id, label]
+        properties:
+          id: { type: string }
+          label: { type: string }
+    segmentTotal: { type: integer, minimum: 0 }
+    canRetry:
+      { type: boolean, description: True when a failed generation ended and can be retried. }
+    chapter: { $ref: '../openapi.yaml#/components/schemas/WorkspaceChapter' }
+    postprocessWarning:
+      { type: string, description: Chapter committed but postprocessing was incomplete. }
+Result:
+  oneOf:
+    - $ref: '#/Session'
+    - type: object
+      required: [single]
+      properties:
+        single: { type: boolean, enum: [true] }
+Preview:
+  type: object
+  required: [pendingOriginal, segmentIndex, segmentTotal, operationId]
+  properties:
+    pendingOriginal: { type: string }
+    segmentIndex: { type: integer, minimum: 1 }
+    segmentTotal: { type: integer, minimum: 2 }
+    operationId: { type: string }
+Event:
+  description: JSON payload of an individual SSE data field. Only end carries a saved result.
+  oneOf:
+    - allOf:
+        - $ref: '#/Preview'
+        - type: object
+          required: [event]
+          properties:
+            event: { type: string, enum: [segment_start] }
+    - type: object
+      required: [event, stage]
+      properties:
+        event: { type: string, enum: [stage] }
+        stage: { type: string, enum: [draft, continuity] }
+    - type: object
+      required: [event, data]
+      properties:
+        event: { type: string, enum: [content] }
+        data: { type: string }
+    - type: object
+      required: [event, data]
+      properties:
+        event: { type: string, enum: [end] }
+        data: { $ref: '#/Result' }
+    - type: object
+      required: [event, data]
+      properties:
+        event: { type: string, enum: [error] }
+        data: { type: string }
+        status:
+          {
+            type: integer,
+            description: HTTP error status when available,
+            including 409 for revision conflicts.,
+          }

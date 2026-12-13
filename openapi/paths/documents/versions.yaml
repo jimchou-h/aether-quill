@@ -1,0 +1,34 @@
+get:
+  tags: [Documents]
+  summary: Read document versions as a project member
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    '200':
+      description: Document version history
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [version, title, content, createdAt]
+                      properties:
+                        version: { type: integer }
+                        title: { type: string }
+                        content: { type: string }
+                        createdAt: { type: string, format: date-time }
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'

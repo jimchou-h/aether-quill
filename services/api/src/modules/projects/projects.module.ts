@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { DocumentsModule } from '../documents/documents.module';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ProjectCoreModule } from '../project-core/project-core.module';
 import { PromptTemplatesModule } from '../prompt-templates/prompt-templates.module';
 import { TaskPromptsModule } from '../task-prompts/task-prompts.module';
 import { ProjectsController } from './projects.controller';
@@ -46,9 +47,10 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
   imports: [
     PrismaModule,
     AuthModule,
+    ProjectCoreModule,
     forwardRef(() => DocumentsModule),
     forwardRef(() => PromptTemplatesModule),
-    forwardRef(() => TaskPromptsModule),
+    TaskPromptsModule,
   ],
   controllers: [
     ProjectsController,
@@ -148,8 +150,8 @@ import type { NextChapterDiscussionProjectsPort } from './next-chapter-discussio
         gateway: OrchestratorNextChapterDiscussionGateway
       ) => {
         const port: NextChapterDiscussionProjectsPort = {
-          checkAccess: (projectId, userId) => {
-            projects.checkAccess(projectId, userId);
+          checkAccess: (projectId, userId, roles) => {
+            projects.checkAccess(projectId, userId, roles);
           },
           getChapters: (projectId) =>
             projects.getKnowledge(projectId).chapters.map((chapter) => ({

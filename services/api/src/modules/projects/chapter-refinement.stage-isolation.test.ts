@@ -21,6 +21,16 @@ import { after, before, describe, it } from 'node:test';
 import { OrchestratorRefinementGateway } from './chapter-refinement.gateway';
 import { isRefinementWritingStageTemplateKey } from '@aether-quill/config';
 
+const GATEWAY_TOKEN = 'synthetic-refinement-gateway-token';
+const previousGatewayToken = process.env.RAG_GATEWAY_TOKEN;
+before(() => {
+  process.env.RAG_GATEWAY_TOKEN = GATEWAY_TOKEN;
+});
+after(() => {
+  if (previousGatewayToken === undefined) delete process.env.RAG_GATEWAY_TOKEN;
+  else process.env.RAG_GATEWAY_TOKEN = previousGatewayToken;
+});
+
 const PROJECT_GUIDE_MARK = 'FROZEN_PROJECT_GUIDE_MARK';
 const STYLE_SAMPLE_MARK = 'FROZEN_STYLE_MARK';
 const PERSONA_MARK = 'FROZEN_PERSONA_MARK';
@@ -145,6 +155,7 @@ describe('B5 阶段隔离：真实网关 → 真实 orchestrator → 假 provide
     Object.assign(env, {
       NODE_ENV: 'test',
       RAG_ORCHESTRATOR_PORT: String(orchestratorPort),
+      RAG_GATEWAY_TOKEN: GATEWAY_TOKEN,
       DEEPSEEK_API_URL: `http://127.0.0.1:${providerPort}/v1`,
       SILICONFLOW_API_URL: `http://127.0.0.1:${providerPort}/v1`,
       PROVIDER_API_KEY: 'stage-isolation-only',
@@ -182,7 +193,10 @@ describe('B5 阶段隔离：真实网关 → 真实 orchestrator → 假 provide
           `${orchestratorUrl}/api/projects/stage-isolation-audit/context`,
           {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: {
+              'content-type': 'application/json',
+              'x-aq-rag-gateway-token': GATEWAY_TOKEN,
+            },
             body: JSON.stringify({ systemPromptText: PROJECT_GUIDE_MARK, chapters: [] }),
             signal: AbortSignal.timeout(1500),
           }

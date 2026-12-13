@@ -28,13 +28,19 @@ import {
   buildEmbeddingRetrievalQuery,
   buildGenerationRetrievalQuery,
   buildRetrievalQuery,
+  getKnowledgeRetrievalStatus,
   resolveChapterScopedEmbeddingQuery,
   resolveMemoryChapterSummaryEmbeddingQuery,
   type KnowledgeDocumentForMatch,
   type StructuredKnowledgeRetrievalResult,
   type KnowledgeRetrievalResult,
+  type KnowledgeRetrievalStatus,
 } from './knowledge-retrieval';
 import { extractPersonaDisplayName } from './persona-card-evidence';
+import {
+  documentRetrievalErrorDetails,
+  type DocumentReadCredentials,
+} from './document-batch-client';
 import {
   listPersonaCardsFromKnowledgeDocs,
   mapChaptersForStructuredKnowledgeMatch,
@@ -51,6 +57,7 @@ export type PreviewRetrievalModeParam = 'auto' | 'structured_only' | 'vector_onl
 
 export interface PreviewRetrievalRequest {
   projectId: string;
+  documentCredentials?: DocumentReadCredentials;
   prompt?: string;
   chapterNo?: number;
   useStructuredKb?: boolean;
@@ -93,6 +100,7 @@ export interface PreviewRetrievalResult {
   query: string;
   /** AQ-360：本次实际生效的检索模式（auto 已按数据情况归一为具体值） */
   retrievalMode: RetrievalMode;
+  retrievalStatus: KnowledgeRetrievalStatus;
   titleMatchedDocumentIds: string[];
   vectorDocumentIds: string[];
   mergedDocumentIds: string[];
@@ -209,6 +217,7 @@ export async function runPreviewRetrieval(
 
   // AQ-360：标题匹配（A）保留命中，向量检索（B）作为补足；无 structuredMatchingText 时 B 兜底，不再空证据
   let vectorPart: KnowledgeRetrievalResult | null = null;
+  let vectorUnavailable = false;
   if (wantVector) {
     const chapterScopedEmbeddingQuery =
       chapterNo > 0
@@ -231,10 +240,19 @@ export async function runPreviewRetrieval(
           reranker,
           projectId,
           vectorQueryText,
-          { apiBaseUrl, enrichFullDocuments: true, embeddingQuery }
+          {
+            apiBaseUrl,
+            documentCredentials: input.documentCredentials,
+            enrichFullDocuments: true,
+            embeddingQuery,
+          }
         );
       } catch (error) {
-        console.error('Preview retrieval vector supplement failed:', error);
+        console.error(
+          'Preview retrieval vector supplement failed:',
+          documentRetrievalErrorDetails(error)
+        );
+        vectorUnavailable = true;
       }
     }
   }
@@ -311,6 +329,9 @@ export async function runPreviewRetrieval(
     currentChapterNo: chapterNo > 0 ? chapterNo : undefined,
     maxCount: memoryMax,
     excludeChapterNos: recent.map((ch) => ch.chapterNo),
+    onUnavailable: () => {
+      vectorUnavailable = true;
+    },
   });
   for (const ch of memory) {
     items.push({
@@ -339,6 +360,10 @@ export async function runPreviewRetrieval(
     tokenUsed,
     query: structuredMatchingQuery || query || prompt,
     retrievalMode,
+    retrievalStatus: getKnowledgeRetrievalStatus(
+      mergedDocumentIds.length > 0 || memory.length > 0,
+      vectorUnavailable || vectorPart?.vectorUnavailable === true
+    ),
     titleMatchedDocumentIds,
     vectorDocumentIds,
     mergedDocumentIds,

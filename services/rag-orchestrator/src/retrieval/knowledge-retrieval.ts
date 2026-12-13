@@ -20,6 +20,7 @@ import {
   isWritingStyleInjectionTemplateKey,
 } from '@aether-quill/config';
 import { clampKnowledgeDocQuota } from '../context/generation-preferences';
+import type { DocumentReadCredentials } from './document-batch-client';
 import { Reranker } from './reranker';
 import {
   enrichVectorRetrieval,
@@ -51,6 +52,17 @@ export interface KnowledgeRetrievalResult {
   evidenceText: string;
   query: string;
   fullDocuments?: RetrievalFullDocument[];
+  vectorUnavailable?: boolean;
+}
+
+export type KnowledgeRetrievalStatus = 'matched' | 'no_match' | 'degraded';
+
+export function getKnowledgeRetrievalStatus(
+  hasMatches: boolean,
+  vectorUnavailable: boolean
+): KnowledgeRetrievalStatus {
+  if (vectorUnavailable) return 'degraded';
+  return hasMatches ? 'matched' : 'no_match';
 }
 
 /** 供 /api/generate 检索：用户 prompt +（可选）任务字段 + 项目侧摘要，单次拼接即 V1「query rewrite」 */
@@ -587,6 +599,8 @@ export async function retrieveKnowledgeForDraft(
     /** 仅用于向量 embedding；未传则与 `query` 相同 */
     embeddingQuery?: string;
     apiBaseUrl?: string;
+    documentCredentials?: DocumentReadCredentials;
+    signal?: AbortSignal;
     enrichFullDocuments?: boolean;
     /** 命中角色卡的 chunk 不进入普通证据（讨论类任务只用作者勾选的卡片）。 */
     excludePersonaCardDocs?: boolean;
@@ -606,12 +620,17 @@ export async function retrieveKnowledgeForDraft(
 
   const topK = options?.topK ?? 30;
   const topN = options?.topN ?? 10;
-  vectorStore.invalidateProject(projectId);
 
   const embedOpt = options?.embeddingQuery;
+  let vectorUnavailable = false;
   const retrieved = await vectorStore.retrieve({
     query: trimmed,
     projectId,
+    documentCredentials: options?.documentCredentials,
+    signal: options?.signal,
+    onUnavailable: () => {
+      vectorUnavailable = true;
+    },
     topK,
     minScore: resolveRetrievalMinScore(options?.minScore),
     ...(embedOpt !== undefined ? { embeddingQuery: embedOpt } : {}),
@@ -638,6 +657,7 @@ export async function retrieveKnowledgeForDraft(
   if (shouldEnrich && options?.apiBaseUrl) {
     const enriched = await enrichVectorRetrieval(options.apiBaseUrl, projectId, trimmed, reranked, {
       maxDocs: topN,
+      documentCredentials: options.documentCredentials,
     });
     return {
       chunks: enriched.chunks,
@@ -645,6 +665,7 @@ export async function retrieveKnowledgeForDraft(
       evidenceText: enriched.evidenceText || formatEvidence(reranked),
       query: trimmed,
       fullDocuments: enriched.fullDocuments,
+      ...(vectorUnavailable ? { vectorUnavailable: true } : {}),
     };
   }
 
@@ -654,6 +675,7 @@ export async function retrieveKnowledgeForDraft(
     evidenceText: formatEvidence(reranked),
     query: trimmed,
     fullDocuments: [],
+    ...(vectorUnavailable ? { vectorUnavailable: true } : {}),
   };
 }
 

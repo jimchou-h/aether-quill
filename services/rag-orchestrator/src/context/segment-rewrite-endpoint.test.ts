@@ -4,6 +4,7 @@ import express from 'express';
 import type { Server } from 'node:http';
 import { mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import axios from 'axios';
 import { VectorStore } from '../retrieval/vector-store';
@@ -13,7 +14,7 @@ test('generate endpoint applies segment anchors to final message and trace', asy
   let server: Server | undefined;
   let service: GenerationService | undefined;
   const originalCwd = process.cwd();
-  const tempCwd = mkdtempSync(join(originalCwd, 'node_modules', '.aq-segment-'));
+  const tempCwd = mkdtempSync(join(tmpdir(), 'aq-segment-'));
   const originalEnv = { ...process.env };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
@@ -39,6 +40,8 @@ test('generate endpoint applies segment anchors to final message and trace', asy
     return server;
   } as typeof listen;
   process.env.RAG_ORCHESTRATOR_PORT = '0';
+  const gatewayToken = 'synthetic-rag-gateway-token-for-tests';
+  process.env.RAG_GATEWAY_TOKEN = gatewayToken;
   process.env.QDRANT_URL = 'http://127.0.0.1:1';
   process.env.EMBEDDING_PROVIDER = 'siliconflow';
   process.env.EMBEDDING_MODEL = 'synthetic';
@@ -67,7 +70,10 @@ test('generate endpoint applies segment anchors to final message and trace', asy
     const post = async (path: string, body: unknown) => {
       const response = await fetch(base + path, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'x-aq-rag-gateway-token': gatewayToken,
+        },
         body: JSON.stringify(body),
       });
       const text = await response.text();
@@ -303,7 +309,7 @@ test('generate endpoint applies segment anchors to final message and trace', asy
         );
       }
     } finally {
-      await rm(tempCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm(tempCwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 });

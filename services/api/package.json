@@ -3,12 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "pnpm --filter @aether-quill/config run build && nest start --watch",
+    "dev": "pnpm --filter @aether-quill/config --filter @aether-quill/prompt-templates run build && nest start --watch",
     "build": "nest build && prisma generate",
     "start": "nest start",
     "start:prod": "node dist/main",
     "lint": "eslint src --ext .ts,.tsx",
-    "typecheck": "pnpm --filter @aether-quill/config run build && tsc --noEmit",
+    "typecheck": "pnpm --filter @aether-quill/config --filter @aether-quill/prompt-templates run build && tsc --noEmit",
     "test": "node ../../scripts/run-tests.mjs",
     "clean": "rm -rf dist node_modules",
     "db:generate": "prisma generate",
@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@aether-quill/config": "workspace:*",
+    "@aether-quill/prompt-templates": "workspace:*",
     "@nestjs/common": "^10.0.0",
     "@nestjs/core": "^10.0.0",
     "@nestjs/platform-express": "^10.0.0",

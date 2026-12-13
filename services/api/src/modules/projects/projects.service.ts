@@ -5,6 +5,7 @@ import {
   HttpException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   OnModuleInit,
   ServiceUnavailableException,
@@ -20,19 +21,26 @@ import {
 } from 'node:fs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
+import { Prisma } from '@prisma/client';
 import { captureChapterHistory } from './chapter-history.util';
-import {
-  ChapterSegmentReview,
-  type SegmentReviewView,
-  type SegmentReviewSession,
-} from './chapter-segment-review';
+import { ChapterSegmentReview, type SegmentReviewView } from './chapter-segment-review';
 import {
   REVIEW_CANCELLED_BEFORE_START,
-  createReviewSessionRepository,
   type ReviewKey,
-  type ReviewSessionRepository,
-  type ReviewSessionRecord,
+  type ReviewScope,
 } from './chapter-review-session.repository';
+import {
+  createSegmentReviewRepository,
+  segmentReviewStartKey,
+  toSegmentReviewView,
+  type PersistedSegmentReviewCheckpoint,
+  type SegmentReviewCallbacks,
+  type SegmentReviewRecord,
+  type SegmentReviewRepository,
+  type SegmentReviewRuntimeCheckpoint,
+  type SegmentReviewSnapshot,
+} from './chapter-segment-review.repository';
 import { runReviewAttempt, cancelReviewAttempt } from './chapter-review-attempt';
 import { dirname, join, resolve } from 'node:path';
 import axios from 'axios';
@@ -48,6 +56,7 @@ import {
   GENERATION_MODEL_ID_MAX_LENGTH,
   mergeContentSafetyRules,
   normalizeGenerationModelId,
+  resolveProjectUsageSigningSecret,
   resolveWritingGenerationTemperatureOverride,
   sanitizeProjectChapterReviewRules,
   sanitizeProjectContentSafetyRules,
@@ -105,8 +114,7 @@ import {
 import {
   buildSummaryLineFromSnapshot,
   isPersonaSnapshotCurrent,
-  renumberChapterStatesAfterDelete,
-  renumberChapterStatesByMap,
+  normalizePersonaSnapshot,
   resolvePersonaSnapshotAsOfChapter,
   snapshotFromLegacyState,
   upsertPersonaChapterState,
@@ -130,10 +138,7 @@ import {
   normalizePersonaGraphFields,
   personaAppearsInChapterContent,
   rebuildPersonaAppearancesFromChapters,
-  relinkAllRelationEvents,
   removeChapterFromAppearances,
-  renumberAppearancesAfterDelete,
-  renumberAppearancesAfterRenumber,
   unlinkRelationEventFromPersonas,
   updateAppearancesForChapter,
   countChapterAppearancesForName,
@@ -165,6 +170,7 @@ import { DocumentsService } from '../documents/documents.service';
 import { PromptTemplatesService } from '../prompt-templates/prompt-templates.service';
 import { TaskPromptsService } from '../task-prompts/task-prompts.service';
 import { AuthService } from '../auth/auth.service';
+import { ragGatewayRequestOptions } from '../auth/rag-gateway-auth';
 import { buildChaptersExportFilename, buildChaptersTxtExport } from './chapter-export.util';
 import { resolveUpstreamFailureMessage } from './orchestrator-error.util';
 import { createUtf8StreamDecoder } from '../../common/utf8-stream-decoder';
@@ -177,7 +183,6 @@ import {
   repairMissingContinuityTimelines,
   validateContinuityStateTail,
   type ContinuityStateChange,
-  type ContinuityStateSnapshot,
 } from './direct-rewrite-continuity-state';
 import {
   CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY,
@@ -277,21 +282,66 @@ import {
   type WriteChapterUsedRelationEvent,
 } from './write-chapter.util';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ProjectCoreService } from '../project-core/project-core.service';
+import type { ProjectMember, ProjectRecord } from '../project-core/project-core.types';
 import { usePostgresPersistence } from '../../persistence/use-postgres';
 import { removeLegacyEventCardsFromJson } from '../../persistence/remove-legacy-event-cards';
 import { createAsyncSerialQueue } from '../../persistence/async-serial-queue';
 import {
+  buildProjectSettingsData,
+  commitSummaryJobInPostgres,
+  failExpiredSummaryJobs,
+  changedGraphFields,
+  graphRecordChanges,
+  loadProjectGraphFromPostgres,
   loadWorkspaceFromPostgres,
-  syncPersonasToPostgres,
-  syncProjectChaptersToPostgres,
-  syncWorkspaceToPostgres,
+  lockProjectDerivedState,
+  persistChapterDirectoryChanges,
+  persistProjectGraphChanges,
+  persistProjectSettingsInPostgres,
+  readLockedDerivedChapter,
+  readPersistedChapterRow,
+  readProjectSettingsRow,
+  readSummaryJobRow,
+  renewSummaryJobLease,
   updateProjectOutlineInPostgres,
   upsertChapterInPostgres,
+  writeWorkbenchDraftKeyInPostgres,
   ChapterEditConflictError,
-  type SavedChapterText,
+  WORKSPACE_PG_FULL_TX_OPTIONS,
+  type FormalChapterBasis,
+  type GraphRecordChanges,
+  type PersistedChapter,
+  type PersistedSummaryJob,
+  type ProjectGraph,
 } from '../../persistence/workspace-pg-sync';
-import type { PersistedProjectState } from './persisted-workspace.types';
+import {
+  parseIdentityRelationsFromPg,
+  parseWorkbenchStructuredFromPg,
+  serializeIdentityRelationsForPg,
+  serializeWorkbenchStructuredForPg,
+} from '../../persistence/workspace-pg-extensions.util';
+import {
+  finishStructuredParseAttempt,
+  listStructuredParseAttempts,
+  startStructuredParseAttempt,
+} from '../../persistence/structured-parse-task.repository';
+import type {
+  PersistedProjectState,
+  StructuredParseAttempt,
+  StructuredParseTaskRecord,
+} from './persisted-workspace.types';
 import { hashChapterContent } from './chapter-content-hash.util';
+import {
+  getChapterDirectoryVersion,
+  identifyChapter,
+  type ChapterDirectoryVersionedEntry,
+} from './chapter-directory';
+import {
+  findWorkbenchDraft,
+  isLegacyWorkbenchChapter,
+  projectWorkbenchKnowledge,
+} from './workbench-legacy-draft';
 import {
   clampChapterSummaryMemoryCount,
   clampChapterSummaryPromptCount,
@@ -312,6 +362,7 @@ import {
   sliceContentTail,
 } from './project-settings.util';
 import {
+  applyProjectSettingsJsonExtensions,
   PROJECT_SETTINGS_JSON_EXTENSION_DEFAULTS,
   serializeProjectSettingsForJsonMirror,
 } from './project-settings.extensions';
@@ -348,20 +399,7 @@ function summaryInputFingerprint(
     .digest('hex');
 }
 
-export interface ProjectRecord {
-  id: string;
-  name: string;
-  description: string;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export interface ProjectMember {
-  userId: string;
-  projectId: string;
-  role: 'owner' | 'editor' | 'viewer';
-  createdAt: Date;
-}
+export type { ProjectMember, ProjectRecord } from '../project-core/project-core.types';
 
 export interface ProjectSettings {
   systemPromptText: string;
@@ -434,6 +472,7 @@ export interface ChapterPendingAction {
 }
 
 export interface ChapterRecord {
+  chapterId?: string;
   chapterHistoryId?: string;
   savedVersions?: Array<{
     id: string;
@@ -461,6 +500,29 @@ export interface ChapterRecord {
   isLocked: boolean;
 }
 
+function mapStoredChapter(projectId: string, chapter: PersistedChapter): ChapterRecord {
+  return {
+    ...chapter,
+    chapterId: identifyChapter(projectId, chapter),
+    contentHash:
+      typeof chapter.contentHash === 'string'
+        ? chapter.contentHash
+        : hashChapterContent(chapter.content),
+    summarySource: chapter.summarySource as ChapterSummarySource | undefined,
+    updatedAt: new Date(chapter.updatedAt),
+    summaryUpdatedAt: chapter.summaryUpdatedAt ? new Date(chapter.summaryUpdatedAt) : undefined,
+    isLocked: chapter.isLocked === true,
+  };
+}
+
+function storeChapter(chapter: ChapterRecord): PersistedChapter {
+  return {
+    ...chapter,
+    updatedAt: chapter.updatedAt.toISOString(),
+    summaryUpdatedAt: chapter.summaryUpdatedAt?.toISOString(),
+  };
+}
+
 function publicChapter<T extends ChapterRecord>(
   chapter: T
 ): Omit<T, 'chapterHistoryId' | 'savedVersions'> {
@@ -473,6 +535,7 @@ function publicChapter<T extends ChapterRecord>(
 export interface KnowledgeRecord {
   outlineSummary: string;
   chapters: ChapterRecord[];
+  chapterDirectoryVersion?: string;
   /** 工作台「解析结构化信息」暂存（无正文时不创建空章节） */
   workbenchStructuredByChapter?: Record<number, ChapterStructuredInfoPersisted>;
   indexVersion: number;
@@ -527,6 +590,78 @@ export interface SummaryJobRecord {
   createdAt: Date;
   completedAt: Date | null;
   errorMessage: string | null;
+}
+
+type ChapterSummaryPatch = Partial<
+  Pick<
+    ChapterRecord,
+    | 'summary'
+    | 'summarySource'
+    | 'summaryUpdatedAt'
+    | 'summaryContentVersion'
+    | 'summaryInputFingerprint'
+    | 'summaryIndexPending'
+    | 'summaryIdentityPending'
+  >
+>;
+
+type SummaryCommit<T> = {
+  result: T;
+  chapter?: ChapterSummaryPatch;
+  job?: { record: SummaryJobRecord; create?: boolean };
+  identityRelations?: PersonaIdentityRelationRecord[];
+  indexedAt?: Date;
+};
+
+function chapterSummaryBasis(chapter: ChapterRecord): string {
+  return JSON.stringify([
+    chapter.chapterId,
+    chapter.chapterHistoryId,
+    summaryInputFingerprint(chapter),
+    chapter.updatedAt.toISOString(),
+    chapter.summary,
+    chapter.summarySource,
+    chapter.summaryUpdatedAt?.toISOString(),
+    chapter.summaryContentVersion,
+    chapter.summaryInputFingerprint,
+  ]);
+}
+
+function serializeSummaryJob(job: SummaryJobRecord): PersistedSummaryJob {
+  return {
+    ...job,
+    createdAt: job.createdAt.toISOString(),
+    completedAt: job.completedAt?.toISOString() ?? null,
+  };
+}
+
+const SUMMARY_INTERRUPTED_MESSAGE = '摘要任务因服务中断，请重试';
+const SUMMARY_LEASE_REFRESH_MS = 30_000;
+
+class SummaryJobLeaseLostError extends Error {}
+
+function restoreSummaryJob(job: PersistedSummaryJob): SummaryJobRecord {
+  return {
+    id: job.id,
+    projectId: job.projectId,
+    scope: job.scope as SummaryJobScope,
+    chapterNo: job.chapterNo,
+    status: job.status as SummaryJobStatus,
+    totalChapters: job.totalChapters,
+    processedChapters: job.processedChapters,
+    chapterNos: job.chapterNos ?? [],
+    summaries: (job.summaries ?? []).map((summary) => ({
+      ...summary,
+      summarySource:
+        summary.summarySource === 'llm' || summary.summarySource === 'manual'
+          ? summary.summarySource
+          : 'fallback',
+    })),
+    ...(job.operationUsage ? { operationUsage: job.operationUsage } : {}),
+    createdAt: new Date(job.createdAt),
+    completedAt: job.completedAt ? new Date(job.completedAt) : null,
+    errorMessage: job.errorMessage,
+  };
 }
 
 interface WriteTaskInput {
@@ -614,29 +749,97 @@ type RestoredWorkspace = {
   summarizeJobs: Record<string, SummaryJobRecord[]>;
   relationEvents: Record<string, RelationEventRecord[]>;
   identityRelations: Record<string, PersonaIdentityRelationRecord[]>;
+  structuredParseTasks?: Record<string, StructuredParseAttempt[]>;
 };
 
-type WorkspacePgSyncScope =
-  | { type: 'full' }
-  | {
-      type: 'chapter';
-      projectId: string;
-      chapterNo: number;
-      includePersonas?: boolean;
-      expectedChapterText?: SavedChapterText;
-      stagedChapter?: ChapterRecord;
-      consumeWorkbenchDraft?: boolean;
-    }
-  | { type: 'project-knowledge'; projectId: string; includePersonas?: boolean }
-  | { type: 'outline'; projectId: string }
-  | { type: 'personas'; projectId: string };
+const STRUCTURED_PARSE_LEASE_MS = 150_000;
+const STRUCTURED_PARSE_INTERRUPTED = '结构化解析已中断，请重试';
+
+type StructuredParseInput =
+  | { mode: 'workbench'; goal?: string; pov?: string; mustInclude?: string[]; avoid?: string[] }
+  | { mode: 'chapter' };
+
+type StructuredParseChapter = Pick<
+  ChapterRecord,
+  'chapterNo' | 'title' | 'content' | 'summary' | 'updatedAt'
+> & {
+  chapterId?: string;
+  chapterHistoryId?: string | null;
+  savedVersions?: unknown;
+  summarySource?: string | null;
+  summaryUpdatedAt?: Date | null;
+  structuredInfo?: ChapterStructuredInfoPersisted;
+  isLocked?: boolean;
+};
+
+type StructuredParseState = {
+  chapter?: StructuredParseChapter;
+  draft?: ChapterStructuredInfoPersisted;
+};
+
+function structuredData(raw: unknown): ChapterStructuredInfoPersisted | undefined {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as ChapterStructuredInfoPersisted)
+    : undefined;
+}
+
+function structuredParseState(
+  chapter: StructuredParseChapter | undefined,
+  draft?: ChapterStructuredInfoPersisted
+): StructuredParseState {
+  if (chapter && isLegacyWorkbenchChapter(chapter)) {
+    return { draft: draft ?? chapter.structuredInfo };
+  }
+  return { chapter, draft };
+}
+
+function hasDiscussionDraft(draft: ChapterStructuredInfoPersisted | undefined): boolean {
+  return Boolean(draft?.discussionOutlineDigest || draft?.discussionEvidenceRefs?.length);
+}
+
+type ProjectMemberEdit =
+  | { type: 'assign'; userId: unknown; role: unknown }
+  | { type: 'remove'; userId: string };
+
+type ActivePersonaChange = { type: 'publish' | 'delete'; personaId: string };
+
+type StagedProjectMemberEdit = { members: ProjectMember[]; changed: boolean } & (
+  | { type: 'assign'; target: ProjectMember }
+  | { type: 'remove'; userId: string }
+);
+
+type WorkspaceChapterWrite = {
+  type: 'chapter';
+  projectId: string;
+  chapterNo: number;
+  formalBasis?: FormalChapterBasis;
+  stagedChapter?: ChapterRecord;
+  stagedPersonas?: ReadonlyMap<string, PersonaRecord>;
+  legacyPersonaContentHash?: string;
+  workbenchDraft?: ChapterStructuredInfoPersisted;
+  incrementIndexVersion?: boolean;
+  onDurable?: (indexVersion?: number) => void;
+};
 
 export interface ChapterUpsertPayload {
   chapterNo: number;
   title: string;
   content: string;
-  expectedEditBasis?: { title: string; contentHash: string };
+  expectedEditBasis?: { title: string; contentHash: string; chapterId?: string };
 }
+
+type ChapterDirectoryDraft = ProjectGraph & { knowledge: KnowledgeRecord };
+type ChapterDirectoryChange<T> = {
+  result: T;
+  changed: boolean;
+  rewrittenChapterIds?: ReadonlySet<string>;
+};
+type ChapterDirectoryDeleteBasis = {
+  expectedDirectoryVersion?: string;
+  chapterId?: string;
+  expectedChapterUpdatedAt?: string;
+};
+type ChapterDerivationBasis = { chapterNo: number; contentHash: string; chapterId?: string };
 
 type ChapterUpsertOptions = {
   postWriteMode?: 'auto' | 'defer';
@@ -644,11 +847,46 @@ type ChapterUpsertOptions = {
   historySource?: string;
 };
 
+type FormalChapterCandidate = {
+  chapter: ChapterRecord;
+  legacyPersonaBasis?: string;
+  workbenchDraft?: ChapterStructuredInfoPersisted;
+  incrementIndexVersion?: boolean;
+};
+
+function formalChapterBasis(chapter?: ChapterRecord, matchTimestamp = false): FormalChapterBasis {
+  if (!chapter) return { type: 'absent' };
+  return {
+    type: 'existing',
+    title: chapter.title,
+    content: chapter.content,
+    ...(chapter.chapterId ? { chapterId: chapter.chapterId } : {}),
+    ...(chapter.chapterHistoryId ? { chapterHistoryId: chapter.chapterHistoryId } : {}),
+    ...(matchTimestamp ? { updatedAt: new Date(chapter.updatedAt) } : {}),
+  };
+}
+
+function chapterAlreadyExists(chapterNo: number): ConflictException {
+  return new ConflictException({
+    code: 1307,
+    message: `第 ${chapterNo} 章已被其他流程保存，请保留草稿并重新核对`,
+    error: 'CHAPTER_ALREADY_EXISTS',
+  });
+}
+
 function chapterEditConflict(chapterNo: number): ConflictException {
   return new ConflictException({
     code: 1307,
     message: `第 ${chapterNo} 章的已保存标题或正文已变化，请核对后再保存`,
     error: 'CHAPTER_VERSION_CONFLICT',
+  });
+}
+
+function chapterDirectoryConflict(): ConflictException {
+  return new ConflictException({
+    code: 1307,
+    message: '章节目录或目标章已变化，请刷新核对后重试',
+    error: 'CHAPTER_DIRECTORY_CONFLICT',
   });
 }
 
@@ -682,53 +920,6 @@ function resolveSceneOperationId(value?: string): string {
   return value.toLowerCase();
 }
 
-export interface SegmentReviewCallbacks {
-  onSegmentStart: (info: {
-    pendingOriginal: string;
-    segmentIndex: number;
-    segmentTotal: number;
-    operationId: string;
-  }) => void;
-  onContent: (text: string) => void;
-  onStage?: (stage: 'draft' | 'continuity') => void;
-}
-
-interface SegmentReviewSnapshot {
-  projectId: string;
-  normalizedChapterNo: number;
-  chapterRef: Omit<ChapterOptimizeChapterRef, 'updatedAt'> & { updatedAt: string };
-  segments: Segment[];
-  plot: PlotContextResult;
-  instruction: string;
-  appearingCharacters?: string[];
-  relationEventRefs: ChapterOptimizeUsedRelationEvent[];
-  operationId: string;
-  traceId: string;
-  chapterSummaryForRetrieval: string;
-  writingStyleGuide: ReturnType<typeof buildFrozenWritingStyleGuide>;
-}
-interface SegmentReviewRuntimeCheckpoint {
-  states: ContinuityStateSnapshot[];
-  tails: Array<{ raw: string; allowed: string[]; timeline: string; requireTimeline: boolean }>;
-}
-interface PersistedSegmentReviewCheckpoint {
-  snapshot?: SegmentReviewSnapshot;
-  runtime?: SegmentReviewRuntimeCheckpoint;
-  session?: SegmentReviewSession;
-  attemptId?: string;
-  activeRevision?: number;
-  attemptFingerprint?: string;
-  applyFingerprint?: string;
-  activeKind?: string;
-  cancelId?: string;
-  cancelRevision?: number;
-  retryId?: string;
-  retryRevision?: number;
-  applyPrepared?: { contentHash: string; updatedAt: string };
-  postprocessWarning?: string;
-  requestHash?: string;
-}
-
 @Injectable()
 export class ProjectsService implements OnModuleInit {
   private segmentReviews?: Map<
@@ -742,73 +933,154 @@ export class ProjectsService implements OnModuleInit {
       runtime: () => SegmentReviewRuntimeCheckpoint;
     }
   >;
-  private reviewRepository?: ReviewSessionRepository<null, PersistedSegmentReviewCheckpoint>;
+  private reviewRepository?: SegmentReviewRepository;
   private segmentReviewControllers?: Map<string, AbortController>;
 
   private getReviewRepository() {
-    return (this.reviewRepository ??= createReviewSessionRepository<
-      null,
-      PersistedSegmentReviewCheckpoint
-    >(this.prisma, join(resolve(process.cwd()), 'data', 'chapter-review-sessions.json')));
+    return (this.reviewRepository ??= createSegmentReviewRepository(this.prisma));
   }
 
-  private reviewView(record: ReviewSessionRecord<null, PersistedSegmentReviewCheckpoint>) {
-    const session = record.checkpoint.session;
-    const pendingOriginal =
-      session?.pending && Array.isArray(session.segments) && Array.isArray(session.confirmed)
-        ? session.segments[session.confirmed.length]
-        : undefined;
-    let status = record.status;
-    if (status === REVIEW_CANCELLED_BEFORE_START) status = 'cancelled';
-    else if (status === 'waiting' && session && !session.pending) status = 'complete';
-    return {
-      id: record.id,
-      revision: record.revision,
-      status,
-      baseUpdatedAt: record.baseUpdatedAt,
-      operationId: record.checkpoint.snapshot?.traceId ?? record.operationId,
-      confirmed: session?.confirmed ?? [],
-      pending: session?.pending ?? '',
-      ...(typeof pendingOriginal === 'string' && pendingOriginal ? { pendingOriginal } : {}),
-      changes: session?.changes ?? [],
-      stateKnown: session?.stateKnown ?? false,
-      inheritedState: session?.inheritedState ?? '',
-      timelineOptions: session?.timelineOptions ?? [],
-      segmentTotal: session?.segmentTotal ?? 0,
-      ...(status === 'complete' && session
-        ? {
-            chapterOriginal: record.checkpoint.snapshot?.chapterRef?.content,
-            completedDraft: mergeSegmentDraftTexts(session.confirmed),
-          }
-        : {}),
-      canRetry:
-        record.status === 'failed' && record.checkpoint.activeKind !== 'apply' && Boolean(session),
-    };
-  }
-
-  private segmentReviewStartKey(
+  async assertSegmentReviewChapterIdentity(
     projectId: string,
     chapterNo: number,
     userId: string,
+    expectedChapterId: string
+  ) {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+  }
+
+  private async readSegmentReviewChapter(
+    projectId: string,
+    chapterNo: number,
+    expectedChapterId?: string
+  ) {
+    const chapter = await this.readCommittedChapterByNumber(
+      projectId,
+      this.normalizeChapterNo(chapterNo)
+    );
+    if (
+      expectedChapterId !== undefined &&
+      (!chapter || identifyChapter(projectId, chapter) !== expectedChapterId)
+    )
+      throw new ConflictException('章节目录已变更，请刷新后重新打开原章节');
+    return chapter;
+  }
+
+  private async findSegmentReview(
+    projectId: string,
+    chapter: ChapterRecord,
+    userId: string,
+    id?: string
+  ) {
+    const chapterId = identifyChapter(projectId, chapter);
+    const scope: ReviewScope = { projectId, chapterNo: chapter.chapterNo, chapterId, userId };
+    const repository = this.getReviewRepository();
+    const findBound = () => (id ? repository.get({ ...scope, id }) : repository.findLatest(scope));
+    const bound = await findBound();
+    if (bound) return bound;
+    const legacy = await repository.findIdentityCandidates(
+      scope,
+      chapter.updatedAt.toISOString(),
+      id
+    );
+    if (!legacy.length) return null;
+
+    // Dates narrow the committed read. The original hash and uniqueness establish identity.
+    const dates = [...new Set(legacy.map((entry) => entry.baseUpdatedAt))];
+    const chapters = usePostgresPersistence()
+      ? await this.prisma.chapter.findMany({
+          where: { projectId, updatedAt: { in: dates.map((date) => new Date(date)) } },
+          select: { id: true, content: true, updatedAt: true },
+        })
+      : (this.knowledgeStore.get(projectId)?.chapters ?? [])
+          .filter((entry) => dates.includes(entry.updatedAt.toISOString()))
+          .map((entry) => ({ ...entry, id: identifyChapter(projectId, entry) }));
+    const versions = chapters.map((entry) => ({
+      id: entry.id,
+      updatedAt: entry.updatedAt.toISOString(),
+      hash: hashChapterContent(entry.content),
+    }));
+    let unresolved = false;
+    for (const original of legacy) {
+      const matches = versions.filter(
+        (version) =>
+          version.updatedAt === original.baseUpdatedAt && version.hash === original.baseContentHash
+      );
+      if (matches.length === 1 && matches[0]?.id === chapterId) {
+        const binding = await repository.bind(original, original.revision, chapterId);
+        return binding ?? (await findBound());
+      }
+      if (
+        matches.length !== 1 &&
+        (original.chapterNo === chapter.chapterNo ||
+          matches.some((match) => match.id === chapterId))
+      )
+        unresolved = true;
+    }
+    if (unresolved) throw new ConflictException('旧逐段草稿已保留，暂时无法确认归属，请核对原章节');
+    return null;
+  }
+
+  private async segmentReviewActionKey(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    id: string
+  ): Promise<ReviewKey & { chapterId: string }> {
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo);
+    if (!chapter) throw new NotFoundException('章节不存在');
+    await this.findSegmentReview(projectId, chapter, userId, id);
+    return {
+      id,
+      projectId,
+      chapterNo: chapter.chapterNo,
+      chapterId: identifyChapter(projectId, chapter),
+      userId,
+    };
+  }
+
+  private async findLegacySegmentStart(
+    chapter: ChapterRecord,
+    scope: ReviewScope,
     startRequestId: string
-  ): ReviewKey {
-    const id = createHash('sha256')
-      .update(JSON.stringify([projectId, chapterNo, userId, startRequestId]))
-      .digest('hex');
-    return { id, projectId, chapterNo, userId };
+  ) {
+    const repository = this.getReviewRepository();
+    const candidates = await repository.findIdentityCandidates(
+      scope,
+      chapter.updatedAt.toISOString(),
+      undefined,
+      true
+    );
+    const record = candidates.find(
+      (entry) =>
+        entry.id ===
+        segmentReviewStartKey(scope.projectId, entry.chapterNo, scope.userId, startRequestId).id
+    );
+    if (!record || record.chapterId || record.status === REVIEW_CANCELLED_BEFORE_START)
+      return record;
+    const bound = await this.findSegmentReview(scope.projectId, chapter, scope.userId, record.id);
+    if (!bound) throw new ConflictException('旧逐段请求的原章节已变更，请重新打开原章节');
+    return bound;
   }
 
   private async generateSegmentReviewCheckpoint(
-    record: ReviewSessionRecord<null, PersistedSegmentReviewCheckpoint>,
+    record: SegmentReviewRecord,
     generate: (signal: AbortSignal) => Promise<PersistedSegmentReviewCheckpoint>
   ) {
-    const { id, projectId, chapterNo, userId } = record;
+    const { id, projectId, chapterNo, chapterId, userId } = record;
     const controller = new AbortController();
     const controllers = (this.segmentReviewControllers ??= new Map());
     controllers.set(id, controller);
     try {
       // A cancel can commit after the generation claim but before this process registers its signal.
-      const current = await this.getReviewRepository().get({ id, projectId, chapterNo, userId });
+      const current = await this.getReviewRepository().get({
+        id,
+        projectId,
+        chapterNo,
+        chapterId,
+        userId,
+      });
       if (!current || current.revision !== record.revision || current.status !== 'generating')
         throw new ConflictException('会话已变更');
       controller.signal.throwIfAborted();
@@ -826,7 +1098,8 @@ export class ProjectsService implements OnModuleInit {
     appearingCharacters?: string[],
     selectedEventIds?: string[],
     clientRequestId?: string,
-    callbacks?: SegmentReviewCallbacks
+    callbacks?: SegmentReviewCallbacks,
+    expectedChapterId?: string
   ) {
     if (!clientRequestId)
       return this.startSegmentReviewInMemory(
@@ -840,10 +1113,50 @@ export class ProjectsService implements OnModuleInit {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.ensureProjectState(projectId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
-    const chapter = this.knowledgeStore
-      .get(projectId)
-      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
-    if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
+    const chapter = await this.readSegmentReviewChapter(
+      projectId,
+      normalizedChapterNo,
+      expectedChapterId
+    );
+    if (!chapter) throw new BadRequestException('章节正文为空或不存在');
+    const chapterId = identifyChapter(projectId, chapter);
+    const hashRequest = (identity: { chapterId: string } | { normalizedChapterNo: number }) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify({
+            projectId,
+            ...identity,
+            instruction,
+            appearingCharacters,
+            selectedEventIds,
+          })
+        )
+        .digest('hex');
+    let requestHash = hashRequest({ chapterId });
+    let key = segmentReviewStartKey(
+      projectId,
+      normalizedChapterNo,
+      userId,
+      clientRequestId,
+      chapterId
+    );
+    const repository = this.getReviewRepository();
+    let record = await repository.get(key);
+    if (!record) {
+      record = (await this.findLegacySegmentStart(chapter, key, clientRequestId)) ?? null;
+      if (record) {
+        key = record;
+        requestHash = hashRequest({ normalizedChapterNo: record.chapterNo });
+      }
+    }
+    if (record) {
+      if (record.status === REVIEW_CANCELLED_BEFORE_START) return toSegmentReviewView(record);
+      if (record.checkpoint.requestHash !== requestHash)
+        throw new ConflictException('操作标识已用于其他请求');
+      if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
+        return toSegmentReviewView(record);
+    }
+    if (!chapter.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
     const optimizeConfig = this.resolveChapterOptimizeConfig(projectId);
     const execution = resolveOptimizeDraftExecution({
       rewriteMode: 'direct',
@@ -855,27 +1168,6 @@ export class ProjectsService implements OnModuleInit {
         .length < 2
     )
       return { single: true as const };
-    const requestHash = createHash('sha256')
-      .update(
-        JSON.stringify({
-          projectId,
-          normalizedChapterNo,
-          instruction,
-          appearingCharacters,
-          selectedEventIds,
-        })
-      )
-      .digest('hex');
-    const key = this.segmentReviewStartKey(projectId, normalizedChapterNo, userId, clientRequestId);
-    const repository = this.getReviewRepository();
-    let record = await repository.get(key);
-    if (record) {
-      if (record.status === REVIEW_CANCELLED_BEFORE_START) return this.reviewView(record);
-      if (record.checkpoint.requestHash !== requestHash)
-        throw new ConflictException('操作标识已用于其他请求');
-      if (record.status !== 'waiting' || record.checkpoint.session || record.revision !== 0)
-        return this.reviewView(record);
-    }
     const now = new Date().toISOString();
     try {
       if (!record) {
@@ -894,9 +1186,9 @@ export class ProjectsService implements OnModuleInit {
       }
     } catch (error) {
       const existing = await repository.get(key);
-      if (existing?.status === REVIEW_CANCELLED_BEFORE_START) return this.reviewView(existing);
+      if (existing?.status === REVIEW_CANCELLED_BEFORE_START) return toSegmentReviewView(existing);
       if (!existing || existing.checkpoint.requestHash !== requestHash) throw error;
-      return this.reviewView(existing);
+      return toSegmentReviewView(existing);
     }
     const result = await runReviewAttempt(
       repository,
@@ -914,7 +1206,8 @@ export class ProjectsService implements OnModuleInit {
             selectedEventIds,
             key.id,
             signal,
-            callbacks
+            callbacks,
+            chapter
           );
           if ('single' in view) throw new BadRequestException('章节分段已变化');
           const runtime = this.segmentReviews!.get(key.id)!;
@@ -927,7 +1220,7 @@ export class ProjectsService implements OnModuleInit {
         }),
       requestHash
     );
-    return this.reviewView(result);
+    return toSegmentReviewView(result);
   }
 
   private async startSegmentReviewInMemory(
@@ -939,14 +1232,16 @@ export class ProjectsService implements OnModuleInit {
     selectedEventIds?: string[],
     sessionId?: string,
     signal?: AbortSignal,
-    callbacks?: SegmentReviewCallbacks
+    callbacks?: SegmentReviewCallbacks,
+    committedChapter?: ChapterRecord
   ): Promise<SegmentReviewView | { single: true }> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const chapter =
+      committedChapter ?? knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!chapter?.content?.trim()) throw new BadRequestException('章节正文为空或不存在');
     const request = assertOptimizeDraftRequest({ rewriteMode: 'direct', instruction });
     const settings = this.settingsStore.get(projectId)!;
@@ -1341,7 +1636,7 @@ export class ProjectsService implements OnModuleInit {
         stateUnknown
       );
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const fingerprint = createHash('sha256')
       .update(JSON.stringify({ action: 'continue', text, expectedIndex, changes, stateUnknown }))
       .digest('hex');
@@ -1378,16 +1673,19 @@ export class ProjectsService implements OnModuleInit {
         return { ...record.checkpoint, session: runner.review.snapshot(sessionId) };
       }
     );
-    return this.reviewView(result);
+    return toSegmentReviewView(result);
   }
 
-  async getSegmentReview(projectId: string, chapterNo: number, userId: string) {
+  async getSegmentReview(
+    projectId: string,
+    chapterNo: number,
+    userId: string,
+    expectedChapterId?: string
+  ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const record = await this.getReviewRepository().findLatest({
-      projectId,
-      chapterNo: this.normalizeChapterNo(chapterNo),
-      userId,
-    });
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+    if (!chapter) return null;
+    const record = await this.findSegmentReview(projectId, chapter, userId);
     if (record?.checkpoint.snapshot) {
       const snapshot = record.checkpoint.snapshot;
       (this.authorOperations ??= new Map()).set(
@@ -1395,24 +1693,32 @@ export class ProjectsService implements OnModuleInit {
         snapshot.operationId
       );
     }
-    return record ? this.reviewView(record) : null;
+    return record ? toSegmentReviewView(record) : null;
   }
 
   async cancelSegmentReviewStart(
     projectId: string,
     chapterNo: number,
     startRequestId: string,
-    userId: string
+    userId: string,
+    expectedChapterId?: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = this.segmentReviewStartKey(
+    const chapter = await this.readSegmentReviewChapter(projectId, chapterNo, expectedChapterId);
+    if (!chapter) throw new NotFoundException('章节不存在');
+    let key = segmentReviewStartKey(
       projectId,
       this.normalizeChapterNo(chapterNo),
       userId,
-      startRequestId
+      startRequestId,
+      identifyChapter(projectId, chapter)
     );
     const repository = this.getReviewRepository();
     let record = await repository.get(key);
+    if (!record) {
+      record = (await this.findLegacySegmentStart(chapter, key, startRequestId)) ?? null;
+      if (record) key = record;
+    }
     if (!record) {
       const now = new Date().toISOString();
       try {
@@ -1428,7 +1734,7 @@ export class ProjectsService implements OnModuleInit {
           createdAt: now,
           updatedAt: now,
         });
-        return this.reviewView(cancelled);
+        return toSegmentReviewView(cancelled);
       } catch (error) {
         record = await repository.get(key);
         if (!record) throw error;
@@ -1438,7 +1744,7 @@ export class ProjectsService implements OnModuleInit {
     // The start claim and its first result are the only revisions this request may race.
     for (let attempt = 0; record && attempt < 3; attempt++) {
       if (record.status === 'cancelled' || record.status === REVIEW_CANCELLED_BEFORE_START)
-        return this.reviewView(record);
+        return toSegmentReviewView(record);
       const unclaimed = record.status === 'waiting' && record.revision === 0;
       const stillFirstAttempt =
         ['waiting', 'generating', 'failed'].includes(record.status) &&
@@ -1451,7 +1757,7 @@ export class ProjectsService implements OnModuleInit {
       });
       if (cancelled) {
         this.segmentReviewControllers?.get(key.id)?.abort();
-        return this.reviewView(cancelled);
+        return toSegmentReviewView(cancelled);
       }
       record = await repository.get(key);
     }
@@ -1469,12 +1775,12 @@ export class ProjectsService implements OnModuleInit {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const result = await cancelReviewAttempt(
       this.getReviewRepository(),
-      { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId },
+      await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId),
       revision,
       clientRequestId
     );
     this.segmentReviewControllers?.get(sessionId)?.abort();
-    return this.reviewView(result);
+    return toSegmentReviewView(result);
   }
 
   async retrySegmentReview(
@@ -1486,7 +1792,7 @@ export class ProjectsService implements OnModuleInit {
     clientRequestId: string
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
-    const key = { id: sessionId, projectId, chapterNo: this.normalizeChapterNo(chapterNo), userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const repository = this.getReviewRepository();
     const record = await repository.get(key);
     if (
@@ -1494,7 +1800,7 @@ export class ProjectsService implements OnModuleInit {
       record.checkpoint.retryId === clientRequestId &&
       record.checkpoint.retryRevision === revision
     )
-      return this.reviewView(record);
+      return toSegmentReviewView(record);
     if (
       !record ||
       record.revision !== revision ||
@@ -1508,7 +1814,7 @@ export class ProjectsService implements OnModuleInit {
       checkpoint: { ...record.checkpoint, retryId: clientRequestId, retryRevision: revision },
     });
     if (!recovered) throw new ConflictException('会话已变更');
-    return this.reviewView(recovered);
+    return toSegmentReviewView(recovered);
   }
 
   async applySegmentReview(
@@ -1522,7 +1828,7 @@ export class ProjectsService implements OnModuleInit {
   ) {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
-    const key = { id: sessionId, projectId, chapterNo: normalizedChapterNo, userId };
+    const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
     const repository = this.getReviewRepository();
     const record = await repository.get(key);
     if (!record) throw new NotFoundException('未找到逐段改写');
@@ -1536,9 +1842,8 @@ export class ProjectsService implements OnModuleInit {
     const applyFingerprint = createHash('sha256')
       .update(JSON.stringify({ action: 'apply', text: target }))
       .digest('hex');
-    let chapter = this.knowledgeStore
-      .get(projectId)
-      ?.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const readOriginalChapter = () => this.readChapterById(projectId, key.chapterId);
+    let chapter = await readOriginalChapter();
     if (!chapter) throw new NotFoundException('章节不存在');
     const sameAttempt =
       record.checkpoint.attemptId === clientRequestId &&
@@ -1551,7 +1856,7 @@ export class ProjectsService implements OnModuleInit {
       throw new ConflictException('操作标识已用于其他请求');
     if (record.status === 'applied' && sameAttempt)
       return {
-        ...this.reviewView(record),
+        ...toSegmentReviewView(record),
         chapter,
         ...(record.checkpoint.postprocessWarning
           ? { postprocessWarning: record.checkpoint.postprocessWarning }
@@ -1560,7 +1865,7 @@ export class ProjectsService implements OnModuleInit {
     if (record.status === 'generating' && sameAttempt && record.checkpoint.applyPrepared) {
       const durable = await this.segmentApplyDurableChapter(
         projectId,
-        normalizedChapterNo,
+        key.chapterId,
         record.checkpoint.applyPrepared
       );
       if (durable) {
@@ -1571,7 +1876,7 @@ export class ProjectsService implements OnModuleInit {
         });
         if (!recovered) throw new ConflictException('会话已变更');
         return {
-          ...this.reviewView(recovered),
+          ...toSegmentReviewView(recovered),
           chapter: { ...chapter, ...durable },
           postprocessWarning,
         };
@@ -1607,6 +1912,7 @@ export class ProjectsService implements OnModuleInit {
           draftText: target,
           expectedChapterUpdatedAt: record.baseUpdatedAt,
           preserveSummary: true,
+          expectedChapterId: key.chapterId,
         },
         userId,
         {
@@ -1624,19 +1930,20 @@ export class ProjectsService implements OnModuleInit {
           },
         }
       );
-      chapter = this.knowledgeStore
-        .get(projectId)!
-        .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+      chapter = (await readOriginalChapter()) ?? chapter;
     } catch (error) {
       let durable: { content: string; updatedAt: Date } | null = null;
       if (!committed && preparedApply) {
-        durable = await this.segmentApplyDurableChapter(
-          projectId,
-          normalizedChapterNo,
-          preparedApply
-        );
+        const versionConflict =
+          error instanceof ConflictException &&
+          (error.getResponse() as { error?: string }).error === 'CHAPTER_VERSION_CONFLICT';
+        if (versionConflict) {
+          await repository.save(key, claimRevision, { status: 'waiting' });
+          throw error;
+        }
+        durable = await this.segmentApplyDurableChapter(projectId, key.chapterId, preparedApply);
         if (!durable) {
-          const original = await this.segmentApplyDurableChapter(projectId, normalizedChapterNo, {
+          const original = await this.segmentApplyDurableChapter(projectId, key.chapterId, {
             contentHash: record.baseContentHash,
             updatedAt: record.baseUpdatedAt,
           });
@@ -1651,11 +1958,9 @@ export class ProjectsService implements OnModuleInit {
           checkpoint: { ...claimCheckpoint, postprocessWarning },
         });
         if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
-        chapter = this.knowledgeStore
-          .get(projectId)!
-          .chapters.find((item) => item.chapterNo === normalizedChapterNo)!;
+        chapter = (await readOriginalChapter()) ?? chapter;
         return {
-          ...this.reviewView(applied),
+          ...toSegmentReviewView(applied),
           chapter: durable ? { ...chapter, ...durable } : chapter,
           postprocessWarning,
         };
@@ -1665,17 +1970,17 @@ export class ProjectsService implements OnModuleInit {
     }
     const applied = await repository.save(key, claimRevision, { status: 'applied' });
     if (!applied) throw new ConflictException('会话已变更，请重新读取应用结果');
-    return { ...this.reviewView(applied), chapter };
+    return { ...toSegmentReviewView(applied), chapter };
   }
 
   private async segmentApplyDurableChapter(
     projectId: string,
-    chapterNo: number,
+    chapterId: string,
     prepared: { contentHash: string; updatedAt: string }
   ): Promise<{ content: string; updatedAt: Date } | null> {
     if (usePostgresPersistence()) {
-      const chapter = await this.prisma.chapter.findUnique({
-        where: { projectId_chapterNo: { projectId, chapterNo } },
+      const chapter = await this.prisma.chapter.findFirst({
+        where: { projectId, id: chapterId },
         select: { content: true, updatedAt: true },
       });
       return chapter &&
@@ -1687,7 +1992,7 @@ export class ProjectsService implements OnModuleInit {
     try {
       const persisted = JSON.parse(readFileSync(this.storagePath, 'utf8')) as PersistedProjectState;
       const chapter = persisted.knowledge[projectId]?.chapters.find(
-        (item) => item.chapterNo === chapterNo
+        (item) => identifyChapter(projectId, item) === chapterId
       );
       return chapter &&
         chapter.updatedAt === prepared.updatedAt &&
@@ -1711,12 +2016,7 @@ export class ProjectsService implements OnModuleInit {
   ): Promise<SegmentReviewView> {
     this.checkAccess(projectId, userId, ['owner', 'editor']);
     if (revision !== undefined && clientRequestId) {
-      const key = {
-        id: sessionId,
-        projectId,
-        chapterNo: this.normalizeChapterNo(chapterNo),
-        userId,
-      };
+      const key = await this.segmentReviewActionKey(projectId, chapterNo, userId, sessionId);
       const fingerprint = createHash('sha256')
         .update(JSON.stringify({ action: 'rewrite', expectedIndex }))
         .digest('hex');
@@ -1742,7 +2042,7 @@ export class ProjectsService implements OnModuleInit {
           }),
         fingerprint
       );
-      return this.reviewView(result);
+      return toSegmentReviewView(result);
     }
     const session = this.segmentReviews?.get(sessionId);
     if (
@@ -1810,12 +2110,17 @@ export class ProjectsService implements OnModuleInit {
       throw new BadRequestException('无效页码');
     if (cutoff && !/^\d+$/.test(cutoff)) throw new BadRequestException('无效查询快照');
     try {
-      const signature = createHmac('sha256', process.env.JWT_SECRET || 'aether-quill-secret-key')
+      const signature = createHmac('sha256', resolveProjectUsageSigningSecret())
         .update(`token-usage:${projectId}`)
         .digest('hex');
       const response = await axios.get(
         `${this.getRagOrchestratorUrl()}/api/projects/${encodeURIComponent(projectId)}/token-usage`,
-        { params: { page, cutoff }, headers: { 'x-aq-usage-signature': signature }, timeout: 5000 }
+        {
+          params: { page, cutoff },
+          headers: { 'x-aq-usage-signature': signature },
+          maxRedirects: 0,
+          timeout: 5000,
+        }
       );
       return response.data;
     } catch {
@@ -1850,18 +2155,23 @@ export class ProjectsService implements OnModuleInit {
     'write',
   ]);
 
-  private readonly projects: ProjectRecord[] = [];
-
-  private readonly members: ProjectMember[] = [];
+  private readonly projects: ProjectRecord[];
+  private readonly members: ProjectMember[];
+  private jsonWorkspaceUnreadable = false;
   private readonly settingsStore = new Map<string, ProjectSettings>();
+  private readonly jsonSettingsExtras = new Map<string, Record<string, unknown>>();
   private readonly personasStore = new Map<string, PersonaRecord[]>();
   private readonly knowledgeStore = new Map<string, KnowledgeRecord>();
+  private readonly structuredParseTasksStore = new Map<string, StructuredParseAttempt[]>();
+  private readonly activeStructuredParseAttempts = new Set<string>();
   private readonly indexJobsStore = new Map<string, IndexJobRecord[]>();
   private readonly summarizeJobsStore = new Map<string, SummaryJobRecord[]>();
   private readonly relationEventsStore = new Map<string, RelationEventRecord[]>();
   private readonly identityRelationsStore = new Map<string, PersonaIdentityRelationRecord[]>();
+  private readonly jsonDocumentCleanupProjectIds = new Set<string>();
   /** workspace PG 同步串行队列：全量/局部写共享，避免旧快照覆盖 */
   private readonly pgSyncQueue = createAsyncSerialQueue();
+  private jsonSettingsQueue?: ReturnType<typeof createAsyncSerialQueue>;
   private manualChapterQueue?: ReturnType<typeof createAsyncSerialQueue>;
   private summaryIndexQueue?: ReturnType<typeof createAsyncSerialQueue>;
   /** 最近访问项目的用户，供无 userId 的内部 sync（如内容安全改写）注入全局生成偏好 */
@@ -1872,6 +2182,11 @@ export class ProjectsService implements OnModuleInit {
 
   private persistenceResolve!: () => void;
   readonly persistenceReady: Promise<void>;
+  private workspaceInitialized = false;
+
+  get isWorkspaceInitialized(): boolean {
+    return this.workspaceInitialized;
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -1879,52 +2194,62 @@ export class ProjectsService implements OnModuleInit {
     private readonly documentsService: DocumentsService,
     @Inject(forwardRef(() => PromptTemplatesService))
     private readonly promptTemplatesService: PromptTemplatesService,
-    @Inject(forwardRef(() => TaskPromptsService))
+    @Inject(TaskPromptsService)
     private readonly taskPromptsService: TaskPromptsService,
-    private readonly authService: AuthService
+    private readonly authService: AuthService,
+    @Inject(ProjectCoreService)
+    private readonly projectCore = new ProjectCoreService(prisma)
   ) {
+    this.projects = projectCore.projects;
+    this.members = projectCore.members;
     this.persistenceReady = new Promise<void>((resolve) => {
       this.persistenceResolve = resolve;
     });
 
-    removeLegacyEventCardsFromJson(this.storagePath);
     if (usePostgresPersistence()) {
+      removeLegacyEventCardsFromJson(this.storagePath);
       return;
     }
 
     const restored = this.restoreStateFromDisk();
     if (restored) {
+      removeLegacyEventCardsFromJson(this.storagePath);
       this.applyRestoredWorkspace(restored);
+    } else {
+      this.projectCore.replaceCommitted([], []);
     }
 
     for (const project of this.projects) {
       this.ensureProjectState(project.id);
     }
 
-    if (!restored) {
+    if (!restored && !this.jsonWorkspaceUnreadable) {
       this.persistState();
     }
     this.persistenceResolve();
   }
 
   async onModuleInit() {
-    if (!usePostgresPersistence()) {
-      return;
-    }
     try {
-      const fromPg = await loadWorkspaceFromPostgres(this.prisma);
-      if (fromPg?.projects.length) {
-        this.applyRestoredWorkspace(this.mapPersistedToRuntime(fromPg));
-      } else {
-        console.warn(
-          '[persistence] PostgreSQL 中无项目数据。请运行 pnpm migrate:json-to-pg -- --confirm 完成灌库。'
-        );
+      if (usePostgresPersistence()) {
+        const fromPg = await loadWorkspaceFromPostgres(this.prisma);
+        if (fromPg) this.applyRestoredWorkspace(this.mapPersistedToRuntime(fromPg));
+        // Query planning verifies the tables exist even when the workspace has no rows.
+        await this.prisma.$queryRaw`
+          SELECT 1 FROM project_members, project_settings, chapters, summary_jobs,
+                        structured_parse_tasks, chapter_review_sessions, chapter_refinement_runs
+          LIMIT 0
+        `;
+        for (const project of this.projects) {
+          this.ensureProjectState(project.id);
+        }
+      } else if (this.jsonWorkspaceUnreadable) {
+        return;
       }
-      for (const project of this.projects) {
-        this.ensureProjectState(project.id);
-      }
+      await this.recoverInterruptedSummaryJobs();
+      this.workspaceInitialized = true;
     } catch (err) {
-      console.error('[persistence] workspace PG 初始化失败', err);
+      console.error('[persistence] 工作区初始化失败', err);
     } finally {
       this.persistenceResolve();
     }
@@ -1938,6 +2263,17 @@ export class ProjectsService implements OnModuleInit {
     return this.projects.filter((p) => userProjectIds.includes(p.id));
   }
 
+  listAccessibleProjects(userId: string) {
+    return usePostgresPersistence()
+      ? this.projectCore.listCommittedProjects(userId)
+      : this.findAll(userId);
+  }
+
+  async prepareCommittedProjectAccess(projectId: string, userId: string) {
+    const access = await this.projectCore.readCommittedAccess(projectId, userId);
+    return <T>(action: () => T): T => this.projectCore.withCommittedAccess(access, action);
+  }
+
   findOne(id: string, userId?: string) {
     this.assertProjectId(id);
     if (userId) {
@@ -1948,13 +2284,61 @@ export class ProjectsService implements OnModuleInit {
 
   async remove(id: string, userId: string) {
     this.checkAccess(id, userId, ['owner']);
+    this.getProjectOrThrow(id);
 
-    const index = this.projects.findIndex((project) => project.id === id);
-    if (index === -1) {
-      throw new NotFoundException(`未找到项目: ${id}`);
+    const postgres = usePostgresPersistence();
+    try {
+      if (postgres) {
+        await this.pgSyncQueue.enqueue(() =>
+          this.documentsService.commitPostgresProjectRemoval(id, async () => {
+            await this.prisma.$transaction(async (tx) => {
+              // Document creation holds a key-share lock until its graph is committed.
+              await tx.$queryRaw`SELECT id FROM projects WHERE id = ${id} FOR UPDATE`;
+              const where = { id, members: { some: { userId, role: 'owner' } } };
+              const project = await tx.project.findFirst({ where, select: { id: true } });
+              if (!project) throw new NotFoundException(`未找到项目: ${id}`);
+
+              await tx.document.deleteMany({ where: { projectId: id } });
+              const removed = await tx.project.deleteMany({ where });
+              if (removed.count !== 1) throw new NotFoundException(`未找到项目: ${id}`);
+            });
+            this.forgetProject(id);
+          })
+        );
+      } else {
+        const payload = this.buildPersistedPayload();
+        this.excludeWorkspaceProject(payload, id);
+        // Workspace and cleanup intent share one atomic JSON commit. Document
+        // reads already check that their project still exists.
+        this.writeJsonMirror(payload, [...this.jsonDocumentCleanupProjectIds, id]);
+        this.jsonDocumentCleanupProjectIds.add(id);
+        this.forgetProject(id);
+      }
+    } catch (error) {
+      if (error instanceof NotFoundException) throw error;
+      console.error('[persistence] 项目删除未提交', error);
+      throw new InternalServerErrorException('项目删除未提交，请稍后重试');
     }
 
-    this.projects.splice(index, 1);
+    if (!postgres) {
+      await this.documentsService.recoverJsonProjectDocumentCleanup();
+    }
+    return { id };
+  }
+
+  getPendingJsonProjectDocumentCleanup(): string[] {
+    return [...this.jsonDocumentCleanupProjectIds];
+  }
+
+  completeJsonProjectDocumentCleanup(projectIds: string[]): void {
+    // The previous workspace file can still contain the marker until its next
+    // write. Replaying a completed document cleanup is harmless.
+    for (const id of projectIds) this.jsonDocumentCleanupProjectIds.delete(id);
+  }
+
+  private forgetProject(id: string): void {
+    const index = this.projects.findIndex((project) => project.id === id);
+    if (index !== -1) this.projects.splice(index, 1);
 
     for (let memberIndex = this.members.length - 1; memberIndex >= 0; memberIndex -= 1) {
       if (this.members[memberIndex]?.projectId === id) {
@@ -1963,39 +2347,68 @@ export class ProjectsService implements OnModuleInit {
     }
 
     this.settingsStore.delete(id);
+    this.jsonSettingsExtras.delete(id);
     this.personasStore.delete(id);
     this.knowledgeStore.delete(id);
     this.indexJobsStore.delete(id);
     this.summarizeJobsStore.delete(id);
     this.relationEventsStore.delete(id);
     this.identityRelationsStore.delete(id);
-    await this.persistStateAndAwaitPgSync();
-
-    return { id };
+    this.lastActingUserIdByProject.delete(id);
   }
 
-  async create(data: Partial<ProjectRecord>, userId?: string) {
+  async create(data: Partial<ProjectRecord>, userId: string) {
     const now = new Date();
     const project: ProjectRecord = {
-      id: String(Date.now()),
+      id: randomUUID(),
       name: data.name || '新项目',
       description: data.description || '',
       createdAt: now,
       updatedAt: now,
     };
-    this.projects.push(project);
-    this.ensureProjectState(project.id);
+    const owner: ProjectMember = { userId, projectId: project.id, role: 'owner', createdAt: now };
+    const settings = this.createDefaultProjectSettings(now);
+    const publish = () => {
+      this.projects.push(project);
+      this.members.push(owner);
+      this.settingsStore.set(project.id, settings);
+      this.ensureProjectState(project.id);
+    };
 
-    if (userId) {
-      this.members.push({
-        userId,
-        projectId: project.id,
-        role: 'owner',
-        createdAt: now,
-      });
+    try {
+      if (usePostgresPersistence()) {
+        const settingsData = buildProjectSettingsData(
+          serializeProjectSettingsForJsonMirror(settings)
+        );
+        await this.pgSyncQueue.enqueue(async () => {
+          // Prisma commits the project, owner, and initial settings as a single nested write.
+          await this.prisma.project.create({
+            data: {
+              ...project,
+              members: { create: { userId, role: 'owner', createdAt: now } },
+              settings: {
+                create: {
+                  ...settingsData,
+                  settingsExtensions: settingsData.settingsExtensions as Prisma.InputJsonValue,
+                },
+              },
+            },
+          });
+          publish();
+        });
+      } else {
+        const payload = this.buildPersistedPayload();
+        const timestamp = now.toISOString();
+        payload.projects.push({ ...project, createdAt: timestamp, updatedAt: timestamp });
+        payload.members.push({ ...owner, createdAt: timestamp });
+        payload.settings[project.id] = serializeProjectSettingsForJsonMirror(settings);
+        this.writeJsonMirror(payload);
+        publish();
+      }
+    } catch (error) {
+      console.error('[persistence] 项目创建未提交', error);
+      throw new InternalServerErrorException('项目创建未提交，请稍后重试');
     }
-
-    await this.persistStateAndAwaitPgSync();
     return project;
   }
 
@@ -2115,9 +2528,45 @@ export class ProjectsService implements OnModuleInit {
     return changed;
   }
 
+  private stageLegacyPersonaSnapshots(projectId: string, chapterNo: number, contentHash: string) {
+    const staged = new Map<string, PersonaRecord>();
+    for (const persona of this.personasStore?.get(projectId) ?? []) {
+      const chapterStates = persona.chapterStates;
+      if (
+        !chapterStates?.some(
+          (record) => record.chapterNo === chapterNo && !record.sourceContentHash
+        )
+      ) {
+        continue;
+      }
+      staged.set(persona.id, {
+        ...persona,
+        chapterStates: chapterStates.map((record) =>
+          record.chapterNo === chapterNo && !record.sourceContentHash
+            ? { ...record, sourceContentHash: contentHash }
+            : record
+        ),
+      });
+    }
+    return staged;
+  }
+
   getSettings(projectId: string, userId?: string) {
     if (userId) {
       this.checkAccess(projectId, userId);
+    }
+    return this.getSettingsInternal(projectId);
+  }
+
+  async getCommittedSettings(projectId: string, userId: string) {
+    this.checkAccess(projectId, userId);
+    this.getProjectOrThrow(projectId);
+    if (usePostgresPersistence()) {
+      const row = await this.prisma.projectSettings.findUnique({ where: { projectId } });
+      if (row)
+        return this.serializeProjectSettings(
+          this.mapStoredProjectSettings(readProjectSettingsRow(row))
+        );
     }
     return this.getSettingsInternal(projectId);
   }
@@ -2128,6 +2577,189 @@ export class ProjectsService implements OnModuleInit {
     const settings = this.settingsStore.get(projectId)!;
     this.patchSettingsDefaults(settings);
     return this.serializeProjectSettings(settings);
+  }
+
+  async commitPromptSystemSetting(
+    projectId: string,
+    systemPromptText: string,
+    persist: (tx?: Prisma.TransactionClient) => Promise<void>
+  ): Promise<void> {
+    await this.commitProjectSettings(
+      projectId,
+      undefined,
+      (settings) => {
+        settings.systemPromptText = systemPromptText;
+      },
+      { persist }
+    );
+  }
+
+  private async commitProjectSettings<T>(
+    projectId: string,
+    userId: string | undefined,
+    edit: (candidate: ProjectSettings) => T,
+    options: {
+      persona?: ActivePersonaChange;
+      persist?: (tx?: Prisma.TransactionClient) => Promise<void>;
+    } = {}
+  ): Promise<T> {
+    const postgres = usePostgresPersistence();
+    const queue = postgres
+      ? this.pgSyncQueue
+      : (this.jsonSettingsQueue ??= createAsyncSerialQueue());
+    const prepare = (base: ProjectSettings) => {
+      const settings = structuredClone(base);
+      settings.updatedAt = new Date();
+      return { settings, result: edit(settings) };
+    };
+    let result!: T;
+
+    try {
+      await queue.enqueue(async () => {
+        if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+        this.getProjectOrThrow(projectId);
+        this.ensureProjectState(projectId);
+        const current = this.settingsStore.get(projectId)!;
+        let committed: ReturnType<typeof prepare>;
+        if (postgres) {
+          committed = await this.prisma.$transaction(async (tx) => {
+            const projects = await tx.$queryRaw<Array<{ id: string }>>`
+              SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE
+            `;
+            if (!projects.length) throw new NotFoundException(`未找到项目: ${projectId}`);
+            const row = await tx.projectSettings.findUnique({ where: { projectId } });
+            const baseline = row
+              ? this.mapStoredProjectSettings(readProjectSettingsRow(row))
+              : current;
+            const next = prepare(baseline);
+            if (options.persona) {
+              await this.persistActivePersonaChange(
+                tx,
+                projectId,
+                options.persona,
+                next.settings.updatedAt
+              );
+            } else if (
+              next.settings.activePersonaId &&
+              next.settings.activePersonaId !== baseline.activePersonaId
+            ) {
+              const personaId = next.settings.activePersonaId;
+              const selected = await tx.persona.findFirst({
+                where: { projectId, id: personaId },
+                select: { id: true },
+              });
+              if (!selected) throw new NotFoundException(`未找到 persona: ${personaId}`);
+            }
+            await persistProjectSettingsInPostgres(
+              tx,
+              projectId,
+              serializeProjectSettingsForJsonMirror(next.settings),
+              row
+                ? {
+                    settings: serializeProjectSettingsForJsonMirror(baseline),
+                    rawExtensions: row.settingsExtensions,
+                  }
+                : undefined
+            );
+            await options.persist?.(tx);
+            return next;
+          });
+        } else {
+          committed = prepare(current);
+          if (options.persist) {
+            await options.persist();
+            this.getProjectOrThrow(projectId);
+          }
+          this.writeProjectSettingsJson(projectId, committed.settings, options.persona);
+        }
+        if (options.persona) {
+          this.publishActivePersonaChange(projectId, options.persona, committed.settings.updatedAt);
+        }
+        this.settingsStore.set(projectId, committed.settings);
+        result = committed.result;
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 项目设置未提交', error);
+      throw new InternalServerErrorException('项目设置未提交，请稍后重试');
+    }
+    return result;
+  }
+
+  private writeProjectSettingsJson(
+    projectId: string,
+    settings: ProjectSettings,
+    persona?: ActivePersonaChange
+  ): void {
+    const payload = this.buildPersistedPayload();
+    payload.settings[projectId] = {
+      ...payload.settings[projectId],
+      ...serializeProjectSettingsForJsonMirror(settings),
+    };
+    if (persona?.type === 'publish') {
+      for (const entry of payload.personas[projectId] ?? []) {
+        entry.status = entry.id === persona.personaId ? 'published' : 'draft';
+        entry.updatedAt = settings.updatedAt.toISOString();
+      }
+    } else if (persona?.type === 'delete') {
+      payload.personas[projectId] = (payload.personas[projectId] ?? []).filter(
+        ({ id }) => id !== persona.personaId
+      );
+      for (const event of payload.relationEvents[projectId] ?? []) {
+        if (event.protagonistPersonaId === persona.personaId) event.protagonistPersonaId = null;
+        if (event.counterpartyPersonaId === persona.personaId) event.counterpartyPersonaId = null;
+      }
+    }
+    this.writeJsonMirror(payload);
+  }
+
+  private async persistActivePersonaChange(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    change: ActivePersonaChange,
+    at: Date
+  ): Promise<void> {
+    const { personaId } = change;
+    if (change.type === 'publish') {
+      const { count } = await tx.persona.updateMany({
+        where: { projectId, id: personaId },
+        data: { status: 'published', updatedAt: at },
+      });
+      if (count !== 1) throw new NotFoundException(`未找到 persona: ${personaId}`);
+      await tx.persona.updateMany({
+        where: { projectId, id: { not: personaId } },
+        data: { status: 'draft', updatedAt: at },
+      });
+      return;
+    }
+    const { count } = await tx.persona.deleteMany({ where: { projectId, id: personaId } });
+    if (count !== 1) throw new NotFoundException(`未找到 persona: ${personaId}`);
+    await tx.relationEvent.updateMany({
+      where: { projectId, protagonistPersonaId: personaId },
+      data: { protagonistPersonaId: null },
+    });
+    await tx.relationEvent.updateMany({
+      where: { projectId, counterpartyPersonaId: personaId },
+      data: { counterpartyPersonaId: null },
+    });
+  }
+
+  private publishActivePersonaChange(
+    projectId: string,
+    change: ActivePersonaChange,
+    at: Date
+  ): void {
+    const personas = this.personasStore.get(projectId)!;
+    if (change.type === 'publish') {
+      for (const persona of personas) {
+        persona.status = persona.id === change.personaId ? 'published' : 'draft';
+        if (persona.updatedAt < at) persona.updatedAt = at;
+      }
+    } else {
+      const index = personas.findIndex(({ id }) => id === change.personaId);
+      if (index >= 0) personas.splice(index, 1);
+      clearPersonaFromRelationEvents(change.personaId, this.relationEventsStore.get(projectId)!);
+    }
   }
 
   updateSettings(
@@ -2156,16 +2788,18 @@ export class ProjectsService implements OnModuleInit {
       writingGenerationTemperature?: number | null;
     },
     userId?: string
-  ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
+  ): Promise<ProjectSettings> {
+    return this.commitProjectSettings(projectId, userId, (settings) => {
+      this.applyProjectSettingsPatch(settings, this.personasStore.get(projectId)!, payload);
+      return this.serializeProjectSettings(settings);
+    });
+  }
 
-    const settings = this.settingsStore.get(projectId)!;
-    const personas = this.personasStore.get(projectId)!;
-
+  private applyProjectSettingsPatch(
+    settings: ProjectSettings,
+    personas: PersonaRecord[],
+    payload: Parameters<ProjectsService['updateSettings']>[1]
+  ): void {
     if (typeof payload.systemPromptText === 'string') {
       settings.systemPromptText = payload.systemPromptText;
     }
@@ -2312,11 +2946,6 @@ export class ProjectsService implements OnModuleInit {
         settings.chapterReviewRules.push(rule);
       }
     }
-
-    settings.updatedAt = new Date();
-    this.patchSettingsDefaults(settings);
-    this.persistState();
-    return this.serializeProjectSettings(settings);
   }
 
   getPersonas(projectId: string, userId?: string) {
@@ -2326,6 +2955,13 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
     return this.personasStore.get(projectId)!;
+  }
+
+  async getCommittedPersonas(projectId: string, userId: string) {
+    if (!usePostgresPersistence()) return this.getPersonas(projectId, userId);
+    this.checkAccess(projectId, userId);
+    this.getProjectOrThrow(projectId);
+    return (await loadProjectGraphFromPostgres(this.prisma, projectId)).personas;
   }
 
   /**
@@ -2475,132 +3111,245 @@ export class ProjectsService implements OnModuleInit {
       }));
   }
 
-  async createPersona(
+  private commitProjectGraph<T>(
+    projectId: string,
+    prepare: (draft: ProjectGraph) => T,
+    options?: { userId?: string; chapterBasis?: undefined }
+  ): Promise<T>;
+  private commitProjectGraph<T>(
+    projectId: string,
+    prepare: (draft: ProjectGraph) => T,
+    options: { chapterBasis: ChapterDerivationBasis; userId?: string }
+  ): Promise<T | null>;
+  private async commitProjectGraph<T>(
+    projectId: string,
+    prepare: (draft: ProjectGraph) => T,
+    options: { chapterBasis?: ChapterDerivationBasis; userId?: string } = {}
+  ): Promise<T | null> {
+    const { chapterBasis, userId } = options;
+    const postgres = usePostgresPersistence();
+    let result: T | null = null;
+    const prepareCommit = (before: ProjectGraph) => {
+      const draft = structuredClone(before);
+      const output = prepare(draft);
+      return {
+        output,
+        draft,
+        personas: graphRecordChanges(before.personas, draft.personas),
+        events: graphRecordChanges(before.relationEvents, draft.relationEvents),
+      };
+    };
+    const commit = async () => {
+      if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+      this.getProjectOrThrow(projectId);
+      this.ensureProjectState(projectId);
+      const live: ProjectGraph = {
+        personas: this.personasStore.get(projectId)!,
+        relationEvents: this.relationEventsStore.get(projectId)!,
+      };
+      if (chapterBasis && (!postgres || !chapterBasis.chapterId)) {
+        const chapter = this.knowledgeStore
+          .get(projectId)!
+          .chapters.find(({ chapterNo }) => chapterNo === chapterBasis.chapterNo);
+        if (
+          !chapter ||
+          hashChapterContent(chapter.content) !== chapterBasis.contentHash ||
+          (chapterBasis.chapterId && identifyChapter(projectId, chapter) !== chapterBasis.chapterId)
+        )
+          return;
+      }
+
+      let prepared: ReturnType<typeof prepareCommit> | null;
+      if (postgres) {
+        prepared = await this.prisma.$transaction(async (tx) => {
+          const projects = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM projects WHERE id = ${projectId} FOR NO KEY UPDATE
+          `;
+          if (!projects.length) throw new NotFoundException(`未找到项目: ${projectId}`);
+          if (chapterBasis) {
+            const [chapter] = await tx.$queryRaw<Array<{ id: string; content: string }>>`
+              SELECT id, content FROM chapters WHERE project_id = ${projectId}
+              AND chapter_no = ${chapterBasis.chapterNo} FOR NO KEY UPDATE
+            `;
+            if (
+              !chapter ||
+              hashChapterContent(chapter.content) !== chapterBasis.contentHash ||
+              (chapterBasis.chapterId && chapter.id !== chapterBasis.chapterId)
+            )
+              return null;
+          }
+          const candidate = prepareCommit(await loadProjectGraphFromPostgres(tx, projectId));
+          await persistProjectGraphChanges(tx, projectId, candidate.personas, candidate.events);
+          return candidate;
+        });
+      } else {
+        prepared = prepareCommit(live);
+        if (
+          [prepared.personas, prepared.events].some(
+            ({ created, updated, removed }) => created.length || updated.length || removed.length
+          )
+        ) {
+          this.writeProjectGraphJson(projectId, prepared.draft);
+        }
+      }
+      if (!prepared) return;
+      this.publishGraphRecords(live.personas, prepared.personas);
+      this.publishGraphRecords(live.relationEvents, prepared.events);
+      result = prepared.output;
+    };
+
+    try {
+      if (postgres) await this.pgSyncQueue.enqueue(commit);
+      else await commit();
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 人物关系未提交', error);
+      throw new InternalServerErrorException('人物关系未提交，请稍后重试');
+    }
+    return result;
+  }
+
+  private writeProjectGraphJson(projectId: string, graph: ProjectGraph): void {
+    const payload = this.buildPersistedPayload();
+    this.stageProjectGraphInJson(payload, projectId, graph);
+    this.writeJsonMirror(payload);
+  }
+
+  private stageProjectGraphInJson(
+    payload: PersistedProjectState,
+    projectId: string,
+    graph: ProjectGraph
+  ): void {
+    payload.personas[projectId] = graph.personas.map((persona) => ({
+      ...persona,
+      createdAt: persona.createdAt.toISOString(),
+      updatedAt: persona.updatedAt.toISOString(),
+    }));
+    payload.relationEvents[projectId] = graph.relationEvents.map((event) => ({
+      ...event,
+      createdAt: event.createdAt.toISOString(),
+      updatedAt: event.updatedAt.toISOString(),
+      deletedAt: event.deletedAt?.toISOString() ?? null,
+    }));
+  }
+
+  private publishGraphRecords<T extends { id: string }>(
+    live: T[],
+    changes: GraphRecordChanges<T>
+  ): void {
+    for (const row of changes.removed) {
+      const index = live.findIndex(({ id }) => id === row.id);
+      if (index >= 0) live.splice(index, 1);
+    }
+    for (const { before, after } of changes.updated) {
+      const current = live.find(({ id }) => id === after.id);
+      if (current) Object.assign(current, changedGraphFields(before, after));
+      else live.push(after);
+    }
+    live.push(...changes.created);
+  }
+
+  createPersona(
     projectId: string,
     payload: { name: string; profile: string; state?: string },
     userId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
+    return this.commitProjectGraph(
+      projectId,
+      ({ personas }) => {
+        const name = payload.name?.trim();
+        const profile = payload.profile?.trim();
+        if (!name || !profile) {
+          throw new BadRequestException('name 与 profile 不能为空');
+        }
 
-    const name = payload.name?.trim();
-    const profile = payload.profile?.trim();
-    if (!name || !profile) {
-      throw new BadRequestException('name 与 profile 不能为空');
-    }
+        const now = new Date();
+        const persona: PersonaRecord = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name,
+          profile,
+          state: payload.state?.trim() || '待更新',
+          status: 'draft',
+          ...createEmptyPersonaGraphFields(),
+          createdAt: now,
+          updatedAt: now,
+        };
 
-    const now = new Date();
-    const persona: PersonaRecord = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      name,
-      profile,
-      state: payload.state?.trim() || '待更新',
-      status: 'draft',
-      ...createEmptyPersonaGraphFields(),
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    this.personasStore.get(projectId)!.push(persona);
-    await this.persistStateAndAwaitPgSync();
-    return persona;
+        personas.push(persona);
+        return persona;
+      },
+      { userId }
+    );
   }
 
-  async publishPersona(projectId: string, personaId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const personas = this.personasStore.get(projectId)!;
-    const persona = personas.find((item) => item.id === personaId);
-    if (!persona) {
-      throw new NotFoundException(`未找到 persona: ${personaId}`);
-    }
-
-    for (const item of personas) {
-      item.status = item.id === personaId ? 'published' : 'draft';
-      item.updatedAt = new Date();
-    }
-
-    const settings = this.settingsStore.get(projectId)!;
-    settings.activePersonaId = personaId;
-    settings.updatedAt = new Date();
-
-    await this.persistStateAndAwaitPgSync();
-    return persona;
+  publishPersona(projectId: string, personaId: string, userId?: string) {
+    return this.commitProjectSettings(
+      projectId,
+      userId,
+      (settings) => {
+        const persona = this.personasStore.get(projectId)!.find(({ id }) => id === personaId);
+        if (!persona) throw new NotFoundException(`未找到 persona: ${personaId}`);
+        settings.activePersonaId = personaId;
+        return { ...persona, status: 'published' as const, updatedAt: settings.updatedAt };
+      },
+      { persona: { type: 'publish', personaId } }
+    );
   }
 
-  async updatePersona(
+  updatePersona(
     projectId: string,
     personaId: string,
     payload: { name?: string; profile?: string; state?: string },
     userId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
+    return this.commitProjectGraph(
+      projectId,
+      ({ personas }) => {
+        const persona = personas.find((item) => item.id === personaId);
+        if (!persona) {
+          throw new NotFoundException(`未找到 persona: ${personaId}`);
+        }
 
-    const personas = this.personasStore.get(projectId)!;
-    const persona = personas.find((item) => item.id === personaId);
-    if (!persona) {
-      throw new NotFoundException(`未找到 persona: ${personaId}`);
-    }
+        const normalized = normalizePersonaUpdateInput(payload);
+        if (normalized.name !== undefined) {
+          if (!normalized.name) {
+            throw new BadRequestException('name 不能为空');
+          }
+          persona.name = normalized.name;
+        }
+        if (normalized.profile !== undefined) {
+          if (!normalized.profile) {
+            throw new BadRequestException('profile 不能为空');
+          }
+          persona.profile = normalized.profile;
+        }
+        if (normalized.state !== undefined) {
+          persona.state = normalized.state || '待更新';
+        }
 
-    const normalized = normalizePersonaUpdateInput(payload);
-    if (normalized.name !== undefined) {
-      if (!normalized.name) {
-        throw new BadRequestException('name 不能为空');
-      }
-      persona.name = normalized.name;
-    }
-    if (normalized.profile !== undefined) {
-      if (!normalized.profile) {
-        throw new BadRequestException('profile 不能为空');
-      }
-      persona.profile = normalized.profile;
-    }
-    if (normalized.state !== undefined) {
-      persona.state = normalized.state || '待更新';
-    }
-
-    persona.updatedAt = new Date();
-    await this.persistStateAndAwaitPgSync();
-    return persona;
+        persona.updatedAt = new Date();
+        return persona;
+      },
+      { userId }
+    );
   }
 
-  async deletePersona(projectId: string, personaId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const personas = this.personasStore.get(projectId)!;
-    const index = personas.findIndex((item) => item.id === personaId);
-    if (index < 0) {
-      throw new NotFoundException(`未找到 persona: ${personaId}`);
-    }
-
-    const events = this.relationEventsStore.get(projectId)!;
-    clearPersonaFromRelationEvents(personaId, events);
-    personas.splice(index, 1);
-
-    const settings = this.settingsStore.get(projectId)!;
-    settings.activePersonaId = resolveActivePersonaIdAfterDelete(
-      settings.activePersonaId,
-      personaId
+  deletePersona(projectId: string, personaId: string, userId?: string) {
+    return this.commitProjectSettings(
+      projectId,
+      userId,
+      (settings) => {
+        if (!this.personasStore.get(projectId)!.some(({ id }) => id === personaId)) {
+          throw new NotFoundException(`未找到 persona: ${personaId}`);
+        }
+        settings.activePersonaId = resolveActivePersonaIdAfterDelete(
+          settings.activePersonaId,
+          personaId
+        );
+        return { id: personaId };
+      },
+      { persona: { type: 'delete', personaId } }
     );
-    settings.updatedAt = new Date();
-
-    await this.persistStateAndAwaitPgSync();
-    return { id: personaId };
   }
 
   getKnowledge(projectId: string, userId?: string) {
@@ -2609,21 +3358,164 @@ export class ProjectsService implements OnModuleInit {
     }
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    if (this.migrateOrphanWorkbenchStructuredChapters(knowledge)) {
-      this.persistState();
-    }
-    return { ...knowledge, chapters: knowledge.chapters.map(publicChapter) };
+    return this.projectChapterKnowledge(projectId, this.knowledgeStore.get(projectId)!);
   }
 
-  listChapterVersions(projectId: string, chapterNo: number, userId?: string) {
+  private projectChapterKnowledge(projectId: string, knowledge: KnowledgeRecord) {
+    const projected = projectWorkbenchKnowledge(knowledge);
+    return {
+      ...knowledge,
+      ...projected,
+      chapterDirectoryVersion: getChapterDirectoryVersion(projectId, projected.chapters),
+      chapters: projected.chapters.map((chapter) =>
+        publicChapter({ ...chapter, chapterId: identifyChapter(projectId, chapter) })
+      ),
+    };
+  }
+
+  private async readChapterKnowledgeFromPostgres(projectId: string): Promise<KnowledgeRecord> {
+    const project = await this.prisma.project.findUnique({
+      where: { id: projectId },
+      select: {
+        outlineSummary: true,
+        indexVersion: true,
+        lastIndexedAt: true,
+        workbenchStructuredJson: true,
+        chapters: { orderBy: { chapterNo: 'asc' } },
+      },
+    });
+    if (!project) throw new NotFoundException(`未找到项目: ${projectId}`);
+    return {
+      outlineSummary: project.outlineSummary,
+      indexVersion: project.indexVersion,
+      lastIndexedAt: project.lastIndexedAt,
+      workbenchStructuredByChapter: parseWorkbenchStructuredFromPg(project.workbenchStructuredJson),
+      chapters: project.chapters.map((row) =>
+        mapStoredChapter(projectId, readPersistedChapterRow(row))
+      ),
+    };
+  }
+
+  private async readChapterById(projectId: string, chapterId: string) {
+    if (usePostgresPersistence()) {
+      const row = await this.prisma.chapter.findFirst({ where: { projectId, id: chapterId } });
+      return row ? mapStoredChapter(projectId, readPersistedChapterRow(row)) : undefined;
+    }
+    return this.knowledgeStore
+      .get(projectId)
+      ?.chapters.find((chapter) => identifyChapter(projectId, chapter) === chapterId);
+  }
+
+  private async readCommittedChapterByNumber(projectId: string, chapterNo: number) {
+    if (usePostgresPersistence()) {
+      const row = await this.prisma.chapter.findUnique({
+        where: { projectId_chapterNo: { projectId, chapterNo } },
+      });
+      return row ? mapStoredChapter(projectId, readPersistedChapterRow(row)) : undefined;
+    }
+    return this.knowledgeStore
+      .get(projectId)
+      ?.chapters.find((chapter) => chapter.chapterNo === chapterNo);
+  }
+
+  async getKnowledgeWithStructuredTasks(projectId: string, userId: string) {
+    const tasks = await this.getStructuredParseTasks(projectId, userId);
+    const knowledge = usePostgresPersistence()
+      ? this.projectChapterKnowledge(
+          projectId,
+          await this.readChapterKnowledgeFromPostgres(projectId)
+        )
+      : this.getKnowledge(projectId, userId);
+    return {
+      ...knowledge,
+      ...(tasks.length ? { structuredParseTasks: tasks } : {}),
+    };
+  }
+
+  async getWorkspaceWithStructuredTasks(projectId: string, userId: string) {
+    const tasks = await this.getStructuredParseTasks(projectId, userId);
+    const workspace = this.getWorkspace(projectId, userId);
+    let knowledge = workspace.knowledge;
+    if (usePostgresPersistence()) {
+      const [storedKnowledge, settings, graph, latestSummaryJob] = await Promise.all([
+        this.readChapterKnowledgeFromPostgres(projectId),
+        this.getCommittedSettings(projectId, userId),
+        loadProjectGraphFromPostgres(this.prisma, projectId),
+        this.readSummaryJobFromPostgres(projectId),
+      ]);
+      knowledge = this.projectChapterKnowledge(projectId, storedKnowledge);
+      workspace.settings = settings;
+      workspace.personas = graph.personas;
+      workspace.latestSummaryJob = latestSummaryJob;
+    }
+    return {
+      ...workspace,
+      knowledge: {
+        ...knowledge,
+        chapters: knowledge.chapters.map((chapter) => ({
+          ...chapter,
+          summaryStale: chapterSummaryPredatesContent(chapter),
+        })),
+        ...(tasks.length ? { structuredParseTasks: tasks } : {}),
+      },
+    };
+  }
+
+  private async getStructuredParseTasks(
+    projectId: string,
+    userId: string
+  ): Promise<StructuredParseTaskRecord[]> {
+    this.checkAccess(projectId, userId);
+    this.getProjectOrThrow(projectId);
+    const postgres = usePostgresPersistence();
+    const rows = postgres
+      ? await listStructuredParseAttempts(this.prisma, projectId)
+      : (this.structuredParseTasksStore.get(projectId) ?? []);
+    return rows.map(
+      ({ attemptId, expiresAt, chapterNo, target, mode, status, updatedAt, errorMessage }) => {
+        const interrupted =
+          status === 'processing' &&
+          (postgres
+            ? new Date(expiresAt).getTime() <= Date.now()
+            : !this.activeStructuredParseAttempts.has(attemptId));
+        return {
+          chapterNo,
+          target,
+          mode,
+          updatedAt,
+          status: interrupted ? 'failed' : status,
+          ...(interrupted
+            ? { errorMessage: STRUCTURED_PARSE_INTERRUPTED }
+            : typeof errorMessage === 'string'
+              ? { errorMessage }
+              : {}),
+        };
+      }
+    );
+  }
+
+  private async readChapterForHistory(projectId: string, chapterNo: number, userId?: string) {
     if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
-    const chapter = this.knowledgeStore
-      .get(projectId)!
-      .chapters.find((item) => item.chapterNo === this.normalizeChapterNo(chapterNo));
-    if (!chapter) throw new NotFoundException('章节不存在');
+    const normalized = this.requireDirectoryChapterNo(chapterNo);
+    let chapter: ChapterRecord | undefined;
+    if (usePostgresPersistence()) {
+      const row = await this.prisma.chapter.findUnique({
+        where: { projectId_chapterNo: { projectId, chapterNo: normalized } },
+      });
+      chapter = row ? mapStoredChapter(projectId, readPersistedChapterRow(row)) : undefined;
+    } else {
+      chapter = this.knowledgeStore
+        .get(projectId)!
+        .chapters.find((item) => item.chapterNo === normalized);
+    }
+    if (!chapter || isLegacyWorkbenchChapter(chapter)) throw new NotFoundException('章节不存在');
+    return chapter;
+  }
+
+  async listChapterVersions(projectId: string, chapterNo: number, userId?: string) {
+    const chapter = await this.readChapterForHistory(projectId, chapterNo, userId);
     return (chapter.savedVersions ?? []).map(({ id, title, source, createdAt }) => ({
       id,
       title,
@@ -2632,11 +3524,13 @@ export class ProjectsService implements OnModuleInit {
     }));
   }
 
-  getChapterVersion(projectId: string, chapterNo: number, versionId: string, userId?: string) {
-    this.listChapterVersions(projectId, chapterNo, userId);
-    const chapter = this.knowledgeStore
-      .get(projectId)!
-      .chapters.find((item) => item.chapterNo === Number(chapterNo))!;
+  async getChapterVersion(
+    projectId: string,
+    chapterNo: number,
+    versionId: string,
+    userId?: string
+  ) {
+    const chapter = await this.readChapterForHistory(projectId, chapterNo, userId);
     const version = chapter.savedVersions?.find((item) => item.id === versionId);
     if (!version) throw new NotFoundException('版本不存在');
     return { ...version };
@@ -2646,14 +3540,28 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     versionId: string,
-    expectedEditBasis: { title: string; contentHash: string },
+    expectedEditBasis: NonNullable<ChapterUpsertPayload['expectedEditBasis']>,
     userId?: string
   ) {
     if (!expectedEditBasis) throw new BadRequestException('缺少编辑基准');
-    const version = this.getChapterVersion(projectId, chapterNo, versionId, userId);
+    let chapter: ChapterRecord | undefined;
+    if (expectedEditBasis.chapterId) {
+      if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+      chapter = await this.readChapterById(projectId, expectedEditBasis.chapterId);
+      if (!chapter || isLegacyWorkbenchChapter(chapter)) throw chapterEditConflict(chapterNo);
+    } else {
+      chapter = await this.readChapterForHistory(projectId, chapterNo, userId);
+    }
+    const version = chapter.savedVersions?.find((item) => item.id === versionId);
+    if (!version) throw new NotFoundException('版本不存在');
     return this.upsertChapter(
       projectId,
-      { chapterNo, title: version.title, content: version.content, expectedEditBasis },
+      {
+        chapterNo,
+        title: version.title,
+        content: version.content,
+        expectedEditBasis: { ...expectedEditBasis, chapterId: identifyChapter(projectId, chapter) },
+      },
       userId,
       { historySource: 'restore' }
     );
@@ -2667,7 +3575,8 @@ export class ProjectsService implements OnModuleInit {
     this.ensureProjectState(projectId);
 
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapterCharCounts = [...knowledge.chapters]
+    const chapterCharCounts = knowledge.chapters
+      .filter((chapter) => !isLegacyWorkbenchChapter(chapter))
       .sort((a, b) => a.chapterNo - b.chapterNo)
       .map((chapter) => ({
         chapterNo: chapter.chapterNo,
@@ -2720,128 +3629,295 @@ export class ProjectsService implements OnModuleInit {
   }
 
   async updateOutline(projectId: string, payload: { outlineSummary: string }, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    const postgres = usePostgresPersistence();
+    let saved!: KnowledgeRecord;
+    const commit = async () => {
+      if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+      this.getProjectOrThrow(projectId);
+      if (typeof payload?.outlineSummary !== 'string') {
+        throw new BadRequestException('outlineSummary 必须为字符串');
+      }
+      const outlineSummary = payload.outlineSummary.trim();
+      this.ensureProjectState(projectId);
+      const knowledge = this.knowledgeStore.get(projectId)!;
+      if (postgres) {
+        await updateProjectOutlineInPostgres(this.prisma, projectId, outlineSummary);
+      } else {
+        const snapshot = this.buildPersistedPayload();
+        snapshot.knowledge[projectId]!.outlineSummary = outlineSummary;
+        this.writeJsonMirror(snapshot);
+      }
+      knowledge.outlineSummary = outlineSummary;
+      saved = knowledge;
+    };
+    try {
+      if (postgres) await this.pgSyncQueue.enqueue(commit);
+      else await commit();
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 项目大纲未提交', error);
+      throw new InternalServerErrorException('项目大纲未提交，请稍后重试');
     }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    knowledge.outlineSummary = payload.outlineSummary.trim();
-    await this.persistStateAndAwaitPgSync({ type: 'outline', projectId });
-    return knowledge;
+    return saved;
   }
 
-  async deleteChapter(projectId: string, chapterNo: number, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
+  private readDirectoryBasis(projectId: string, userId?: string) {
+    if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
+    return this.projectChapterKnowledge(projectId, this.knowledgeStore.get(projectId)!);
+  }
 
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const normalizedChapterNo = Number(chapterNo);
-
-    if (!Number.isFinite(normalizedChapterNo) || normalizedChapterNo <= 0) {
+  private requireDirectoryChapterNo(raw: number) {
+    const chapterNo = Number(raw);
+    if (!Number.isInteger(chapterNo) || chapterNo <= 0 || chapterNo > 2_147_483_647) {
       throw new BadRequestException('chapterNo 必须为正整数');
     }
-
-    const index = knowledge.chapters.findIndex((item) => item.chapterNo === normalizedChapterNo);
-    if (index === -1) {
-      throw new NotFoundException(`未找到第 ${normalizedChapterNo} 章`);
-    }
-
-    const deletedChapter = knowledge.chapters.splice(index, 1)[0];
-
-    knowledge.chapters.forEach((chapter) => {
-      if (chapter.chapterNo > normalizedChapterNo) {
-        chapter.chapterNo -= 1;
-      }
-    });
-
-    const events = this.relationEventsStore.get(projectId)!;
-    events.forEach((event) => {
-      if (event.chapterNo === normalizedChapterNo) {
-        event.chapterNo = null;
-      } else if (event.chapterNo !== null && event.chapterNo > normalizedChapterNo) {
-        event.chapterNo -= 1;
-      }
-    });
-
-    const personas = this.personasStore.get(projectId)!;
-    for (const persona of personas) {
-      const graph = normalizePersonaGraphFields(persona);
-      persona.appearedChapterNos = renumberAppearancesAfterDelete(
-        graph.appearedChapterNos,
-        normalizedChapterNo
-      );
-      persona.chapterStates = renumberChapterStatesAfterDelete(
-        persona.chapterStates,
-        normalizedChapterNo
-      );
-      persona.lastAppearedChapterNo = persona.appearedChapterNos.length
-        ? Math.max(...persona.appearedChapterNos)
-        : null;
-      persona.updatedAt = new Date();
-    }
-
-    await this.persistStateAndAwaitPgSync({ type: 'project-knowledge', projectId });
-    await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-    return { id: deletedChapter.chapterNo };
+    return chapterNo;
   }
 
-  async renumberChapters(projectId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const sorted = [...knowledge.chapters].sort((a, b) => a.chapterNo - b.chapterNo);
-
-    const oldToNew = new Map<number, number>();
-    sorted.forEach((ch, index) => {
-      const newNo = index + 1;
-      if (ch.chapterNo !== newNo) {
-        oldToNew.set(ch.chapterNo, newNo);
-        ch.chapterNo = newNo;
+  private async commitChapterDirectory<T>(
+    projectId: string,
+    userId: string | undefined,
+    expectedDirectoryVersion: string,
+    prepare: (draft: ChapterDirectoryDraft) => ChapterDirectoryChange<T>
+  ): Promise<T> {
+    let result!: T;
+    const postgres = usePostgresPersistence();
+    const stage = (knowledge: KnowledgeRecord, graph: ProjectGraph) => {
+      const projected = projectWorkbenchKnowledge(knowledge);
+      if (getChapterDirectoryVersion(projectId, projected.chapters) !== expectedDirectoryVersion) {
+        throw chapterDirectoryConflict();
       }
-    });
+      const draft: ChapterDirectoryDraft = {
+        ...structuredClone(graph),
+        knowledge: structuredClone({
+          ...knowledge,
+          ...projected,
+          chapters: projected.chapters.map((chapter) => ({
+            ...chapter,
+            chapterId: identifyChapter(projectId, chapter),
+          })),
+        }),
+      };
+      const change = prepare(draft);
+      draft.knowledge.chapters.sort((left, right) => left.chapterNo - right.chapterNo);
+      return {
+        draft,
+        change,
+        personas: graphRecordChanges(graph.personas, draft.personas),
+        events: graphRecordChanges(graph.relationEvents, draft.relationEvents),
+      };
+    };
 
-    if (oldToNew.size === 0) {
-      return { renumberedCount: 0 };
-    }
-
-    const events = this.relationEventsStore.get(projectId);
-    if (events) {
-      events.forEach((event) => {
-        if (event.chapterNo !== null) {
-          const mapped = oldToNew.get(event.chapterNo);
-          if (mapped !== undefined) {
-            event.chapterNo = mapped;
-          }
+    const commit = async () => {
+      this.readDirectoryBasis(projectId, userId);
+      const knowledge = this.knowledgeStore.get(projectId)!;
+      const live: ProjectGraph = {
+        personas: this.personasStore.get(projectId)!,
+        relationEvents: this.relationEventsStore.get(projectId)!,
+      };
+      const prepared = postgres
+        ? await this.prisma.$transaction(async (tx) => {
+            const project = await lockProjectDerivedState(tx, projectId);
+            if (!project) throw new NotFoundException('项目不存在');
+            const rows = await tx.chapter.findMany({ where: { projectId } });
+            const before = rows.map(readPersistedChapterRow);
+            const storedDrafts = parseWorkbenchStructuredFromPg(project.workbenchStructuredJson);
+            const freshKnowledge: KnowledgeRecord = {
+              outlineSummary: project.outlineSummary,
+              indexVersion: project.indexVersion,
+              lastIndexedAt: project.lastIndexedAt,
+              workbenchStructuredByChapter: storedDrafts,
+              chapters: before.map((chapter) => mapStoredChapter(projectId, chapter)),
+            };
+            const candidate = stage(
+              freshKnowledge,
+              await loadProjectGraphFromPostgres(tx, projectId)
+            );
+            if (!candidate.change.changed) return candidate;
+            const after = candidate.draft.knowledge;
+            await persistChapterDirectoryChanges(
+              tx,
+              projectId,
+              before,
+              after.chapters.map(storeChapter),
+              candidate.change.rewrittenChapterIds ?? new Set()
+            );
+            if (!isDeepStrictEqual(storedDrafts, after.workbenchStructuredByChapter)) {
+              await tx.project.update({
+                where: { id: projectId },
+                data: {
+                  workbenchStructuredJson:
+                    serializeWorkbenchStructuredForPg(after.workbenchStructuredByChapter) ??
+                    Prisma.JsonNull,
+                },
+              });
+            }
+            await persistProjectGraphChanges(tx, projectId, candidate.personas, candidate.events);
+            after.chapters = (
+              await tx.chapter.findMany({
+                where: { projectId },
+                orderBy: { chapterNo: 'asc' },
+              })
+            ).map((row) => mapStoredChapter(projectId, readPersistedChapterRow(row)));
+            return candidate;
+          }, WORKSPACE_PG_FULL_TX_OPTIONS)
+        : stage(knowledge, live);
+      if (prepared.change.changed) {
+        const staged = prepared.draft.knowledge;
+        if (!postgres) {
+          const payload = this.buildPersistedPayload();
+          payload.knowledge[projectId] = {
+            ...payload.knowledge[projectId],
+            chapters: staged.chapters.map(storeChapter),
+            workbenchStructuredByChapter: staged.workbenchStructuredByChapter,
+          };
+          this.stageProjectGraphInJson(payload, projectId, prepared.draft);
+          this.writeJsonMirror(payload);
         }
-      });
+        knowledge.chapters = staged.chapters;
+        knowledge.workbenchStructuredByChapter = staged.workbenchStructuredByChapter;
+        this.publishGraphRecords(live.personas, prepared.personas);
+        this.publishGraphRecords(live.relationEvents, prepared.events);
+      }
+      result = prepared.change.result;
+    };
+    try {
+      if (postgres) await this.pgSyncQueue.enqueue(commit);
+      else await commit();
+    } catch (error) {
+      if (error instanceof ChapterEditConflictError) throw chapterDirectoryConflict();
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 章节目录未提交', error);
+      throw new InternalServerErrorException('章节目录未提交，请稍后重试');
     }
+    return result;
+  }
 
-    const personas = this.personasStore.get(projectId)!;
-    for (const persona of personas) {
-      const graph = normalizePersonaGraphFields(persona);
-      persona.appearedChapterNos = renumberAppearancesAfterRenumber(
-        graph.appearedChapterNos,
-        oldToNew
-      );
-      persona.chapterStates = renumberChapterStatesByMap(persona.chapterStates, oldToNew);
-      persona.lastAppearedChapterNo = persona.appearedChapterNos.length
-        ? Math.max(...persona.appearedChapterNos)
-        : null;
-      persona.updatedAt = new Date();
+  private remapChapterDirectory(
+    draft: ChapterDirectoryDraft,
+    moveChapter: (chapterNo: number) => number | null,
+    moveDraft: (chapterNo: number) => number
+  ) {
+    const remapStructuredInfo = (info: ChapterStructuredInfoPersisted) => {
+      if (!info.discussionEvidenceRefs?.length) return info;
+      return {
+        ...info,
+        discussionEvidenceRefs: info.discussionEvidenceRefs.flatMap((ref) => {
+          const chapterNo = moveChapter(ref.chapterNo);
+          return chapterNo === null ? [] : [{ ...ref, chapterNo }];
+        }),
+      };
+    };
+    for (const chapter of draft.knowledge.chapters) {
+      const next = moveChapter(chapter.chapterNo);
+      if (next !== null) chapter.chapterNo = next;
+      if (chapter.structuredInfo)
+        chapter.structuredInfo = remapStructuredInfo(chapter.structuredInfo);
     }
+    const drafts = draft.knowledge.workbenchStructuredByChapter;
+    if (drafts) {
+      const remapped: typeof drafts = {};
+      const entries = Object.entries(drafts).map(([key, info]) => ({
+        chapterNo: Number(key),
+        info: remapStructuredInfo(info),
+      }));
+      // Preserve a draft at a deleted chapter's anchor without losing its successor.
+      for (const { chapterNo, info } of entries.sort(
+        (left, right) =>
+          Number(moveChapter(right.chapterNo) !== null) -
+          Number(moveChapter(left.chapterNo) !== null)
+      )) {
+        let target = moveDraft(chapterNo);
+        while (remapped[target]) target += 1;
+        remapped[target] = info;
+      }
+      draft.knowledge.workbenchStructuredByChapter = remapped;
+    }
+    for (const event of draft.relationEvents) {
+      if (event.chapterNo !== null) event.chapterNo = moveChapter(event.chapterNo);
+    }
+    for (const persona of draft.personas) {
+      persona.appearedChapterNos = [
+        ...new Set(
+          persona.appearedChapterNos.flatMap((chapterNo) => {
+            const next = moveChapter(chapterNo);
+            return next === null ? [] : [next];
+          })
+        ),
+      ].sort((left, right) => left - right);
+      persona.lastAppearedChapterNo = computeLastAppearedChapterNo(persona.appearedChapterNos);
+      persona.chapterStates = persona.chapterStates
+        ?.flatMap((state) => {
+          const chapterNo = moveChapter(state.chapterNo);
+          return chapterNo === null ? [] : [{ ...state, chapterNo }];
+        })
+        .sort((left, right) => left.chapterNo - right.chapterNo);
+    }
+  }
 
-    await this.persistStateAndAwaitPgSync({ type: 'project-knowledge', projectId });
-    await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-    return { renumberedCount: oldToNew.size };
+  async deleteChapter(
+    projectId: string,
+    chapterNo: number,
+    userId?: string,
+    basis?: ChapterDirectoryDeleteBasis
+  ) {
+    const observed = this.readDirectoryBasis(projectId, userId);
+    const targetNo = this.requireDirectoryChapterNo(chapterNo);
+    const observedTarget = observed.chapters.find((chapter) => chapter.chapterNo === targetNo);
+    const expectedId = basis?.chapterId ?? observedTarget?.chapterId;
+    const expectedUpdatedAt =
+      basis?.expectedChapterUpdatedAt ?? observedTarget?.updatedAt.toISOString();
+    return this.commitChapterDirectory(
+      projectId,
+      userId,
+      basis?.expectedDirectoryVersion ?? observed.chapterDirectoryVersion,
+      (draft) => {
+        const target = draft.knowledge.chapters.find((chapter) => chapter.chapterNo === targetNo);
+        if (!target && !expectedId) throw new NotFoundException('章节不存在');
+        if (
+          !target ||
+          target.chapterId !== expectedId ||
+          target.updatedAt.toISOString() !== expectedUpdatedAt
+        ) {
+          throw chapterDirectoryConflict();
+        }
+        draft.knowledge.chapters = draft.knowledge.chapters.filter((chapter) => chapter !== target);
+        this.remapChapterDirectory(
+          draft,
+          (no) => (no === targetNo ? null : no > targetNo ? no - 1 : no),
+          (no) => (no > targetNo ? no - 1 : no)
+        );
+        return { result: { id: targetNo }, changed: true };
+      }
+    );
+  }
+
+  async renumberChapters(projectId: string, userId?: string, expectedDirectoryVersion?: string) {
+    const observed = this.readDirectoryBasis(projectId, userId);
+    return this.commitChapterDirectory(
+      projectId,
+      userId,
+      expectedDirectoryVersion ?? observed.chapterDirectoryVersion,
+      (draft) => {
+        const sorted = [...draft.knowledge.chapters].sort(
+          (left, right) => left.chapterNo - right.chapterNo
+        );
+        const moves = new Map<number, number>();
+        sorted.forEach((chapter, index) => {
+          if (chapter.chapterNo !== index + 1) moves.set(chapter.chapterNo, index + 1);
+        });
+        const previousLast = sorted.at(-1)?.chapterNo ?? 0;
+        if (moves.size)
+          this.remapChapterDirectory(
+            draft,
+            (no) => moves.get(no) ?? no,
+            (no) => moves.get(no) ?? (no > previousLast ? no - previousLast + sorted.length : no)
+          );
+        return { result: { renumberedCount: moves.size }, changed: moves.size > 0 };
+      }
+    );
   }
 
   /** 旧数据缺少依据版本时，只有来源或时间戳能确认摘要基于当前正文才可补齐。 */
@@ -2890,186 +3966,110 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapterNo = Number(payload.chapterNo);
+    const chapterNo = this.requireDirectoryChapterNo(payload.chapterNo);
 
-    if (!Number.isFinite(chapterNo) || chapterNo <= 0) {
-      throw new BadRequestException('chapterNo 必须为正整数');
-    }
-
-    const nextHash = hashChapterContent(payload.content);
-    const now = new Date();
-    const stored = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
-    if (stored && options?.createOnly) {
-      throw new ConflictException({
-        code: 1307,
-        message: `第 ${chapterNo} 章已被其他流程保存，请保留草稿并重新核对`,
-        error: 'CHAPTER_ALREADY_EXISTS',
-      });
-    }
-    const previousHash = stored ? (stored.contentHash ?? hashChapterContent(stored.content)) : null;
     const basis = payload.expectedEditBasis;
     if (basis !== undefined) {
       if (
         !basis ||
         typeof basis.title !== 'string' ||
         typeof basis.contentHash !== 'string' ||
-        !/^[0-9a-f]{64}$/.test(basis.contentHash)
+        !/^[0-9a-f]{64}$/.test(basis.contentHash) ||
+        (basis.chapterId !== undefined &&
+          (typeof basis.chapterId !== 'string' || !basis.chapterId.trim()))
       ) {
         throw new BadRequestException('编辑基准必须包含标题和有效的正文哈希');
       }
-      if (!stored || basis.title !== stored.title || basis.contentHash !== previousHash) {
-        throw chapterEditConflict(chapterNo);
-      }
     }
-    const expectedChapterText = stored
-      ? { title: stored.title, content: stored.content }
-      : undefined;
-    // 手改带版本保护时先构造候选；在持久化成功以前，查询仍读到已保存版本。
-    const existing = expectedChapterText && stored ? { ...stored } : stored;
-    const workbenchDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
-    const persistChapter = async (
-      chapter: ChapterRecord,
-      includePersonas = false,
-      consumeWorkbenchDraft = false
-    ) => {
-      try {
-        await this.persistStateAndAwaitPgSync({
-          type: 'chapter',
-          projectId,
-          chapterNo,
-          ...(includePersonas ? { includePersonas } : {}),
-          ...(expectedChapterText
-            ? { expectedChapterText, stagedChapter: chapter, consumeWorkbenchDraft }
-            : {}),
-        });
-      } catch (error) {
-        if (error instanceof ChapterEditConflictError) throw chapterEditConflict(chapterNo);
-        throw error;
-      }
-      if (
-        stored &&
-        expectedChapterText &&
-        stored.title === expectedChapterText.title &&
-        stored.content === expectedChapterText.content &&
-        knowledge.chapters.includes(stored)
-      ) {
-        Object.assign(stored, chapter);
-        if (
-          consumeWorkbenchDraft &&
-          knowledge.workbenchStructuredByChapter?.[chapterNo] === workbenchDraft
-        ) {
-          delete knowledge.workbenchStructuredByChapter?.[chapterNo];
-        }
-      }
-    };
-    const contentChanged = !existing || previousHash !== nextHash;
+    const selected = basis?.chapterId
+      ? await this.readChapterById(projectId, basis.chapterId)
+      : await this.readCommittedChapterByNumber(projectId, chapterNo);
+    const stored = selected && !isLegacyWorkbenchChapter(selected) ? selected : undefined;
+    if (stored && options?.createOnly) throw chapterAlreadyExists(chapterNo);
+    const previousHash = stored ? (stored.contentHash ?? hashChapterContent(stored.content)) : null;
+    if (basis && (!stored || basis.title !== stored.title || basis.contentHash !== previousHash)) {
+      throw chapterEditConflict(chapterNo);
+    }
+    const nextHash = hashChapterContent(payload.content);
+    const title = payload.title.trim();
+    const historySource = options?.historySource ?? 'save';
+    const contentChanged = !stored || previousHash !== nextHash;
     const postWriteMode = options?.postWriteMode ?? 'defer';
-    if (existing) {
-      Object.assign(
-        existing,
-        captureChapterHistory(
-          existing,
-          { title: payload.title.trim(), content: payload.content },
-          options?.historySource ?? 'save',
-          now
-        )
-      );
-    }
+    const targetChapter = await this.commitFormalChapter(
+      projectId,
+      chapterNo,
+      formalChapterBasis(stored, true),
+      (current, currentKnowledge, now) => {
+        const targetNo = current?.chapterNo ?? chapterNo;
+        const history = current
+          ? captureChapterHistory(current, { title, content: payload.content }, historySource, now)
+          : {
+              chapterHistoryId: randomUUID(),
+              savedVersions: [
+                {
+                  id: randomUUID(),
+                  title,
+                  content: payload.content,
+                  source: historySource,
+                  createdAt: now.toISOString(),
+                },
+              ],
+            };
+        if (current && !contentChanged) {
+          // 仅在可确认旧摘要基于当前正文时补齐来源版本。
+          const summaryContentVersion =
+            !current.summaryContentVersion && this.canConfirmLegacySummary(current)
+              ? nextHash
+              : current.summaryContentVersion;
+          return {
+            chapter: {
+              ...current,
+              ...history,
+              title,
+              contentHash: nextHash,
+              summaryContentVersion,
+              updatedAt: now,
+            },
+          };
+        }
 
-    if (existing && !contentChanged) {
-      existing.title = payload.title.trim();
-      existing.contentHash = nextHash;
-      // 仅标题等非正文修改不改变摘要依据；旧数据仅在可确认摘要基于当前正文时补齐版本，
-      // 无法确认则留空，宁可降级取材也不把旧摘要升级为已确认。
-      if (
-        !existing.summaryContentVersion &&
-        existing.contentHash &&
-        this.canConfirmLegacySummary(existing)
-      ) {
-        existing.summaryContentVersion = existing.contentHash;
-      }
-      existing.updatedAt = now;
-      await persistChapter(existing);
+        const summaryFields = resolveChapterSummaryOnContentWrite({
+          content: payload.content,
+          existing: current,
+          now,
+        });
+        const workbenchDraft = findWorkbenchDraft(
+          currentKnowledge.chapters,
+          currentKnowledge.workbenchStructuredByChapter,
+          targetNo
+        );
+        const chapter: ChapterRecord = {
+          ...current,
+          ...history,
+          ...summaryFields,
+          chapterId: current?.chapterId ?? selected?.chapterId ?? randomUUID(),
+          chapterNo: targetNo,
+          title,
+          content: payload.content,
+          contentHash: nextHash,
+          ...(summaryFields.summarySource === 'fallback'
+            ? { summaryContentVersion: nextHash }
+            : {}),
+          ...(workbenchDraft && !current?.structuredInfo ? { structuredInfo: workbenchDraft } : {}),
+          updatedAt: now,
+          isLocked: current?.isLocked ?? false,
+        };
+        return { chapter, legacyPersonaBasis: previousHash ?? undefined, workbenchDraft };
+      },
+      { createOnly: options?.createOnly }
+    );
+
+    if (!contentChanged) {
       return {
-        ...publicChapter(existing),
+        ...publicChapter(targetChapter),
         contentChanged: false,
         pendingActions: [] as ChapterPendingAction[],
       };
-    }
-
-    const summaryFields = resolveChapterSummaryOnContentWrite({
-      content: payload.content,
-      existing,
-      now,
-    });
-
-    const includePersonas =
-      previousHash !== null && this.bindLegacyPersonaSnapshots(projectId, chapterNo, previousHash);
-
-    let targetChapter: ChapterRecord;
-    if (existing) {
-      existing.title = payload.title.trim();
-      existing.content = payload.content;
-      existing.contentHash = nextHash;
-      existing.summary = summaryFields.summary;
-      existing.summarySource = summaryFields.summarySource;
-      existing.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
-      // 仅自动摘要随正文重算；保留人工/AI 摘要时版本停留在原正文。
-      if (summaryFields.summarySource === 'fallback') {
-        existing.summaryContentVersion = nextHash;
-      }
-      existing.updatedAt = now;
-      targetChapter = existing;
-    } else {
-      targetChapter = {
-        chapterHistoryId: randomUUID(),
-        savedVersions: [
-          {
-            id: randomUUID(),
-            title: payload.title.trim(),
-            content: payload.content,
-            source: options?.historySource ?? 'save',
-            createdAt: now.toISOString(),
-          },
-        ],
-        chapterNo,
-        title: payload.title.trim(),
-        content: payload.content,
-        contentHash: nextHash,
-        summary: summaryFields.summary,
-        summarySource: summaryFields.summarySource,
-        summaryUpdatedAt: summaryFields.summaryUpdatedAt,
-        ...(summaryFields.summarySource === 'fallback' ? { summaryContentVersion: nextHash } : {}),
-        updatedAt: now,
-        isLocked: false,
-      };
-      knowledge.chapters.push(targetChapter);
-      knowledge.chapters.sort((a, b) => a.chapterNo - b.chapterNo);
-    }
-
-    if (workbenchDraft && !targetChapter.structuredInfo) {
-      targetChapter.structuredInfo = workbenchDraft;
-    }
-    if (!expectedChapterText && workbenchDraft && knowledge.workbenchStructuredByChapter) {
-      delete knowledge.workbenchStructuredByChapter[chapterNo];
-    }
-
-    try {
-      await persistChapter(targetChapter, includePersonas, Boolean(workbenchDraft));
-    } catch (error) {
-      if (!stored) {
-        const index = knowledge.chapters.indexOf(targetChapter);
-        if (index >= 0) knowledge.chapters.splice(index, 1);
-        if (
-          workbenchDraft &&
-          knowledge.workbenchStructuredByChapter &&
-          !knowledge.workbenchStructuredByChapter[chapterNo]
-        ) {
-          knowledge.workbenchStructuredByChapter[chapterNo] = workbenchDraft;
-        }
-      }
-      throw error;
     }
 
     void this.indexChapterSummaryVector(projectId, targetChapter).catch((error) => {
@@ -3085,17 +4085,17 @@ export class ProjectsService implements OnModuleInit {
     if (postWriteMode === 'auto') {
       await this.runChapterPostWriteActions(
         projectId,
-        chapterNo,
+        targetChapter.chapterNo,
         payload.content,
         targetChapter.title,
         {
           structuredInfo: settings.parseStructuredInfoOnSave !== false,
           persona: settings.updatePersonaOnSave !== false,
           relationEvents: settings.generateRelationEventsOnSave !== false,
-        }
+        },
+        userId,
+        targetChapter.chapterId
       );
-      this.relinkRelationEventsForProject(projectId);
-      this.persistState();
       return {
         ...publicChapter(targetChapter),
         contentChanged: true,
@@ -3103,12 +4103,154 @@ export class ProjectsService implements OnModuleInit {
       };
     }
 
-    this.relinkRelationEventsForProject(projectId);
     return {
       ...publicChapter(targetChapter),
       contentChanged: true,
       pendingActions,
     };
+  }
+
+  private async commitFormalChapter(
+    projectId: string,
+    chapterNo: number,
+    basis: FormalChapterBasis,
+    prepare: (
+      current: ChapterRecord | undefined,
+      knowledge: KnowledgeRecord,
+      updatedAt: Date
+    ) => FormalChapterCandidate,
+    options: {
+      createOnly?: boolean;
+      onPrepared?: (updatedAt: Date) => Promise<void>;
+      onCommitted?: () => void;
+    } = {}
+  ): Promise<ChapterRecord> {
+    const postgres = usePostgresPersistence();
+    const currentState = () => {
+      this.getProjectOrThrow(projectId);
+      const knowledge = this.knowledgeStore.get(projectId)!;
+      const stableId = basis.type === 'existing' ? basis.chapterId : undefined;
+      const live = knowledge.chapters.find((entry) =>
+        stableId ? identifyChapter(projectId, entry) === stableId : entry.chapterNo === chapterNo
+      );
+      const validate = (stored?: ChapterRecord) => {
+        const placeholder = stored && isLegacyWorkbenchChapter(stored) ? stored : undefined;
+        const chapter = placeholder ? undefined : stored;
+        const matches =
+          basis.type === 'absent'
+            ? chapter === undefined
+            : chapter?.title === basis.title &&
+              chapter.content === basis.content &&
+              (basis.chapterHistoryId === undefined ||
+                chapter.chapterHistoryId === basis.chapterHistoryId) &&
+              (basis.updatedAt === undefined ||
+                chapter.updatedAt.getTime() === basis.updatedAt.getTime());
+        if (!matches) throw new ChapterEditConflictError('Saved chapter basis changed');
+        return { knowledge, chapter, placeholder, live };
+      };
+      return stableId && postgres
+        ? this.readChapterById(projectId, stableId).then(validate)
+        : validate(live);
+    };
+
+    const nextUpdatedAt = (chapter?: ChapterRecord) =>
+      new Date(Math.max(Date.now(), chapter ? chapter.updatedAt.getTime() + 1 : 0));
+    let preparedAt: Date | undefined;
+    let saved!: ChapterRecord;
+    const commit = async () => {
+      const state = currentState();
+      const {
+        knowledge,
+        chapter: current,
+        placeholder,
+        live,
+      } = state instanceof Promise ? await state : state;
+      const previous = live && { ...live };
+      const { chapter, legacyPersonaBasis, workbenchDraft, incrementIndexVersion } = prepare(
+        current,
+        knowledge,
+        preparedAt ?? nextUpdatedAt(current)
+      );
+      if (current) chapter.chapterNo = current.chapterNo;
+      const targetNo = chapter.chapterNo;
+      const stagedPersonas =
+        !postgres && legacyPersonaBasis
+          ? this.stageLegacyPersonaSnapshots(projectId, targetNo, legacyPersonaBasis)
+          : undefined;
+      await this.persistStateAndAwaitPgSync({
+        type: 'chapter',
+        projectId,
+        chapterNo,
+        formalBasis: basis,
+        stagedChapter: chapter,
+        ...(stagedPersonas?.size ? { stagedPersonas } : {}),
+        legacyPersonaContentHash: legacyPersonaBasis,
+        workbenchDraft,
+        incrementIndexVersion,
+        onDurable: (indexVersion) => {
+          if (current && live && previous) {
+            // A separately queued lock, summary, or structured-info edit can update the cache while
+            // PostgreSQL is committing. Leave those edits in place for their own queued writes.
+            if (live.isLocked !== previous.isLocked) chapter.isLocked = live.isLocked;
+            if (live.structuredInfo !== previous.structuredInfo) {
+              chapter.structuredInfo = live.structuredInfo;
+            }
+            if (
+              live.summaryUpdatedAt !== previous.summaryUpdatedAt ||
+              live.summary !== previous.summary ||
+              live.summarySource !== previous.summarySource ||
+              live.summaryContentVersion !== previous.summaryContentVersion
+            ) {
+              chapter.summary = live.summary;
+              chapter.summarySource = live.summarySource;
+              chapter.summaryUpdatedAt = live.summaryUpdatedAt;
+              chapter.summaryContentVersion = live.summaryContentVersion;
+              chapter.summaryInputFingerprint = live.summaryInputFingerprint;
+              chapter.summaryIndexPending = live.summaryIndexPending;
+              chapter.summaryIdentityPending = live.summaryIdentityPending;
+            }
+            Object.assign(live, chapter);
+          } else {
+            const index = placeholder ? knowledge.chapters.indexOf(placeholder) : -1;
+            if (index >= 0) knowledge.chapters.splice(index, 1, chapter);
+            else knowledge.chapters.push(chapter);
+            knowledge.chapters.sort((a, b) => a.chapterNo - b.chapterNo);
+          }
+          if (
+            workbenchDraft &&
+            knowledge.workbenchStructuredByChapter?.[chapter.chapterNo] === workbenchDraft
+          ) {
+            delete knowledge.workbenchStructuredByChapter[chapter.chapterNo];
+          }
+          if (
+            legacyPersonaBasis &&
+            (stagedPersonas?.size || (postgres && previous?.chapterNo === chapter.chapterNo))
+          ) {
+            this.bindLegacyPersonaSnapshots(projectId, chapter.chapterNo, legacyPersonaBasis);
+          }
+          if (incrementIndexVersion) {
+            knowledge.indexVersion = indexVersion ?? knowledge.indexVersion + 1;
+          }
+          saved = chapter;
+          options.onCommitted?.();
+        },
+      });
+    };
+
+    try {
+      if (options.onPrepared) {
+        preparedAt = nextUpdatedAt((await currentState()).chapter);
+        await options.onPrepared(preparedAt);
+      }
+      if (postgres) await this.pgSyncQueue.enqueue(commit);
+      else await commit();
+    } catch (error) {
+      if (error instanceof ChapterEditConflictError) {
+        throw options.createOnly ? chapterAlreadyExists(chapterNo) : chapterEditConflict(chapterNo);
+      }
+      throw error;
+    }
+    return saved;
   }
 
   /**
@@ -3161,37 +4303,33 @@ export class ProjectsService implements OnModuleInit {
       });
     }
     const summary = formatChapterSummaryTemplate(fields);
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedNo);
-    if (!chapter) {
-      throw new NotFoundException(`未找到章节: ${normalizedNo}`);
-    }
-    const currentVersion = chapterSummaryFingerprint(chapter.summary ?? '');
-    const versionChanged = payload.expectedVersion !== currentVersion;
-    const chapterChanged =
-      Boolean(payload.expectedChapterUpdatedAt) &&
-      payload.expectedChapterUpdatedAt !== chapter.updatedAt.toISOString();
-    if (versionChanged || chapterChanged) {
-      throw new ConflictException({
-        code: 1307,
-        message: '摘要或章节已被其他操作更新，请重新核对后再保存',
-        error: 'SUMMARY_VERSION_CONFLICT',
-        expected: payload.expectedVersion,
-        actual: currentVersion,
-      });
-    }
-
-    const updatedAt = new Date();
-    chapter.summary = summary;
-    chapter.summarySource = 'manual';
-    chapter.summaryInputFingerprint = undefined;
-    chapter.summaryIndexPending = false;
-    chapter.summaryIdentityPending = false;
-    chapter.summaryUpdatedAt = updatedAt;
-    // 人工保存即确认摘要适用于当前正文（含原样重存），下次正文变更后才再次过期。
-    chapter.summaryContentVersion = discussionContentVersion(chapter);
-    await this.persistStateAndAwaitPgSync({ type: 'chapter', projectId, chapterNo: normalizedNo });
-    void this.indexChapterSummaryVector(projectId, chapter).catch((error) => {
+    const chapter = await this.commitSummaryChange(projectId, normalizedNo, (current) => {
+      if (!current) throw new NotFoundException(`未找到章节: ${normalizedNo}`);
+      const currentVersion = chapterSummaryFingerprint(current.summary ?? '');
+      const chapterChanged =
+        Boolean(payload.expectedChapterUpdatedAt) &&
+        payload.expectedChapterUpdatedAt !== current.updatedAt.toISOString();
+      if (payload.expectedVersion !== currentVersion || chapterChanged) {
+        throw new ConflictException({
+          code: 1307,
+          message: '摘要或章节已被其他操作更新，请重新核对后再保存',
+          error: 'SUMMARY_VERSION_CONFLICT',
+          expected: payload.expectedVersion,
+          actual: currentVersion,
+        });
+      }
+      const patch: ChapterSummaryPatch = {
+        summary,
+        summarySource: 'manual',
+        summaryInputFingerprint: undefined,
+        summaryIndexPending: true,
+        summaryIdentityPending: false,
+        summaryUpdatedAt: this.nextSummaryUpdatedAt(current),
+        summaryContentVersion: discussionContentVersion(current),
+      };
+      return { result: { ...current, ...patch }, chapter: patch };
+    });
+    void this.finishSummaryIndex(projectId, chapter).catch((error) => {
       console.error(
         `[indexChapterSummaryVector] manual project=${projectId} chapter=${normalizedNo} failed:`,
         error
@@ -3206,25 +4344,72 @@ export class ProjectsService implements OnModuleInit {
     };
   }
 
-  /**
-   * 讨论来源的正文生成前，用项目权威状态覆盖浏览器同步的编排器上下文。
-   * 这样章节版本、大纲与设置都来自已鉴权的项目 API，而不是浏览器快照。
-   */
+  async readWorkbenchRagContext(projectId: string, userId: string) {
+    this.checkAccess(projectId, userId);
+    this.getProjectOrThrow(projectId);
+    const { settings, personas, knowledge } = await this.readWorkbenchMaterials(projectId, userId);
+    const docs = usePostgresPersistence()
+      ? await this.documentsService.readProjectDocuments(projectId)
+      : undefined;
+    return this.buildOrchestratorContext(
+      projectId,
+      settings,
+      personas,
+      knowledge,
+      [],
+      userId,
+      docs
+    );
+  }
+
+  async prepareWorkbenchRagContext(
+    projectId: string,
+    userId: string,
+    selectedEventIds?: string[],
+    signal?: AbortSignal
+  ): Promise<void> {
+    this.checkAccess(projectId, userId, ['owner', 'editor']);
+    this.getProjectOrThrow(projectId);
+    signal?.throwIfAborted();
+    const { settings, personas, knowledge, relationEvents } = await this.readWorkbenchMaterials(
+      projectId,
+      userId
+    );
+    await this.syncProjectContextToOrchestrator(
+      projectId,
+      settings,
+      personas,
+      knowledge,
+      this.resolveSelectedRelationEvents(projectId, selectedEventIds, relationEvents),
+      userId,
+      signal
+    );
+  }
+
+  private async readWorkbenchMaterials(projectId: string, userId: string) {
+    this.ensureProjectState(projectId);
+    if (usePostgresPersistence()) {
+      const [settings, knowledge, graph] = await Promise.all([
+        this.getCommittedSettings(projectId, userId),
+        this.readChapterKnowledgeFromPostgres(projectId),
+        loadProjectGraphFromPostgres(this.prisma, projectId),
+      ]);
+      return { settings, knowledge, ...graph };
+    }
+    return {
+      settings: this.settingsStore.get(projectId)!,
+      knowledge: this.knowledgeStore.get(projectId)!,
+      personas: this.personasStore.get(projectId)!,
+      relationEvents: this.relationEventsStore.get(projectId)!,
+    };
+  }
+
   async syncDiscussionDraftContext(
     projectId: string,
     userId: string,
     selectedEventIds?: string[]
   ): Promise<void> {
-    this.checkAccess(projectId, userId);
-    this.ensureProjectState(projectId);
-    await this.syncProjectContextToOrchestrator(
-      projectId,
-      this.settingsStore.get(projectId)!,
-      this.personasStore.get(projectId)!,
-      this.knowledgeStore.get(projectId)!,
-      this.resolveSelectedRelationEvents(projectId, selectedEventIds),
-      userId
-    );
+    await this.prepareWorkbenchRagContext(projectId, userId, selectedEventIds);
   }
 
   /** 读取采纳时写入的工作台讨论状态，供生成前统一复核。 */
@@ -3243,7 +4428,10 @@ export class ProjectsService implements OnModuleInit {
     if (userId) {
       this.checkAccess(projectId, userId);
     }
-    const draft = this.knowledgeStore.get(projectId)?.workbenchStructuredByChapter?.[chapterNo];
+    const knowledge = this.knowledgeStore.get(projectId);
+    const draft =
+      knowledge &&
+      findWorkbenchDraft(knowledge.chapters, knowledge.workbenchStructuredByChapter, chapterNo);
     if (!draft) {
       return undefined;
     }
@@ -3259,7 +4447,7 @@ export class ProjectsService implements OnModuleInit {
   }
 
   /** 采纳讨论大纲：只写工作台暂存状态，不创建正文、不改全书大纲。 */
-  adoptDiscussionOutline(
+  async adoptDiscussionOutline(
     projectId: string,
     chapterNo: number,
     payload: {
@@ -3279,26 +4467,12 @@ export class ProjectsService implements OnModuleInit {
       overwrite?: boolean;
     },
     userId?: string
-  ): boolean | 'draft_conflict' | 'chapter_conflict' {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    if (knowledge.chapters.some((chapter) => chapter.chapterNo === chapterNo)) {
-      return 'chapter_conflict';
-    }
-    const existingDraft = knowledge.workbenchStructuredByChapter?.[chapterNo];
-    if (existingDraft?.matchingText?.trim() && payload.overwrite !== true) {
-      return 'draft_conflict';
-    }
+  ): Promise<boolean | 'draft_conflict' | 'chapter_conflict'> {
     const keywords = payload.evidenceRefs
       .flatMap((ref) => (Array.isArray(ref.hits) ? ref.hits : []).map((hit) => String(hit)))
       .filter((hit) => hit.trim().length >= 2)
       .slice(0, 24);
-    knowledge.workbenchStructuredByChapter ??= {};
-    knowledge.workbenchStructuredByChapter[chapterNo] = {
+    const draft: ChapterStructuredInfoPersisted = {
       matchingText: `${payload.goal}\n${payload.outlineText}`.trim().slice(0, 2000),
       keywords,
       narrativeSummary: payload.outlineText.slice(0, 1000),
@@ -3320,8 +4494,81 @@ export class ProjectsService implements OnModuleInit {
           ...(typeof ref.outlineDigest === 'string' ? { outlineDigest: ref.outlineDigest } : {}),
         })),
     };
-    this.persistState();
-    return true;
+    const checkTarget = (
+      chapters: Array<Parameters<typeof isLegacyWorkbenchChapter>[0]>,
+      drafts?: Record<number, ChapterStructuredInfoPersisted>
+    ): boolean | 'draft_conflict' | 'chapter_conflict' => {
+      let lastChapterNo = 0;
+      let legacyDraft: ChapterStructuredInfoPersisted | undefined;
+      for (const chapter of chapters) {
+        if (isLegacyWorkbenchChapter(chapter)) {
+          if (chapter.chapterNo === chapterNo)
+            legacyDraft = chapter.structuredInfo as ChapterStructuredInfoPersisted;
+        } else {
+          if (chapter.chapterNo === chapterNo) return 'chapter_conflict';
+          lastChapterNo = Math.max(lastChapterNo, chapter.chapterNo);
+        }
+      }
+      if (chapterNo !== lastChapterNo + 1) return false;
+      const existing = drafts?.[chapterNo] ?? legacyDraft;
+      const hasDraft =
+        (typeof existing?.matchingText === 'string' && Boolean(existing.matchingText.trim())) ||
+        (typeof existing?.narrativeSummary === 'string' &&
+          Boolean(existing.narrativeSummary.trim()));
+      return hasDraft && payload.overwrite !== true ? 'draft_conflict' : true;
+    };
+    const postgres = usePostgresPersistence();
+    let result: boolean | 'draft_conflict' | 'chapter_conflict' = false;
+    const commit = async () => {
+      if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+      this.getProjectOrThrow(projectId);
+      this.ensureProjectState(projectId);
+      const knowledge = this.knowledgeStore.get(projectId)!;
+      if (postgres) {
+        result = await this.prisma.$transaction(async (tx) => {
+          const project = await lockProjectDerivedState(tx, projectId);
+          if (!project) throw new NotFoundException(`未找到项目: ${projectId}`);
+          const chapters = await tx.chapter.findMany({
+            where: { projectId },
+            select: {
+              chapterNo: true,
+              title: true,
+              content: true,
+              summary: true,
+              isLocked: true,
+              chapterHistoryId: true,
+              savedVersions: true,
+              structuredInfo: true,
+            },
+          });
+          const status = checkTarget(
+            chapters,
+            parseWorkbenchStructuredFromPg(project.workbenchStructuredJson)
+          );
+          if (status === true)
+            await writeWorkbenchDraftKeyInPostgres(tx, projectId, chapterNo, draft);
+          return status;
+        });
+      } else {
+        result = checkTarget(knowledge.chapters, knowledge.workbenchStructuredByChapter);
+        if (result === true) {
+          const snapshot = this.buildPersistedPayload();
+          const stored = snapshot.knowledge[projectId]!;
+          (stored.workbenchStructuredByChapter ??= {})[String(chapterNo)] = draft;
+          this.writeJsonMirror(snapshot);
+        }
+      }
+      if (result === true) (knowledge.workbenchStructuredByChapter ??= {})[chapterNo] = draft;
+    };
+    try {
+      if (postgres) await this.pgSyncQueue.enqueue(commit);
+      else await commit();
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 讨论大纲采纳未提交', error);
+      throw new InternalServerErrorException('讨论大纲未提交，请稍后重试');
+    }
+    return result;
   }
 
   /** AQ-396：只切换锁定标记；不改正文版本 updatedAt，不触发保存后处理 */
@@ -3341,6 +4588,25 @@ export class ProjectsService implements OnModuleInit {
     }
 
     const knowledge = this.knowledgeStore.get(projectId)!;
+    if (usePostgresPersistence()) {
+      const observed = await this.readChapterForHistory(projectId, normalizedChapterNo, userId);
+      const id = identifyChapter(projectId, observed);
+      let result!: ChapterRecord;
+      await this.pgSyncQueue.enqueue(async () => {
+        result = await this.prisma.$transaction(async (tx) => {
+          const changed = await tx.chapter.updateMany({
+            where: { projectId, id },
+            data: { isLocked },
+          });
+          if (changed.count !== 1) throw chapterEditConflict(normalizedChapterNo);
+          const row = await tx.chapter.findUniqueOrThrow({ where: { id } });
+          return mapStoredChapter(projectId, readPersistedChapterRow(row));
+        });
+        const cached = knowledge.chapters.find((item) => item.chapterId === id);
+        if (cached) cached.isLocked = result.isLocked;
+      });
+      return publicChapter(result);
+    }
     const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!chapter) {
       throw new NotFoundException(`未找到第 ${normalizedChapterNo} 章`);
@@ -3397,22 +4663,43 @@ export class ProjectsService implements OnModuleInit {
       persona: boolean;
       relationEvents: boolean;
       structuredInfo: boolean;
-    }
+    },
+    userId?: string,
+    expectedChapterId?: string
   ) {
     if (selected.structuredInfo) {
       try {
-        await this.parseChapterStructuredInfo(projectId, chapterNo, { mode: 'chapter' });
+        await this.parseChapterStructuredInfo(
+          projectId,
+          chapterNo,
+          { mode: 'chapter' },
+          userId,
+          hashChapterContent(content),
+          expectedChapterId
+        );
       } catch {
         // 自动解析失败不影响章节保存
       }
     }
     if (selected.persona) {
-      await this.syncPersonaGraphFromChapter(projectId, chapterNo, content, title);
-      await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
+      await this.syncPersonaGraphFromChapter(
+        projectId,
+        chapterNo,
+        content,
+        title,
+        userId,
+        expectedChapterId
+      );
     }
     if (selected.relationEvents) {
       try {
-        await this.generateChapterRelationEvents(projectId, chapterNo);
+        await this.generateChapterRelationEvents(
+          projectId,
+          chapterNo,
+          userId,
+          hashChapterContent(content),
+          expectedChapterId
+        );
       } catch {
         // 自动生成失败不影响章节保存
       }
@@ -3425,6 +4712,7 @@ export class ProjectsService implements OnModuleInit {
     payload: {
       actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
       expectedContentHash?: string;
+      expectedChapterId?: string;
     },
     userId?: string,
     onProgress?: (event: { event: string; action: string; status: string }) => void
@@ -3436,21 +4724,29 @@ export class ProjectsService implements OnModuleInit {
     this.ensureProjectState(projectId);
 
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((ch) => ch.chapterNo === chapterNo);
-    if (!chapter) {
-      throw new NotFoundException(`未找到章节: ${chapterNo}`);
-    }
+    const currentChapter = () =>
+      payload.expectedChapterId
+        ? this.readChapterById(projectId, payload.expectedChapterId)
+        : Promise.resolve(knowledge.chapters.find((ch) => ch.chapterNo === chapterNo));
+    const chapter = await currentChapter();
+    if (payload.expectedChapterId && chapter?.chapterNo !== chapterNo)
+      throw chapterEditConflict(chapterNo);
+    if (!chapter) throw new NotFoundException(`未找到章节: ${chapterNo}`);
+    const { content: sourceContent, title: sourceTitle } = chapter;
+    const sourceContentHash = hashChapterContent(sourceContent);
 
-    const assertExpectedVersion = () => {
+    const assertExpectedVersion = async () => {
+      const current = await currentChapter();
       if (
-        payload.expectedContentHash !== undefined &&
-        (knowledge.chapters.find((item) => item.chapterNo === chapterNo) !== chapter ||
-          hashChapterContent(chapter.content) !== payload.expectedContentHash)
+        (payload.expectedChapterId &&
+          (current?.chapterNo !== chapterNo || current.content !== sourceContent)) ||
+        (payload.expectedContentHash !== undefined &&
+          (!current || hashChapterContent(current.content) !== payload.expectedContentHash))
       ) {
         throw chapterEditConflict(chapterNo);
       }
     };
-    assertExpectedVersion();
+    await assertExpectedVersion();
 
     const selected = {
       structuredInfo: payload.actions.includes('structuredInfo'),
@@ -3461,10 +4757,17 @@ export class ProjectsService implements OnModuleInit {
     let allCompleted = true;
 
     if (selected.structuredInfo) {
-      assertExpectedVersion();
+      await assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'structuredInfo', status: 'started' });
       try {
-        await this.parseChapterStructuredInfo(projectId, chapterNo, { mode: 'chapter' }, userId);
+        await this.parseChapterStructuredInfo(
+          projectId,
+          chapterNo,
+          { mode: 'chapter' },
+          userId,
+          sourceContentHash,
+          payload.expectedChapterId
+        );
         onProgress?.({ event: 'progress', action: 'structuredInfo', status: 'completed' });
       } catch {
         allCompleted = false;
@@ -3473,26 +4776,24 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (selected.persona) {
-      assertExpectedVersion();
+      await assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'persona', status: 'started' });
       try {
-        const sourceContent = chapter.content;
         const { stateUpdated, stateFailed } = await this.syncPersonaGraphFromChapter(
           projectId,
           chapterNo,
           sourceContent,
-          chapter.title
+          sourceTitle,
+          userId,
+          payload.expectedChapterId
         );
-        await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-        const stale =
-          this.getChapterRecordForPipeline(projectId, chapterNo)?.content !== sourceContent;
-        if (stateFailed || stale) {
+        if (stateFailed) {
           allCompleted = false;
         }
         onProgress?.({
           event: 'progress',
           action: 'persona',
-          status: stateFailed || stale ? 'failed' : stateUpdated ? 'completed' : 'skipped',
+          status: stateFailed ? 'failed' : stateUpdated ? 'completed' : 'skipped',
         });
       } catch {
         allCompleted = false;
@@ -3501,10 +4802,16 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (selected.relationEvents) {
-      assertExpectedVersion();
+      await assertExpectedVersion();
       onProgress?.({ event: 'progress', action: 'relationEvents', status: 'started' });
       try {
-        await this.generateChapterRelationEvents(projectId, chapterNo);
+        await this.generateChapterRelationEvents(
+          projectId,
+          chapterNo,
+          userId,
+          sourceContentHash,
+          payload.expectedChapterId
+        );
         onProgress?.({ event: 'progress', action: 'relationEvents', status: 'completed' });
       } catch {
         allCompleted = false;
@@ -3512,100 +4819,83 @@ export class ProjectsService implements OnModuleInit {
       }
     }
 
-    this.relinkRelationEventsForProject(projectId);
-    this.persistState();
     return { chapterNo, completed: allCompleted };
+  }
+
+  private buildDirectoryChapter(
+    entry: { chapterNo: number; title: string; content: string },
+    source: 'insert' | 'import',
+    prior?: ChapterRecord
+  ): ChapterRecord {
+    const { chapterNo, content } = entry;
+    const title = entry.title.trim();
+    const now = new Date(Math.max(Date.now(), prior ? prior.updatedAt.getTime() + 1 : 0));
+    const contentHash = hashChapterContent(content);
+    const summary = resolveChapterSummaryOnContentWrite({ content, existing: prior, now });
+    const history = prior
+      ? captureChapterHistory(prior, { title, content }, source, now)
+      : {
+          chapterHistoryId: randomUUID(),
+          savedVersions: [
+            { id: randomUUID(), title, content, source, createdAt: now.toISOString() },
+          ],
+        };
+    return {
+      ...prior,
+      ...history,
+      ...summary,
+      ...(summary.summarySource === 'fallback' ? { summaryContentVersion: contentHash } : {}),
+      chapterId: prior?.chapterId ?? randomUUID(),
+      chapterNo,
+      title,
+      content,
+      contentHash,
+      updatedAt: now,
+      isLocked: prior?.isLocked ?? false,
+    };
   }
 
   async insertChapter(
     projectId: string,
-    payload: { chapterNo: number; title: string; content: string },
+    payload: {
+      chapterNo: number;
+      title: string;
+      content: string;
+      expectedDirectoryVersion?: string;
+    },
     userId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapterNo = Number(payload.chapterNo);
-
-    if (!Number.isFinite(chapterNo) || chapterNo <= 0) {
-      throw new BadRequestException('chapterNo 必须为正整数');
-    }
-
-    const nextSummary = buildFallbackChapterSummary(payload.content);
-    const now = new Date();
-
-    const insertedMap = new Map<number, number>();
-    knowledge.chapters.forEach((ch) => {
-      if (ch.chapterNo >= chapterNo) {
-        insertedMap.set(ch.chapterNo, ch.chapterNo + 1);
-        ch.chapterNo += 1;
+    const observed = this.readDirectoryBasis(projectId, userId);
+    const chapterNo = this.requireDirectoryChapterNo(payload.chapterNo);
+    const chapter = await this.commitChapterDirectory(
+      projectId,
+      userId,
+      payload.expectedDirectoryVersion ?? observed.chapterDirectoryVersion,
+      (draft) => {
+        const shift = (no: number) =>
+          no >= chapterNo ? this.requireDirectoryChapterNo(no + 1) : no;
+        this.remapChapterDirectory(draft, shift, shift);
+        const result = this.buildDirectoryChapter({ ...payload, chapterNo }, 'insert');
+        draft.knowledge.chapters.push(result);
+        return { result, changed: true };
       }
-    });
-
-    const targetChapter: ChapterRecord = {
-      chapterNo,
-      title: payload.title.trim(),
-      content: payload.content,
-      contentHash: hashChapterContent(payload.content),
-      summary: nextSummary,
-      summarySource: 'fallback',
-      summaryUpdatedAt: now,
-      summaryContentVersion: hashChapterContent(payload.content),
-      updatedAt: now,
-      isLocked: false,
-    };
-
-    knowledge.chapters.push(targetChapter);
-    knowledge.chapters.sort((a, b) => a.chapterNo - b.chapterNo);
-
-    if (insertedMap.size > 0) {
-      const personas = this.personasStore.get(projectId)!;
-      for (const persona of personas) {
-        const graph = normalizePersonaGraphFields(persona);
-        persona.appearedChapterNos = renumberAppearancesAfterRenumber(
-          graph.appearedChapterNos,
-          insertedMap
-        );
-        persona.chapterStates = renumberChapterStatesByMap(persona.chapterStates, insertedMap);
-        persona.lastAppearedChapterNo = persona.appearedChapterNos.length
-          ? Math.max(...persona.appearedChapterNos)
-          : null;
-        persona.updatedAt = now;
-      }
-    }
-
-    await this.persistStateAndAwaitPgSync({ type: 'project-knowledge', projectId });
-    if (insertedMap.size > 0) {
-      await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-    }
-    this.relinkRelationEventsForProject(projectId);
-    await this.persistStateAndAwaitPgSync({ type: 'project-knowledge', projectId });
-
+    );
     const settings = this.settingsStore.get(projectId)!;
-    const pendingActions = this.buildChapterPendingActions(settings);
     return {
-      ...publicChapter(targetChapter),
+      ...publicChapter(chapter),
       contentChanged: true,
-      pendingActions,
+      pendingActions: this.buildChapterPendingActions(settings),
     };
   }
 
   async importChapterPreview(projectId: string, content: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-
+    const observed = this.readDirectoryBasis(projectId, userId);
     if (!content || content.trim().length === 0) {
       throw new BadRequestException({ code: 1319, msg: '导入内容不能为空' });
     }
-
+    let preview: ReturnType<typeof previewChapterImport>;
     try {
-      return previewChapterImport(content);
+      preview = previewChapterImport(content);
     } catch (error: unknown) {
       const err = error as { code?: number; message?: string };
       if (err.code === 1317) {
@@ -3616,111 +4906,139 @@ export class ProjectsService implements OnModuleInit {
         msg: err.message || '导入内容解析失败',
       });
     }
+    const knowledge = usePostgresPersistence()
+      ? this.projectChapterKnowledge(
+          projectId,
+          await this.readChapterKnowledgeFromPostgres(projectId)
+        )
+      : observed;
+    const targets = new Set(preview.chapters.map(({ chapterNo }) => chapterNo));
+    return {
+      ...preview,
+      chapterDirectoryVersion: knowledge.chapterDirectoryVersion,
+      existingChapterVersions: knowledge.chapters
+        .filter(({ chapterNo }) => targets.has(chapterNo))
+        .map(({ chapterNo, chapterId, updatedAt }) => ({
+          chapterNo,
+          chapterId,
+          updatedAt: updatedAt.toISOString(),
+        })),
+    };
   }
 
   async importChapterConfirm(
     projectId: string,
     content: string,
     userId?: string,
-    options?: { chapterNos?: number[]; autoExtractRelationEvents?: boolean }
-  ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
+    options?: {
+      chapterNos?: number[];
+      autoExtractRelationEvents?: boolean;
+      expectedDirectoryVersion?: string;
+      expectedChapterVersions?: ChapterDirectoryVersionedEntry[];
     }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
+  ) {
+    const observed = this.readDirectoryBasis(projectId, userId);
     if (!content || content.trim().length === 0) {
       throw new BadRequestException({ code: 1319, msg: '导入内容不能为空' });
     }
 
     let chapters = parseNovelContent(content);
-
-    if (options?.chapterNos && options.chapterNos.length > 0) {
+    if (options?.chapterNos?.length) {
       const allowed = new Set(
         options.chapterNos.filter((no) => Number.isFinite(no) && no > 0).map((no) => Math.floor(no))
       );
       chapters = chapters.filter((chapter) => allowed.has(chapter.chapterNo));
     }
-
-    if (chapters.length === 0) {
+    if (!chapters.length) {
       throw new BadRequestException({ code: 1318, msg: '导入内容中未识别到有效章节' });
     }
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const imported: ChapterRecord[] = [];
-    const now = new Date();
-    let boundLegacySnapshots = false;
-
-    for (const chapter of chapters) {
-      const existing = knowledge.chapters.find((item) => item.chapterNo === chapter.chapterNo);
-
-      const nextSummary = buildFallbackChapterSummary(chapter.content);
-
-      if (existing) {
-        const nextHash = hashChapterContent(chapter.content);
-        const previousHash = existing.contentHash ?? hashChapterContent(existing.content);
-        if (previousHash !== nextHash) {
-          boundLegacySnapshots =
-            this.bindLegacyPersonaSnapshots(projectId, existing.chapterNo, previousHash) ||
-            boundLegacySnapshots;
-        }
-        existing.title = chapter.title.trim();
-        existing.content = chapter.content;
-        existing.contentHash = nextHash;
-        existing.summary = nextSummary;
-        existing.summarySource = 'fallback';
-        existing.summaryUpdatedAt = now;
-        existing.summaryContentVersion = nextHash;
-        existing.updatedAt = now;
-        imported.push(existing);
-      } else {
-        const newChapter: ChapterRecord = {
-          chapterNo: chapter.chapterNo,
-          title: chapter.title.trim(),
-          content: chapter.content,
-          contentHash: hashChapterContent(chapter.content),
-          summary: nextSummary,
-          summarySource: 'fallback',
-          summaryUpdatedAt: now,
-          summaryContentVersion: hashChapterContent(chapter.content),
-          updatedAt: now,
-          isLocked: false,
-        };
-        knowledge.chapters.push(newChapter);
-        imported.push(newChapter);
-      }
+    const targets = new Map(
+      chapters.map((chapter) => [this.requireDirectoryChapterNo(chapter.chapterNo), chapter])
+    );
+    const supplied = options?.expectedChapterVersions;
+    if (
+      supplied !== undefined &&
+      (!Array.isArray(supplied) ||
+        supplied.some(
+          (basis) =>
+            !basis ||
+            !Number.isInteger(basis.chapterNo) ||
+            typeof basis.chapterId !== 'string' ||
+            !basis.chapterId ||
+            typeof basis.updatedAt !== 'string' ||
+            !Number.isFinite(Date.parse(basis.updatedAt))
+        ))
+    ) {
+      throw new BadRequestException('导入章节版本无效');
     }
-
-    knowledge.chapters.sort((a, b) => a.chapterNo - b.chapterNo);
-
-    const personas = this.personasStore.get(projectId)!;
-    rebuildPersonaAppearancesFromChapters(personas, knowledge.chapters);
-
+    const expected = new Map(
+      (
+        supplied ??
+        observed.chapters
+          .filter(({ chapterNo }) => targets.has(chapterNo))
+          .map(({ chapterNo, chapterId, updatedAt }) => ({
+            chapterNo,
+            chapterId,
+            updatedAt: updatedAt.toISOString(),
+          }))
+      ).map((chapter) => [chapter.chapterNo, chapter])
+    );
+    const imported = await this.commitChapterDirectory(
+      projectId,
+      userId,
+      options?.expectedDirectoryVersion ?? observed.chapterDirectoryVersion,
+      (draft) => {
+        const existing = new Map(
+          draft.knowledge.chapters.map((chapter) => [chapter.chapterNo, chapter])
+        );
+        const rewrittenChapterIds = new Set<string>();
+        const result: ChapterRecord[] = [];
+        for (const [chapterNo, entry] of targets) {
+          const prior = existing.get(chapterNo);
+          const basis = expected.get(chapterNo);
+          if (
+            Boolean(prior) !== Boolean(basis) ||
+            (prior &&
+              basis &&
+              (prior.chapterId !== basis.chapterId ||
+                prior.updatedAt.toISOString() !== basis.updatedAt))
+          ) {
+            throw chapterDirectoryConflict();
+          }
+          const chapter = this.buildDirectoryChapter(entry, 'import', prior);
+          const drafts = draft.knowledge.workbenchStructuredByChapter;
+          if (!prior && drafts?.[chapterNo]) {
+            chapter.structuredInfo = drafts[chapterNo];
+            delete drafts[chapterNo];
+          }
+          if (prior) {
+            rewrittenChapterIds.add(identifyChapter(projectId, prior));
+            const previousHash = prior.contentHash ?? hashChapterContent(prior.content);
+            if (previousHash !== chapter.contentHash) {
+              for (const persona of draft.personas) {
+                persona.chapterStates = persona.chapterStates?.map((state) =>
+                  state.chapterNo === chapterNo && !state.sourceContentHash
+                    ? { ...state, sourceContentHash: previousHash }
+                    : state
+                );
+              }
+            }
+          }
+          updateAppearancesForChapter(draft.personas, chapterNo, chapter.content);
+          existing.set(chapterNo, chapter);
+          result.push(chapter);
+        }
+        draft.knowledge.chapters = [...existing.values()];
+        return { result, changed: true, rewrittenChapterIds };
+      }
+    );
     const personaBootstrap = await this.bootstrapPersonasAfterImport(projectId, imported, {
       autoExtractRelationEvents: options?.autoExtractRelationEvents ?? true,
+      userId,
     });
-
-    this.relinkRelationEventsForProject(projectId);
-    await this.persistStateAndAwaitPgSync({
-      type: 'project-knowledge',
-      projectId,
-      ...(boundLegacySnapshots ? { includePersonas: true } : {}),
-    });
-    await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
-
     return {
       importedCount: imported.length,
-      chapters: imported.map((chapter) => ({
-        chapterNo: chapter.chapterNo,
-        title: chapter.title,
-        content: chapter.content,
-        summary: chapter.summary,
-        summarySource: chapter.summarySource,
-        summaryUpdatedAt: chapter.summaryUpdatedAt,
-        updatedAt: chapter.updatedAt,
-        isLocked: chapter.isLocked,
-      })),
+      chapters: imported.map(publicChapter),
       personaBootstrap,
     };
   }
@@ -3728,152 +5046,415 @@ export class ProjectsService implements OnModuleInit {
   async parseChapterStructuredInfo(
     projectId: string,
     chapterNo: number,
-    body:
-      | {
-          mode: 'workbench';
-          goal?: string;
-          pov?: string;
-          mustInclude?: string[];
-          avoid?: string[];
-        }
-      | { mode: 'chapter' },
-    userId?: string
+    body: StructuredParseInput,
+    userId?: string,
+    expectedContentHash?: string,
+    expectedChapterId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
+    if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    if (this.migrateOrphanWorkbenchStructuredChapters(knowledge)) {
-      this.persistState();
+    if (!Number.isSafeInteger(chapterNo) || chapterNo <= 0 || chapterNo > 2_147_483_647) {
+      throw new BadRequestException('chapterNo 必须为正整数');
     }
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
-    const workbenchDrafts = this.ensureWorkbenchStructuredDrafts(knowledge);
-
-    if (!chapter && body.mode !== 'workbench') {
-      throw new NotFoundException(`未找到第 ${chapterNo} 章`);
+    if (body?.mode !== 'chapter' && body?.mode !== 'workbench') {
+      throw new BadRequestException('mode 必须为 workbench 或 chapter');
     }
 
-    let sourceText = '';
-    if (body.mode === 'workbench') {
-      const parts = [
-        body.goal?.trim(),
-        body.pov?.trim(),
-        ...(body.mustInclude ?? []).map(String).filter(Boolean),
-        ...(body.avoid ?? []).map((a) => `避免:${String(a).trim()}`).filter(Boolean),
-      ].filter(Boolean);
-      sourceText = parts.join('\n');
-    } else {
-      sourceText = chapter!.content ?? '';
-    }
+    const mode = body.mode;
+    const authorText =
+      mode === 'workbench'
+        ? [
+            typeof body.goal === 'string' ? body.goal.trim() : '',
+            typeof body.pov === 'string' ? body.pov.trim() : '',
+            ...(Array.isArray(body.mustInclude) ? body.mustInclude.map(String) : []),
+            ...(Array.isArray(body.avoid)
+              ? body.avoid.map((value) => '避免:' + String(value).trim())
+              : []),
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+    const prepare = (state: StructuredParseState) => {
+      if (mode === 'chapter' && !state.chapter) {
+        throw new NotFoundException('未找到第 ' + chapterNo + ' 章');
+      }
+      const savedText = state.chapter?.content ?? '';
+      if (
+        (expectedContentHash !== undefined &&
+          hashChapterContent(savedText) !== expectedContentHash) ||
+        (expectedChapterId &&
+          (!state.chapter || identifyChapter(projectId, state.chapter) !== expectedChapterId))
+      ) {
+        throw chapterEditConflict(chapterNo);
+      }
+      const sourceText = mode === 'chapter' ? savedText : authorText;
+      if (!sourceText.trim()) {
+        throw new BadRequestException(
+          '解析源文本为空：请先填写本章目标（工作台）或章节正文（章节模块）。'
+        );
+      }
+      const now = Date.now();
+      const attempt: StructuredParseAttempt = {
+        attemptId: randomUUID(),
+        chapterNo,
+        target: state.chapter ? 'chapter' : 'workbench',
+        mode,
+        status: 'processing',
+        updatedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + STRUCTURED_PARSE_LEASE_MS).toISOString(),
+      };
+      return { attempt, sourceText, before: structuredClone(state) };
+    };
 
-    if (!sourceText.trim()) {
-      throw new BadRequestException(
-        '解析源文本为空：请先填写本章目标（工作台）或章节正文（章节模块）。'
-      );
-    }
-
-    const knowledgeDocs = this.documentsService.findAll(projectId);
+    const postgres = usePostgresPersistence();
+    const { attempt, sourceText, before } = postgres
+      ? await this.runStructuredPgWrite(projectId, chapterNo, userId, async (tx, state) => {
+          const admitted = prepare(state);
+          await startStructuredParseAttempt(tx, projectId, admitted.attempt);
+          return admitted;
+        })
+      : (() => {
+          const admitted = prepare(this.readStructuredState(projectId, chapterNo));
+          this.writeStructuredJson(projectId, admitted.attempt);
+          this.activeStructuredParseAttempts.add(admitted.attempt.attemptId);
+          return admitted;
+        })();
 
     try {
-      const { data } = await axios.post(
-        `${this.getRagOrchestratorUrl()}/api/parse/structured-info`,
+      const extracted = await this.extractStructuredParseResult(projectId, mode, sourceText);
+      const completed = {
+        ...attempt,
+        status: 'completed' as const,
+        updatedAt: new Date().toISOString(),
+      };
+      const finalize = (current: StructuredParseState) => {
+        if (
+          Boolean(current.chapter) !== Boolean(before.chapter) ||
+          current.chapter?.chapterId !== before.chapter?.chapterId ||
+          current.chapter?.chapterHistoryId !== before.chapter?.chapterHistoryId ||
+          current.chapter?.content !== before.chapter?.content ||
+          !isDeepStrictEqual(
+            current.chapter ? current.chapter.structuredInfo : current.draft,
+            before.chapter ? before.chapter.structuredInfo : before.draft
+          )
+        ) {
+          throw chapterEditConflict(chapterNo);
+        }
+
+        const preserved =
+          !current.chapter && hasDiscussionDraft(current.draft) ? current.draft : undefined;
+        const structuredInfo: ChapterStructuredInfoPersisted = preserved
+          ? {
+              ...extracted,
+              narrativeSummary: preserved.narrativeSummary ?? extracted.narrativeSummary,
+              discussionOutlineDigest: preserved.discussionOutlineDigest,
+              discussionEvidenceRefs: preserved.discussionEvidenceRefs,
+            }
+          : extracted;
+        const consumeDraft = Boolean(
+          current.chapter &&
+          current.draft &&
+          !hasDiscussionDraft(current.draft) &&
+          isDeepStrictEqual(current.draft, before.draft)
+        );
+        const chapter = current.chapter
+          ? {
+              chapterNo,
+              chapterId: current.chapter.chapterId,
+              title: current.chapter.title,
+              content: current.chapter.content,
+              contentHash: hashChapterContent(current.chapter.content),
+              summary: current.chapter.summary,
+              summarySource: current.chapter.summarySource ?? undefined,
+              summaryUpdatedAt: current.chapter.summaryUpdatedAt ?? undefined,
+              updatedAt: current.chapter.updatedAt,
+              isLocked: current.chapter.isLocked,
+              structuredInfo,
+            }
+          : {
+              chapterNo,
+              title: '第' + chapterNo + '章',
+              content: '',
+              summary: '',
+              updatedAt: completed.updatedAt,
+            };
+        return { chapter, structuredInfo, consumeDraft };
+      };
+
+      let result: ReturnType<typeof finalize>;
+      if (postgres) {
+        result = await this.runStructuredPgWrite(
+          projectId,
+          chapterNo,
+          userId,
+          async (tx, state) => {
+            const staged = finalize(state);
+            if (!(await finishStructuredParseAttempt(tx, projectId, completed))) {
+              throw chapterEditConflict(chapterNo);
+            }
+            await this.writeStructuredPgResult(tx, projectId, completed, staged);
+            return staged;
+          },
+          (saved) => this.publishStructuredResult(projectId, completed, saved, before.draft)
+        );
+      } else {
+        if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+        this.getProjectOrThrow(projectId);
+        if (!this.isCurrentStructuredJsonAttempt(projectId, attempt)) {
+          throw chapterEditConflict(chapterNo);
+        }
+        result = finalize(this.readStructuredState(projectId, chapterNo));
+        this.writeStructuredJson(projectId, completed, result);
+        this.publishStructuredResult(projectId, completed, result, before.draft);
+      }
+      return { chapter: result.chapter, structuredInfo: result.structuredInfo };
+    } catch (error) {
+      await this.failStructuredParse(projectId, attempt, error, postgres);
+      throw error;
+    } finally {
+      if (!postgres) this.activeStructuredParseAttempts.delete(attempt.attemptId);
+    }
+  }
+
+  private readStructuredState(projectId: string, chapterNo: number): StructuredParseState {
+    const knowledge = this.knowledgeStore.get(projectId)!;
+    return structuredParseState(
+      knowledge.chapters.find((chapter) => chapter.chapterNo === chapterNo),
+      knowledge.workbenchStructuredByChapter?.[chapterNo]
+    );
+  }
+
+  private async runStructuredPgWrite<T>(
+    projectId: string,
+    chapterNo: number,
+    userId: string | undefined,
+    operation: (tx: Prisma.TransactionClient, state: StructuredParseState) => Promise<T>,
+    publish?: (result: T) => void
+  ): Promise<T> {
+    let result!: T;
+    try {
+      await this.pgSyncQueue.enqueue(async () => {
+        if (userId) this.checkAccess(projectId, userId, ['owner', 'editor']);
+        result = await this.prisma.$transaction(async (tx) => {
+          const project = await lockProjectDerivedState(tx, projectId);
+          if (!project) throw new NotFoundException('未找到项目');
+          const saved = await readLockedDerivedChapter(tx, projectId, chapterNo);
+          const chapter = saved
+            ? {
+                ...saved,
+                chapterId: saved.id,
+                structuredInfo: structuredData(saved.structuredInfo),
+              }
+            : undefined;
+          const drafts = parseWorkbenchStructuredFromPg(project.workbenchStructuredJson);
+          return operation(tx, structuredParseState(chapter, drafts?.[String(chapterNo)]));
+        });
+        publish?.(result);
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 结构化解析未提交', error);
+      throw new InternalServerErrorException('结构化解析未提交，请稍后重试');
+    }
+    return result;
+  }
+
+  private isCurrentStructuredJsonAttempt(
+    projectId: string,
+    attempt: StructuredParseAttempt
+  ): boolean {
+    return Boolean(
+      this.structuredParseTasksStore
+        .get(projectId)
+        ?.some((row) => row.attemptId === attempt.attemptId && row.status === 'processing')
+    );
+  }
+
+  private writeStructuredJson(
+    projectId: string,
+    attempt: StructuredParseAttempt,
+    result?: { structuredInfo: ChapterStructuredInfoPersisted; consumeDraft: boolean }
+  ): void {
+    const tasks = this.structuredParseTasksStore.get(projectId) ?? [];
+    const next = [
+      ...tasks.filter(
+        (row) => row.chapterNo !== attempt.chapterNo || row.target !== attempt.target
+      ),
+      attempt,
+    ];
+    const payload = this.buildPersistedPayload();
+    (payload.structuredParseTasks ??= {})[projectId] = next;
+    if (result) {
+      const knowledge = payload.knowledge[projectId]!;
+      const chapter = knowledge.chapters.find((item) => item.chapterNo === attempt.chapterNo);
+      const drafts = (knowledge.workbenchStructuredByChapter ??= {});
+      if (attempt.target === 'chapter') {
+        chapter!.structuredInfo = result.structuredInfo;
+        if (result.consumeDraft) delete drafts[attempt.chapterNo];
+      } else {
+        if (chapter && isLegacyWorkbenchChapter(chapter)) {
+          knowledge.chapters = knowledge.chapters.filter((item) => item !== chapter);
+        }
+        drafts[attempt.chapterNo] = result.structuredInfo;
+      }
+    }
+    try {
+      this.writeJsonMirror(payload);
+    } catch (error) {
+      console.error('[persistence] 结构化解析未提交', error);
+      throw new InternalServerErrorException('结构化解析未提交，请稍后重试');
+    }
+    this.structuredParseTasksStore.set(projectId, next);
+  }
+
+  private async writeStructuredPgResult(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    attempt: StructuredParseAttempt,
+    result: { structuredInfo: ChapterStructuredInfoPersisted; consumeDraft: boolean }
+  ): Promise<void> {
+    const key = String(attempt.chapterNo);
+    if (attempt.target === 'chapter') {
+      await tx.chapter.update({
+        where: { projectId_chapterNo: { projectId, chapterNo: attempt.chapterNo } },
+        data: { structuredInfo: result.structuredInfo as unknown as Prisma.InputJsonValue },
+      });
+      if (result.consumeDraft) {
+        await tx.$executeRaw`
+          UPDATE projects SET workbench_structured_json = workbench_structured_json - ${key}::text
+          WHERE id = ${projectId}
+        `;
+      }
+    } else {
+      await tx.$executeRaw`
+        UPDATE projects SET workbench_structured_json = jsonb_set(
+          CASE WHEN jsonb_typeof(workbench_structured_json) = 'object'
+            THEN workbench_structured_json ELSE '{}'::jsonb END,
+          ARRAY[${key}::text], ${JSON.stringify(result.structuredInfo)}::jsonb, true
+        )
+        WHERE id = ${projectId}
+      `;
+    }
+  }
+
+  private publishStructuredResult(
+    projectId: string,
+    attempt: StructuredParseAttempt,
+    result: {
+      chapter: { content: string; chapterId?: string };
+      structuredInfo: ChapterStructuredInfoPersisted;
+      consumeDraft: boolean;
+    },
+    previousDraft?: ChapterStructuredInfoPersisted
+  ): void {
+    const knowledge = this.knowledgeStore.get(projectId);
+    if (!knowledge) return;
+    const drafts = this.ensureWorkbenchStructuredDrafts(knowledge);
+    const chapter = knowledge.chapters.find((item) => item.chapterNo === attempt.chapterNo);
+    if (attempt.target === 'chapter') {
+      if (
+        chapter?.content === result.chapter.content &&
+        (!result.chapter.chapterId ||
+          identifyChapter(projectId, chapter) === result.chapter.chapterId)
+      )
+        chapter.structuredInfo = result.structuredInfo;
+      if (result.consumeDraft && isDeepStrictEqual(drafts[attempt.chapterNo], previousDraft)) {
+        delete drafts[attempt.chapterNo];
+      }
+    } else {
+      if (chapter) {
+        if (!isLegacyWorkbenchChapter(chapter)) return;
+        knowledge.chapters = knowledge.chapters.filter((item) => item !== chapter);
+      }
+      drafts[attempt.chapterNo] = result.structuredInfo;
+    }
+  }
+
+  private async failStructuredParse(
+    projectId: string,
+    attempt: StructuredParseAttempt,
+    error: unknown,
+    postgres: boolean
+  ): Promise<void> {
+    const failed: StructuredParseAttempt = {
+      ...attempt,
+      status: 'failed',
+      updatedAt: new Date().toISOString(),
+      errorMessage:
+        error instanceof ConflictException
+          ? '解析期间章节或工作台资料已更新，请重试'
+          : error instanceof BadGatewayException
+            ? '结构化信息解析失败，请重试'
+            : '结构化解析未提交，请重试',
+    };
+    try {
+      if (postgres) await finishStructuredParseAttempt(this.prisma, projectId, failed);
+      else if (
+        this.knowledgeStore.has(projectId) &&
+        this.isCurrentStructuredJsonAttempt(projectId, attempt)
+      ) {
+        this.writeStructuredJson(projectId, failed);
+      }
+    } catch (failure) {
+      console.error('[persistence] 结构化解析失败状态未提交', failure);
+    }
+  }
+
+  private async extractStructuredParseResult(
+    projectId: string,
+    mode: StructuredParseInput['mode'],
+    sourceText: string
+  ): Promise<ChapterStructuredInfoPersisted> {
+    const knowledgeDocs = this.documentsService.findAll(projectId);
+    let data;
+    try {
+      ({ data } = await axios.post(
+        this.getRagOrchestratorUrl() + '/api/parse/structured-info',
         {
-          mode: body.mode,
+          mode,
           ...this.afterSaveUsage('structured-info'),
           sourceText: sourceText.slice(0, 50000),
         },
         { timeout: 120000 }
-      );
-
-      let matchingText =
-        typeof data?.matchingText === 'string' ? data.matchingText.trim().slice(0, 2000) : '';
-      const rawKeywords: unknown[] = Array.isArray(data?.keywords) ? data.keywords : [];
-      const aiKeywords = rawKeywords
-        .map((item) => (typeof item === 'string' ? item.trim() : ''))
-        .filter((s): s is string => Boolean(s))
-        .slice(0, 40);
-
-      let keywords = [...new Set(aiKeywords)];
-      let personaKeywordSupplements: string[] | undefined;
-
-      if (isPersonaKeywordSupplementEnabled()) {
-        const personaCards = knowledgeDocs
-          .filter((doc) => doc.docType === 'persona_card')
-          .map((doc) => ({ id: doc.id, title: doc.title, docType: doc.docType }));
-        const supplement = supplementPersonaKeywordsFromSource(
-          sourceText,
-          personaCards,
-          aiKeywords
-        );
-        keywords = supplement.mergedKeywords;
-        if (supplement.supplementedKeywords.length > 0) {
-          personaKeywordSupplements = supplement.supplementedKeywords;
-        }
-      }
-
-      if (!matchingText.trim() && keywords.length > 0) {
-        matchingText = keywords.join(' ').slice(0, 2000);
-      }
-      if (!matchingText.trim() && sourceText.trim()) {
-        matchingText = sourceText.replace(/\s+/g, ' ').trim().slice(0, 400);
-      }
-
-      const narrativeSummary =
-        typeof data?.narrativeSummary === 'string' ? data.narrativeSummary.trim() : undefined;
-
-      const structuredInfo: ChapterStructuredInfoPersisted = {
-        matchingText,
-        keywords,
-        ...(personaKeywordSupplements?.length ? { personaKeywordSupplements } : {}),
-        narrativeSummary: narrativeSummary || undefined,
-        parseSource: body.mode,
-        parsedAt: new Date().toISOString(),
-      };
-
-      const now = new Date();
-      if (chapter) {
-        if (
-          body.mode === 'chapter' &&
-          (knowledge.chapters.find((item) => item.chapterNo === chapterNo) !== chapter ||
-            chapter.content !== sourceText)
-        ) {
-          throw chapterEditConflict(chapterNo);
-        }
-        chapter.structuredInfo = structuredInfo;
-        // 结构化解析不改正文：仅在可确认摘要基于当前正文时补齐依据版本。
-        if (
-          !chapter.summaryContentVersion &&
-          chapter.contentHash &&
-          this.canConfirmLegacySummary(chapter)
-        ) {
-          chapter.summaryContentVersion = chapter.contentHash;
-        }
-        chapter.updatedAt = now;
-        delete workbenchDrafts[chapterNo];
-        this.persistState();
-        return { chapter, structuredInfo: chapter.structuredInfo };
-      }
-
-      workbenchDrafts[chapterNo] = structuredInfo;
-      this.persistState();
-      return {
-        chapter: {
-          chapterNo,
-          title: `第${chapterNo}章`,
-          content: '',
-          summary: '',
-          updatedAt: now.toISOString(),
-        },
-        structuredInfo,
-      };
+      ));
     } catch (error) {
-      if (error instanceof ConflictException) throw error;
       const message = await resolveUpstreamFailureMessage(error, '结构化信息解析失败');
       throw new BadGatewayException(message);
     }
+
+    let matchingText =
+      typeof data?.matchingText === 'string' ? data.matchingText.trim().slice(0, 2000) : '';
+    const rawKeywords: unknown[] = Array.isArray(data?.keywords) ? data.keywords : [];
+    const aiKeywords = rawKeywords
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((item) => Boolean(item))
+      .slice(0, 40);
+
+    let keywords = [...new Set(aiKeywords)];
+    let supplements: string[] | undefined;
+    if (isPersonaKeywordSupplementEnabled()) {
+      const personaCards = knowledgeDocs
+        .filter((doc) => doc.docType === 'persona_card')
+        .map((doc) => ({ id: doc.id, title: doc.title, docType: doc.docType }));
+      const supplement = supplementPersonaKeywordsFromSource(sourceText, personaCards, aiKeywords);
+      keywords = supplement.mergedKeywords;
+      supplements = supplement.supplementedKeywords;
+    }
+    if (!matchingText && keywords.length > 0) matchingText = keywords.join(' ').slice(0, 2000);
+    if (!matchingText) matchingText = sourceText.replace(/\s+/g, ' ').trim().slice(0, 400);
+
+    return {
+      matchingText,
+      keywords,
+      ...(supplements?.length ? { personaKeywordSupplements: supplements } : {}),
+      narrativeSummary:
+        typeof data?.narrativeSummary === 'string'
+          ? data.narrativeSummary.trim() || undefined
+          : undefined,
+      parseSource: mode,
+      parsedAt: new Date().toISOString(),
+    };
   }
 
   async createSingleChapterSummaryJob(
@@ -3892,13 +5473,8 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
-    const normalizedChapterNo = Number(chapterNo);
-    if (!Number.isFinite(normalizedChapterNo) || normalizedChapterNo <= 0) {
-      throw new BadRequestException('chapterNo 必须为正整数');
-    }
-
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const normalizedChapterNo = this.requireDirectoryChapterNo(chapterNo);
+    const chapter = await this.readCommittedChapterByNumber(projectId, normalizedChapterNo);
     if (!chapter) {
       throw new NotFoundException(`未找到章节: ${normalizedChapterNo}`);
     }
@@ -3907,7 +5483,7 @@ export class ProjectsService implements OnModuleInit {
       throw new BadRequestException('章节正文为空，无法生成摘要');
     }
 
-    const job = this.createSummaryJobRecord(
+    const job = await this.createSummaryJobRecord(
       projectId,
       'single',
       [normalizedChapterNo],
@@ -3927,7 +5503,9 @@ export class ProjectsService implements OnModuleInit {
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
-    const knowledge = this.knowledgeStore.get(projectId)!;
+    const knowledge = usePostgresPersistence()
+      ? await this.readChapterKnowledgeFromPostgres(projectId)
+      : this.knowledgeStore.get(projectId)!;
     const requestedChapterNos = Array.isArray(payload.chapterNos)
       ? payload.chapterNos
           .map((item) => Number(item))
@@ -3946,7 +5524,7 @@ export class ProjectsService implements OnModuleInit {
       throw new NotFoundException('未找到可生成摘要的章节');
     }
 
-    const job = this.createSummaryJobRecord(
+    const job = await this.createSummaryJobRecord(
       projectId,
       'batch',
       chapters.map((chapter) => chapter.chapterNo),
@@ -3955,17 +5533,39 @@ export class ProjectsService implements OnModuleInit {
     return this.runSummaryJob(projectId, job, chapters);
   }
 
-  getSummaryJob(projectId: string, jobId: string, userId?: string) {
+  async getSummaryJob(projectId: string, jobId: string, userId?: string) {
     if (userId) {
       this.checkAccess(projectId, userId);
     }
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
 
-    const jobs = this.summarizeJobsStore.get(projectId)!;
-    const job = jobs.find((item) => item.id === jobId);
+    const job = usePostgresPersistence()
+      ? await this.readSummaryJobFromPostgres(projectId, jobId)
+      : this.summarizeJobsStore.get(projectId)!.find((item) => item.id === jobId);
     if (!job) {
       throw new NotFoundException(`未找到摘要任务: ${jobId}`);
+    }
+    return job;
+  }
+
+  private async readSummaryJobFromPostgres(projectId: string, jobId?: string) {
+    const row = await this.prisma.summaryJob.findFirst({
+      where: { projectId, ...(jobId === undefined ? {} : { id: jobId }) },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!row) return null;
+    const job = restoreSummaryJob(readSummaryJobRow(row));
+    if (job.status === 'processing') {
+      const [expired] = await failExpiredSummaryJobs(this.prisma, SUMMARY_INTERRUPTED_MESSAGE, {
+        projectId,
+        jobId: job.id,
+      });
+      if (expired) {
+        job.status = 'failed';
+        job.errorMessage = SUMMARY_INTERRUPTED_MESSAGE;
+        job.completedAt = expired.completedAt;
+      }
     }
     return job;
   }
@@ -4022,42 +5622,34 @@ export class ProjectsService implements OnModuleInit {
     let skipped = 0;
 
     for (let i = 0; i < pool.length; i++) {
-      const chapter = pool[i]!;
-      if (source === 'existing') {
-        const summary = chapter.summary?.trim();
-        if (!summary) {
+      const chapterNo = pool[i]!.chapterNo;
+      try {
+        const chapter = await this.commitSummaryChange(projectId, chapterNo, (current) => {
+          if (!current) return { result: null };
+          if (source === 'existing')
+            return { result: current.summary.trim() ? { ...current } : null };
+          if (!current.content.trim()) return { result: null };
+          const fields = resolveChapterSummaryOnContentWrite({
+            content: current.content,
+            existing: current,
+            now,
+          });
+          if (fields.summarySource !== 'fallback') return { result: { ...current } };
+          const patch: ChapterSummaryPatch = {
+            ...fields,
+            summaryUpdatedAt: this.nextSummaryUpdatedAt(current),
+            summaryContentVersion: current.contentHash ?? hashChapterContent(current.content),
+            summaryInputFingerprint: undefined,
+            summaryIndexPending: true,
+            summaryIdentityPending: false,
+          };
+          return { result: { ...current, ...patch }, chapter: patch };
+        });
+        if (!chapter || !(await this.finishSummaryIndex(projectId, chapter, i > 0))) {
           skipped += 1;
-          chapters.push({ chapterNo: chapter.chapterNo, status: 'skipped' });
+          chapters.push({ chapterNo, status: 'skipped' });
           continue;
         }
-      } else if (!chapter.content.trim()) {
-        skipped += 1;
-        chapters.push({ chapterNo: chapter.chapterNo, status: 'skipped' });
-        continue;
-      }
-
-      if (source === 'content_fallback') {
-        const summaryFields = resolveChapterSummaryOnContentWrite({
-          content: chapter.content,
-          existing: chapter,
-          now,
-        });
-        chapter.summary = summaryFields.summary;
-        chapter.summarySource = summaryFields.summarySource;
-        chapter.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
-        if (summaryFields.summarySource === 'fallback') {
-          // 无 contentHash 的旧章按当前正文补算哈希，避免随后的 updatedAt 变更造成自我失效。
-          const contentVersion = chapter.contentHash ?? hashChapterContent(chapter.content);
-          chapter.contentHash = contentVersion;
-          chapter.summaryContentVersion = contentVersion;
-        }
-        chapter.updatedAt = now;
-      }
-
-      try {
-        await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, {
-          throttleBefore: i > 0,
-        });
         indexed += 1;
         chapters.push({
           chapterNo: chapter.chapterNo,
@@ -4068,7 +5660,7 @@ export class ProjectsService implements OnModuleInit {
       } catch (error) {
         failed += 1;
         chapters.push({
-          chapterNo: chapter.chapterNo,
+          chapterNo,
           status: 'failed',
           error: error instanceof Error ? error.message : '向量索引失败',
         });
@@ -4076,9 +5668,10 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (indexed > 0 || source === 'content_fallback') {
-      knowledge.indexVersion += 1;
-      knowledge.lastIndexedAt = now;
-      this.persistState();
+      await this.commitSummaryChange(projectId, undefined, () => ({
+        result: undefined,
+        indexedAt: now,
+      }));
     }
 
     return {
@@ -4091,7 +5684,13 @@ export class ProjectsService implements OnModuleInit {
     };
   }
 
-  async generateChapterRelationEvents(projectId: string, chapterNo: number, userId?: string) {
+  async generateChapterRelationEvents(
+    projectId: string,
+    chapterNo: number,
+    userId?: string,
+    expectedContentHash?: string,
+    expectedChapterId?: string
+  ) {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
     }
@@ -4104,16 +5703,42 @@ export class ProjectsService implements OnModuleInit {
     }
 
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const chapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const chapter = expectedChapterId
+      ? await this.readChapterById(projectId, expectedChapterId)
+      : knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    if (expectedChapterId && chapter?.chapterNo !== normalizedChapterNo) {
+      throw chapterEditConflict(normalizedChapterNo);
+    }
     if (!chapter) {
       throw new NotFoundException(`未找到章节: ${normalizedChapterNo}`);
     }
 
-    if (!chapter.content.trim()) {
+    const sourceContent = chapter.content;
+    const contentHash = hashChapterContent(sourceContent);
+    if (expectedContentHash !== undefined && contentHash !== expectedContentHash) {
+      throw chapterEditConflict(normalizedChapterNo);
+    }
+    if (!sourceContent.trim()) {
       throw new BadRequestException('章节正文为空，无法生成关系事件');
     }
 
-    const sourceContent = chapter.content;
+    const activeChapterEvents = (events: RelationEventRecord[]) =>
+      new Map(
+        events
+          .filter((event) => event.chapterNo === normalizedChapterNo && !event.deletedAt)
+          .map((event) => [
+            event.id,
+            {
+              protagonist: event.protagonist,
+              counterparty: event.counterparty,
+              actors: [...event.actors],
+              summary: event.summary,
+              evidenceSnippet: event.evidenceSnippet ?? null,
+              updatedAt: event.updatedAt.getTime(),
+            },
+          ])
+      );
+    const before = activeChapterEvents(this.relationEventsStore.get(projectId)!);
     const protagonist = this.resolveActivePersona(projectId)?.name || '主角';
     const personas = this.personasStore.get(projectId)!;
     const personaNames = personas.map((item) => item.name).filter(Boolean);
@@ -4125,7 +5750,7 @@ export class ProjectsService implements OnModuleInit {
         {
           chapterNo: chapter.chapterNo,
           title: chapter.title,
-          content: chapter.content,
+          content: sourceContent,
           protagonist,
           personaNames,
           ...this.afterSaveUsage('relation-events'),
@@ -4142,13 +5767,44 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (
-      knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo) !== chapter ||
-      chapter.content !== sourceContent
+      !expectedChapterId &&
+      (knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo) !== chapter ||
+        chapter.content !== sourceContent)
     ) {
       throw chapterEditConflict(normalizedChapterNo);
     }
-    const projectEvents = this.relationEventsStore.get(projectId)!;
-    const projectPersonas = this.personasStore.get(projectId)!;
+    const committed = await this.commitProjectGraph(
+      projectId,
+      ({ relationEvents, personas }) => {
+        if (!isDeepStrictEqual(activeChapterEvents(relationEvents), before)) {
+          throw new ConflictException('本章关系事件已被其他操作更新，请重新抽取');
+        }
+        return this.mergeChapterRelationEvents(
+          projectId,
+          normalizedChapterNo,
+          protagonist,
+          extracted,
+          relationEvents,
+          personas
+        );
+      },
+      {
+        chapterBasis: { chapterNo: normalizedChapterNo, contentHash, chapterId: chapter.chapterId },
+        userId,
+      }
+    );
+    if (!committed) throw chapterEditConflict(normalizedChapterNo);
+    return committed;
+  }
+
+  private mergeChapterRelationEvents(
+    projectId: string,
+    normalizedChapterNo: number,
+    protagonist: string,
+    extracted: ReturnType<typeof parseExtractedRelationEventCandidates>,
+    projectEvents: RelationEventRecord[],
+    projectPersonas: PersonaRecord[]
+  ) {
     const removedIds = softDeleteChapterRelationEvents(projectEvents, normalizedChapterNo);
     for (const eventId of removedIds) {
       unlinkRelationEventFromPersonas(eventId, projectPersonas);
@@ -4213,10 +5869,6 @@ export class ProjectsService implements OnModuleInit {
       createdEvents.push(event);
     }
 
-    if (createdEvents.length > 0 || removedCount > 0) {
-      this.persistState();
-    }
-
     return {
       chapterNo: normalizedChapterNo,
       removedCount,
@@ -4241,9 +5893,26 @@ export class ProjectsService implements OnModuleInit {
     }
     this.getProjectOrThrow(projectId);
     this.ensureProjectState(projectId);
+    return this.filterRelationEvents(this.relationEventsStore.get(projectId)!, filters);
+  }
 
-    const events = this.relationEventsStore
-      .get(projectId)!
+  async getCommittedRelationEvents(
+    projectId: string,
+    filters: NonNullable<Parameters<ProjectsService['getRelationEvents']>[1]>,
+    userId: string
+  ) {
+    if (!usePostgresPersistence()) return this.getRelationEvents(projectId, filters, userId);
+    this.checkAccess(projectId, userId);
+    this.getProjectOrThrow(projectId);
+    const { relationEvents } = await loadProjectGraphFromPostgres(this.prisma, projectId);
+    return this.filterRelationEvents(relationEvents, filters);
+  }
+
+  private filterRelationEvents(
+    events: RelationEventRecord[],
+    filters: NonNullable<Parameters<ProjectsService['getRelationEvents']>[1]>
+  ) {
+    return events
       .filter((event) => !event.deletedAt)
       .filter((event) =>
         matchesRelationEventFilters(
@@ -4266,8 +5935,6 @@ export class ProjectsService implements OnModuleInit {
         }
         return right.updatedAt.getTime() - left.updatedAt.getTime();
       });
-
-    return events;
   }
 
   createRelationEvent(
@@ -4282,29 +5949,32 @@ export class ProjectsService implements OnModuleInit {
     },
     userId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const normalized = this.normalizeRelationEventInput(projectId, payload);
-    const now = new Date();
-    const event: RelationEventRecord = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    return this.commitProjectGraph(
       projectId,
-      ...normalized,
-      protagonistPersonaId: null,
-      counterpartyPersonaId: null,
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-    };
+      ({ personas, relationEvents }) => {
+        const activePersonaId = this.settingsStore.get(projectId)?.activePersonaId;
+        const protagonist =
+          personas.find(({ id }) => id === activePersonaId)?.name ??
+          personas.find(({ status }) => status === 'published')?.name;
+        const normalized = this.normalizeRelationEventInput(projectId, payload, protagonist);
+        const now = new Date();
+        const event: RelationEventRecord = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          projectId,
+          ...normalized,
+          protagonistPersonaId: null,
+          counterpartyPersonaId: null,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+        };
 
-    this.relationEventsStore.get(projectId)!.push(event);
-    linkRelationEventToPersonas(event, this.personasStore.get(projectId)!);
-    this.persistState();
-    return event;
+        relationEvents.push(event);
+        linkRelationEventToPersonas(event, personas);
+        return event;
+      },
+      { userId }
+    );
   }
 
   updateRelationEvent(
@@ -4320,44 +5990,40 @@ export class ProjectsService implements OnModuleInit {
     },
     userId?: string
   ) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
+    return this.commitProjectGraph(
+      projectId,
+      ({ personas, relationEvents }) => {
+        const event = relationEvents.find((item) => item.id === eventId && !item.deletedAt);
+        if (!event) {
+          throw new NotFoundException(`未找到关系事件: ${eventId}`);
+        }
 
-    const events = this.relationEventsStore.get(projectId)!;
-    const event = events.find((item) => item.id === eventId && !item.deletedAt);
-    if (!event) {
-      throw new NotFoundException(`未找到关系事件: ${eventId}`);
-    }
-
-    unlinkRelationEventFromPersonas(eventId, this.personasStore.get(projectId)!);
-    const normalized = this.normalizeRelationEventInput(projectId, payload, event.protagonist);
-    Object.assign(event, normalized, { updatedAt: new Date() });
-    linkRelationEventToPersonas(event, this.personasStore.get(projectId)!);
-    this.persistState();
-    return event;
+        const normalized = this.normalizeRelationEventInput(projectId, payload, event.protagonist);
+        unlinkRelationEventFromPersonas(eventId, personas);
+        Object.assign(event, normalized, { updatedAt: new Date() });
+        linkRelationEventToPersonas(event, personas);
+        return event;
+      },
+      { userId }
+    );
   }
 
   deleteRelationEvent(projectId: string, eventId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
+    return this.commitProjectGraph(
+      projectId,
+      ({ personas, relationEvents }) => {
+        const event = relationEvents.find((item) => item.id === eventId && !item.deletedAt);
+        if (!event) {
+          throw new NotFoundException(`未找到关系事件: ${eventId}`);
+        }
 
-    const events = this.relationEventsStore.get(projectId)!;
-    const event = events.find((item) => item.id === eventId && !item.deletedAt);
-    if (!event) {
-      throw new NotFoundException(`未找到关系事件: ${eventId}`);
-    }
-
-    event.deletedAt = new Date();
-    event.updatedAt = new Date();
-    unlinkRelationEventFromPersonas(eventId, this.personasStore.get(projectId)!);
-    this.persistState();
-    return { id: event.id };
+        event.deletedAt = new Date();
+        event.updatedAt = event.deletedAt;
+        unlinkRelationEventFromPersonas(eventId, personas);
+        return { id: event.id };
+      },
+      { userId }
+    );
   }
 
   listWritingStyleSamples(projectId: string, userId?: string): WritingStyleSample[] {
@@ -4379,38 +6045,31 @@ export class ProjectsService implements OnModuleInit {
       label?: string;
     },
     userId?: string
-  ): WritingStyleSample {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const validated = validateWritingStyleSampleInput(payload);
-    if (!validated.ok) {
-      throw new BadRequestException(validated.message);
-    }
-
-    if (validated.data.sourceChapterNo !== undefined) {
-      const chapter = this.getChapterRecordForPipeline(projectId, validated.data.sourceChapterNo);
-      if (!chapter) {
-        throw new BadRequestException(`未找到来源章节: ${validated.data.sourceChapterNo}`);
+  ): Promise<WritingStyleSample> {
+    return this.commitProjectSettings(projectId, userId, (settings) => {
+      const validated = validateWritingStyleSampleInput(payload);
+      if (!validated.ok) {
+        throw new BadRequestException(validated.message);
       }
-    }
 
-    const settings = this.settingsStore.get(projectId)!;
-    const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
-    if (samples.length >= WRITING_STYLE_SAMPLES_MAX_PER_PROJECT) {
-      throw new BadRequestException(
-        `文风样本库已满（最多 ${WRITING_STYLE_SAMPLES_MAX_PER_PROJECT} 条）`
-      );
-    }
+      if (validated.data.sourceChapterNo !== undefined) {
+        const chapter = this.getChapterRecordForPipeline(projectId, validated.data.sourceChapterNo);
+        if (!chapter) {
+          throw new BadRequestException(`未找到来源章节: ${validated.data.sourceChapterNo}`);
+        }
+      }
 
-    const sample = createWritingStyleSampleRecord(validated.data);
-    settings.writingStyleSamples = [...samples, sample];
-    settings.updatedAt = new Date();
-    this.persistState();
-    return { ...sample };
+      const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
+      if (samples.length >= WRITING_STYLE_SAMPLES_MAX_PER_PROJECT) {
+        throw new BadRequestException(
+          `文风样本库已满（最多 ${WRITING_STYLE_SAMPLES_MAX_PER_PROJECT} 条）`
+        );
+      }
+
+      const sample = createWritingStyleSampleRecord(validated.data);
+      settings.writingStyleSamples = [...samples, sample];
+      return { ...sample };
+    });
   }
 
   updateWritingStyleSample(
@@ -4423,68 +6082,54 @@ export class ProjectsService implements OnModuleInit {
       label?: string;
     },
     userId?: string
-  ): WritingStyleSample {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const settings = this.settingsStore.get(projectId)!;
-    const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
-    const index = samples.findIndex((item) => item.id === sampleId);
-    if (index < 0) {
-      throw new NotFoundException(`未找到文风样本: ${sampleId}`);
-    }
-
-    const current = samples[index]!;
-    const validated = validateWritingStyleSampleInput({
-      text: payload.text ?? current.text,
-      sceneType: payload.sceneType ?? current.sceneType,
-      sourceChapterNo:
-        payload.sourceChapterNo !== undefined ? payload.sourceChapterNo : current.sourceChapterNo,
-      label: payload.label !== undefined ? payload.label : current.label,
-    });
-    if (!validated.ok) {
-      throw new BadRequestException(validated.message);
-    }
-
-    if (validated.data.sourceChapterNo !== undefined) {
-      const chapter = this.getChapterRecordForPipeline(projectId, validated.data.sourceChapterNo);
-      if (!chapter) {
-        throw new BadRequestException(`未找到来源章节: ${validated.data.sourceChapterNo}`);
+  ): Promise<WritingStyleSample> {
+    return this.commitProjectSettings(projectId, userId, (settings) => {
+      const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
+      const index = samples.findIndex((item) => item.id === sampleId);
+      if (index < 0) {
+        throw new NotFoundException(`未找到文风样本: ${sampleId}`);
       }
-    }
 
-    const next: WritingStyleSample = {
-      ...current,
-      ...validated.data,
-      updatedAt: new Date().toISOString(),
-    };
-    samples[index] = next;
-    settings.writingStyleSamples = samples;
-    settings.updatedAt = new Date();
-    this.persistState();
-    return { ...next };
+      const current = samples[index]!;
+      const validated = validateWritingStyleSampleInput({
+        text: payload.text ?? current.text,
+        sceneType: payload.sceneType ?? current.sceneType,
+        sourceChapterNo:
+          payload.sourceChapterNo !== undefined ? payload.sourceChapterNo : current.sourceChapterNo,
+        label: payload.label !== undefined ? payload.label : current.label,
+      });
+      if (!validated.ok) {
+        throw new BadRequestException(validated.message);
+      }
+
+      if (validated.data.sourceChapterNo !== undefined) {
+        const chapter = this.getChapterRecordForPipeline(projectId, validated.data.sourceChapterNo);
+        if (!chapter) {
+          throw new BadRequestException(`未找到来源章节: ${validated.data.sourceChapterNo}`);
+        }
+      }
+
+      const next: WritingStyleSample = {
+        ...current,
+        ...validated.data,
+        updatedAt: settings.updatedAt.toISOString(),
+      };
+      samples[index] = next;
+      settings.writingStyleSamples = samples;
+      return { ...next };
+    });
   }
 
   deleteWritingStyleSample(projectId: string, sampleId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const settings = this.settingsStore.get(projectId)!;
-    const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
-    const next = samples.filter((item) => item.id !== sampleId);
-    if (next.length === samples.length) {
-      throw new NotFoundException(`未找到文风样本: ${sampleId}`);
-    }
-    settings.writingStyleSamples = next;
-    settings.updatedAt = new Date();
-    this.persistState();
-    return { id: sampleId };
+    return this.commitProjectSettings(projectId, userId, (settings) => {
+      const samples = sanitizeWritingStyleSamples(settings.writingStyleSamples);
+      const next = samples.filter((item) => item.id !== sampleId);
+      if (next.length === samples.length) {
+        throw new NotFoundException(`未找到文风样本: ${sampleId}`);
+      }
+      settings.writingStyleSamples = next;
+      return { id: sampleId };
+    });
   }
 
   getWritingStyleGuide(projectId: string, userId?: string): ProjectWritingStyleGuide {
@@ -4501,66 +6146,59 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     payload: unknown,
     userId?: string
-  ): ProjectWritingStyleGuide {
-    if (userId) {
-      this.checkAccess(projectId, userId, ['owner', 'editor']);
-    }
-    this.getProjectOrThrow(projectId);
-    this.ensureProjectState(projectId);
-
-    const validated = validateWritingStyleGuideInput(payload);
-    if (!validated.ok) {
-      throw new BadRequestException({ code: 1346, msg: validated.message });
-    }
-
-    const settings = this.settingsStore.get(projectId)!;
-    const current = sanitizeWritingStyleGuide(
-      settings.writingStyleGuide ?? emptyWritingStyleGuide()
-    );
-    if (validated.baseVersion !== current.version) {
-      throw new ConflictException({
-        code: 1348,
-        msg: '文风指南已在其他操作中更新，请刷新后重新核对',
-      });
-    }
-
-    this.assertGuideEvidenceMatchesChapters(projectId, validated.entries, current.entries);
-
-    const now = new Date().toISOString();
-    const existingById = new Map(current.entries.map((entry) => [entry.id, entry]));
-    const entries = validated.entries.map((entry) => {
-      const existing = existingById.get(entry.id);
-      if (!existing) {
-        return entry;
+  ): Promise<ProjectWritingStyleGuide> {
+    return this.commitProjectSettings(projectId, userId, (settings) => {
+      const validated = validateWritingStyleGuideInput(payload);
+      if (!validated.ok) {
+        throw new BadRequestException({ code: 1346, msg: validated.message });
       }
-      const unchanged =
-        existing.text === entry.text &&
-        existing.scope === entry.scope &&
-        existing.sceneType === entry.sceneType &&
-        existing.pov === entry.pov &&
-        existing.characterId === entry.characterId &&
-        existing.characterName === entry.characterName &&
-        existing.exception === entry.exception &&
-        existing.source === entry.source &&
-        JSON.stringify(existing.evidence ?? null) === JSON.stringify(entry.evidence ?? null) &&
-        JSON.stringify(existing.additionalEvidence ?? []) ===
-          JSON.stringify(entry.additionalEvidence ?? []);
-      return {
-        ...entry,
-        createdAt: existing.createdAt,
-        updatedAt: unchanged ? existing.updatedAt : now,
-      };
-    });
 
-    const next: ProjectWritingStyleGuide = {
-      version: current.version + 1,
-      entries,
-      updatedAt: now,
-    };
-    settings.writingStyleGuide = next;
-    settings.updatedAt = new Date();
-    this.persistState();
-    return sanitizeWritingStyleGuide(next);
+      const current = sanitizeWritingStyleGuide(
+        settings.writingStyleGuide ?? emptyWritingStyleGuide()
+      );
+      if (validated.baseVersion !== current.version) {
+        throw new ConflictException({
+          code: 1348,
+          msg: '文风指南已在其他操作中更新，请刷新后重新核对',
+        });
+      }
+
+      this.assertGuideEvidenceMatchesChapters(projectId, validated.entries, current.entries);
+
+      const now = settings.updatedAt.toISOString();
+      const existingById = new Map(current.entries.map((entry) => [entry.id, entry]));
+      const entries = validated.entries.map((entry) => {
+        const existing = existingById.get(entry.id);
+        if (!existing) {
+          return entry;
+        }
+        const unchanged =
+          existing.text === entry.text &&
+          existing.scope === entry.scope &&
+          existing.sceneType === entry.sceneType &&
+          existing.pov === entry.pov &&
+          existing.characterId === entry.characterId &&
+          existing.characterName === entry.characterName &&
+          existing.exception === entry.exception &&
+          existing.source === entry.source &&
+          JSON.stringify(existing.evidence ?? null) === JSON.stringify(entry.evidence ?? null) &&
+          JSON.stringify(existing.additionalEvidence ?? []) ===
+            JSON.stringify(entry.additionalEvidence ?? []);
+        return {
+          ...entry,
+          createdAt: existing.createdAt,
+          updatedAt: unchanged ? existing.updatedAt : now,
+        };
+      });
+
+      const next: ProjectWritingStyleGuide = {
+        version: current.version + 1,
+        entries,
+        updatedAt: now,
+      };
+      settings.writingStyleGuide = next;
+      return sanitizeWritingStyleGuide(next);
+    });
   }
 
   /**
@@ -4808,12 +6446,14 @@ export class ProjectsService implements OnModuleInit {
         };
       }) => void;
       onError: (message: string, recovery?: ChapterOptimizeSegmentRecovery) => void;
-    }
+    },
+    signal?: AbortSignal
   ): Promise<void> {
     if (userId) {
       this.checkAccess(projectId, userId, ['owner', 'editor']);
     }
     this.getProjectOrThrow(projectId);
+    signal?.throwIfAborted();
     this.ensureProjectState(projectId);
 
     const task = this.normalizeWriteTaskInput(payload);
@@ -4831,8 +6471,10 @@ export class ProjectsService implements OnModuleInit {
       personas,
       knowledge,
       usedRelationEvents,
-      userId
+      userId,
+      signal
     );
+    signal?.throwIfAborted();
 
     const userPrompt = buildWriteOutlineUserPrompt({
       task,
@@ -4899,7 +6541,7 @@ export class ProjectsService implements OnModuleInit {
             retrievalChapterTitle: structuredChapter?.title || `第${task.chapterNo}章`,
           },
         },
-        { responseType: 'stream' }
+        { responseType: 'stream', ...ragGatewayRequestOptions(projectId), signal }
       );
     } catch (error) {
       const message = await resolveUpstreamFailureMessage(error, '调用章节大纲生成失败');
@@ -6724,6 +8366,7 @@ export class ProjectsService implements OnModuleInit {
       expectedChapterUpdatedAt?: string;
       planId?: string;
       preserveSummary?: boolean;
+      expectedChapterId?: string;
     },
     userId?: string,
     segmentApplyHooks?: {
@@ -6739,11 +8382,19 @@ export class ProjectsService implements OnModuleInit {
 
     const normalizedChapterNo = this.normalizeChapterNo(chapterNo);
     const knowledge = this.knowledgeStore.get(projectId)!;
-    const storedChapter = knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
+    const storedChapter = payload.expectedChapterId
+      ? await this.readChapterById(projectId, payload.expectedChapterId)
+      : knowledge.chapters.find((item) => item.chapterNo === normalizedChapterNo);
     if (!storedChapter) {
       throw new NotFoundException(`未找到第${normalizedChapterNo}章`);
     }
-    const chapter = { ...storedChapter };
+    const basis = formalChapterBasis(
+      payload.expectedChapterId
+        ? { ...storedChapter, chapterId: payload.expectedChapterId }
+        : storedChapter,
+      true
+    );
+    const baseUpdatedAt = new Date(storedChapter.updatedAt);
 
     const draftText = typeof payload.draftText === 'string' ? payload.draftText.trim() : '';
     assertDraftText(draftText);
@@ -6769,7 +8420,7 @@ export class ProjectsService implements OnModuleInit {
 
     const expected = parseExpectedUpdatedAt(payload.expectedChapterUpdatedAt);
     try {
-      ensureChapterVersionMatches(normalizedChapterNo, expected, chapter.updatedAt);
+      ensureChapterVersionMatches(normalizedChapterNo, expected, baseUpdatedAt);
     } catch (error) {
       if (error instanceof ChapterVersionConflictError) {
         throw new BadRequestException({
@@ -6783,72 +8434,66 @@ export class ProjectsService implements OnModuleInit {
       throw error;
     }
 
-    const now = new Date();
-    const summaryFields = resolveChapterSummaryOnOptimizeApply({
-      preserveSummary: payload.preserveSummary,
-      content: safeDraftText,
-      existing: chapter,
-      now,
-    });
-
-    const previousHash = chapter.contentHash ?? hashChapterContent(chapter.content);
     const nextHash = hashChapterContent(safeDraftText);
-    const includePersonas =
-      previousHash !== nextHash &&
-      this.bindLegacyPersonaSnapshots(projectId, normalizedChapterNo, previousHash);
-    Object.assign(
-      chapter,
-      captureChapterHistory(
-        chapter,
-        { title: chapter.title, content: safeDraftText },
-        'optimization',
-        now
-      )
+    let reindexSummaryVector = false;
+    const chapter = await this.commitFormalChapter(
+      projectId,
+      normalizedChapterNo,
+      basis,
+      (current, _knowledge, now) => {
+        if (!current) throw new ChapterEditConflictError('Saved chapter no longer exists');
+        const summary = resolveChapterSummaryOnOptimizeApply({
+          preserveSummary: payload.preserveSummary,
+          content: safeDraftText,
+          existing: current,
+          now,
+        });
+        reindexSummaryVector = summary.reindexSummaryVector;
+        const previousHash = current.contentHash ?? hashChapterContent(current.content);
+        return {
+          chapter: {
+            ...current,
+            ...captureChapterHistory(
+              current,
+              { title: current.title, content: safeDraftText },
+              'optimization',
+              now
+            ),
+            content: safeDraftText,
+            contentHash: nextHash,
+            summary: summary.summary,
+            summarySource: summary.summarySource,
+            summaryUpdatedAt: summary.summaryUpdatedAt,
+            ...(reindexSummaryVector ? { summaryContentVersion: nextHash } : {}),
+            updatedAt: now,
+          },
+          legacyPersonaBasis: previousHash !== nextHash ? previousHash : undefined,
+          incrementIndexVersion: true,
+        };
+      },
+      segmentApplyHooks && {
+        onPrepared: (updatedAt) =>
+          segmentApplyHooks.onPrepared({
+            contentHash: nextHash,
+            updatedAt: updatedAt.toISOString(),
+          }),
+        onCommitted: () => segmentApplyHooks.onCommitted(),
+      }
     );
-    chapter.content = safeDraftText;
-    chapter.contentHash = nextHash;
-    chapter.summary = summaryFields.summary;
-    chapter.summarySource = summaryFields.summarySource;
-    chapter.summaryUpdatedAt = summaryFields.summaryUpdatedAt;
-    if (summaryFields.reindexSummaryVector) {
-      chapter.summaryContentVersion = discussionContentVersion({
-        contentHash: chapter.contentHash,
-        updatedAt: chapter.updatedAt,
-      });
-    }
-    chapter.updatedAt = now;
-    await segmentApplyHooks?.onPrepared({ contentHash: nextHash, updatedAt: now.toISOString() });
-    const expectedChapterText = { title: storedChapter.title, content: storedChapter.content };
-    try {
-      await this.persistStateAndAwaitPgSync({
-        type: 'chapter',
-        projectId,
-        chapterNo: normalizedChapterNo,
-        stagedChapter: chapter,
-        expectedChapterText,
-        ...(includePersonas ? { includePersonas } : {}),
-      });
-    } catch (error) {
-      if (error instanceof ChapterEditConflictError) throw chapterEditConflict(normalizedChapterNo);
-      throw error;
-    }
-    segmentApplyHooks?.onCommitted();
-    Object.assign(storedChapter, chapter);
-    knowledge.indexVersion += 1;
 
     const settingsForApply = this.settingsStore.get(projectId)!;
     if (settingsForApply.updatePersonaOnSave !== false) {
       await this.syncPersonaGraphFromChapter(
         projectId,
-        normalizedChapterNo,
+        chapter.chapterNo,
         safeDraftText,
-        chapter.title
+        chapter.title,
+        userId,
+        chapter.chapterId
       );
-      await this.persistStateAndAwaitPgSync({ type: 'personas', projectId });
     }
-    this.relinkRelationEventsForProject(projectId);
 
-    if (summaryFields.reindexSummaryVector) {
+    if (reindexSummaryVector) {
       void this.indexChapterSummaryVector(projectId, chapter).catch((error) => {
         console.error(
           `[indexChapterSummaryVector] project=${projectId} chapter=${normalizedChapterNo} failed:`,
@@ -6860,6 +8505,7 @@ export class ProjectsService implements OnModuleInit {
     return {
       chapter: {
         chapterNo: chapter.chapterNo,
+        chapterId: chapter.chapterId,
         title: chapter.title,
         content: chapter.content,
         summary: chapter.summary,
@@ -6909,48 +8555,196 @@ export class ProjectsService implements OnModuleInit {
     return normalized;
   }
 
-  addMember(projectId: string, userId: string, role: 'editor' | 'viewer') {
-    this.checkAccess(projectId, userId, ['owner']);
+  addMember(projectId: string, actorId: string, targetUserId: unknown, role: unknown) {
+    return this.commitProjectMemberEdit(projectId, actorId, {
+      type: 'assign',
+      userId: targetUserId,
+      role,
+    });
+  }
 
-    const existing = this.members.find((m) => m.projectId === projectId && m.userId === userId);
-    if (existing) {
-      existing.role = role;
-      existing.createdAt = new Date();
-    } else {
-      this.members.push({
+  removeMember(projectId: string, actorId: string, targetUserId: string) {
+    return this.commitProjectMemberEdit(projectId, actorId, {
+      type: 'remove',
+      userId: targetUserId,
+    });
+  }
+
+  private async commitProjectMemberEdit(
+    projectId: string,
+    actorId: string,
+    edit: ProjectMemberEdit
+  ): Promise<ProjectMember[]> {
+    try {
+      if (usePostgresPersistence()) {
+        this.assertProjectId(projectId);
+        let committed: ProjectMember[] = [];
+        await this.pgSyncQueue.enqueue(async () => {
+          committed = await this.prisma.$transaction(async (tx) => {
+            // Serialize owner changes even if a second writer reaches this project.
+            const locked = await tx.$queryRaw<Array<{ id: string }>>`
+              SELECT p.id FROM projects p
+              WHERE p.id = ${projectId} AND EXISTS (
+                SELECT 1 FROM project_members m
+                WHERE m.project_id = p.id AND m.user_id = ${actorId} AND m.role = 'owner'
+              ) FOR NO KEY UPDATE OF p
+            `;
+            if (!locked.length) throw new NotFoundException(`未找到项目: ${projectId}`);
+            // Recheck the actor after acquiring the lock in case another transaction was ahead of us.
+            const project = await tx.project.findFirst({
+              where: { id: projectId, members: { some: { userId: actorId, role: 'owner' } } },
+              select: {
+                members: {
+                  select: { userId: true, projectId: true, role: true, createdAt: true },
+                  orderBy: { createdAt: 'asc' },
+                },
+              },
+            });
+            if (!project) throw new NotFoundException(`未找到项目: ${projectId}`);
+            const current = project.members.map((member) => ({
+              ...member,
+              role: member.role as ProjectMember['role'],
+            }));
+            const staged = this.stageProjectMemberEdit(projectId, actorId, current, edit);
+            await this.writePostgresMemberEdit(tx, projectId, staged);
+            return staged.members;
+          });
+          this.publishProjectMembers(projectId, committed);
+          this.lastActingUserIdByProject.set(projectId, actorId);
+        });
+        return committed;
+      }
+
+      this.projectCore.checkAccess(projectId, actorId, ['owner']);
+      this.getProjectOrThrow(projectId);
+      const current = this.members.filter((member) => member.projectId === projectId);
+      const staged = this.stageProjectMemberEdit(projectId, actorId, current, edit);
+      if (staged.type === 'assign' && !this.authService.hasUser(staged.target.userId)) {
+        throw new NotFoundException('目标账号不存在');
+      }
+      if (staged.changed) {
+        const payload = this.buildPersistedPayload();
+        payload.members = payload.members.filter((member) => member.projectId !== projectId);
+        payload.members.push(
+          ...staged.members.map((member) => ({
+            ...member,
+            createdAt: member.createdAt.toISOString(),
+          }))
+        );
+        this.writeJsonMirror(payload);
+        this.publishProjectMembers(projectId, staged.members);
+      }
+      this.lastActingUserIdByProject.set(projectId, actorId);
+      return staged.members;
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      console.error('[persistence] 项目成员变更未提交', error);
+      throw new InternalServerErrorException('项目成员变更未提交，请稍后重试');
+    }
+  }
+
+  private stageProjectMemberEdit(
+    projectId: string,
+    actorId: string,
+    current: ProjectMember[],
+    edit: ProjectMemberEdit
+  ): StagedProjectMemberEdit {
+    if (edit.type === 'assign') {
+      const { userId, role } = edit;
+      if (typeof userId !== 'string' || !userId.trim()) {
+        throw new BadRequestException('userId 不能为空');
+      }
+      if (role !== 'editor' && role !== 'viewer') {
+        throw new BadRequestException('role 必须为 editor 或 viewer');
+      }
+      if (userId === actorId) {
+        throw new BadRequestException('不能修改自己的成员角色');
+      }
+      const existing = current.find((member) => member.userId === userId);
+      const target: ProjectMember = {
         userId,
         projectId,
         role,
-        createdAt: new Date(),
+        createdAt: existing?.createdAt ?? new Date(),
+      };
+      if (existing?.role === role) {
+        return { type: 'assign', target, members: current, changed: false };
+      }
+      const members = existing
+        ? current.map((member) => (member === existing ? target : member))
+        : [...current, target];
+      return { type: 'assign', target, members, changed: true };
+    }
+
+    const { userId } = edit;
+    if (!userId.trim()) {
+      throw new BadRequestException('memberId 不能为空');
+    }
+    const existing = current.find((member) => member.userId === userId);
+    if (!existing) {
+      return { type: 'remove', userId, members: current, changed: false };
+    }
+    if (
+      existing.role === 'owner' &&
+      !current.some((member) => member.role === 'owner' && member.userId !== userId)
+    ) {
+      throw new BadRequestException('项目必须至少保留一位所有者');
+    }
+    return {
+      type: 'remove',
+      userId,
+      members: current.filter((member) => member !== existing),
+      changed: true,
+    };
+  }
+
+  private async writePostgresMemberEdit(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    edit: StagedProjectMemberEdit
+  ): Promise<void> {
+    if (edit.type === 'assign') {
+      const { userId, role } = edit.target;
+      if (!(await tx.user.findUnique({ where: { id: userId }, select: { id: true } }))) {
+        throw new NotFoundException('目标账号不存在');
+      }
+      if (edit.changed) {
+        await tx.projectMember.upsert({
+          where: { userId_projectId: { userId, projectId } },
+          create: edit.target,
+          update: { role },
+        });
+      }
+    } else if (edit.changed) {
+      await tx.projectMember.delete({
+        where: { userId_projectId: { userId: edit.userId, projectId } },
       });
     }
-
-    this.persistState();
-    return this.members.filter((m) => m.projectId === projectId);
   }
 
-  removeMember(projectId: string, userId: string, currentUserId: string) {
-    this.checkAccess(projectId, currentUserId, ['owner']);
-
-    const index = this.members.findIndex((m) => m.projectId === projectId && m.userId === userId);
-    if (index !== -1) {
-      this.members.splice(index, 1);
-      this.persistState();
-    }
-
-    return this.members.filter((m) => m.projectId === projectId);
+  private publishProjectMembers(projectId: string, members: ProjectMember[]): void {
+    const others = this.members.filter((member) => member.projectId !== projectId);
+    this.members.splice(0, this.members.length, ...others, ...members);
   }
 
-  getMembers(projectId: string, userId?: string) {
-    if (userId) {
-      this.checkAccess(projectId, userId);
+  async getMembers(projectId: string, actorId: string) {
+    this.checkAccess(projectId, actorId, ['owner', 'editor', 'viewer']);
+    this.getProjectOrThrow(projectId);
+    if (usePostgresPersistence()) {
+      const rows = await this.prisma.projectMember.findMany({
+        where: { projectId },
+        orderBy: { createdAt: 'asc' },
+      });
+      return rows.map((row) => ({ ...row, role: row.role as ProjectMember['role'] }));
     }
-    return this.members.filter((m) => m.projectId === projectId);
+    return this.members.filter((member) => member.projectId === projectId);
   }
 
   checkAccess(projectId: string, userId: string, allowedRoles?: ('owner' | 'editor' | 'viewer')[]) {
     this.assertProjectId(projectId);
-    const member = this.members.find((m) => m.projectId === projectId && m.userId === userId);
+    const member =
+      this.projectCore?.scopedMember(projectId, userId) ??
+      this.members.find((m) => m.projectId === projectId && m.userId === userId);
     if (!member) {
       throw new NotFoundException(`用户无权访问项目: ${projectId}`);
     }
@@ -7009,15 +8803,39 @@ export class ProjectsService implements OnModuleInit {
     return this.summarizeJobsStore.get(projectId)![0] || null;
   }
 
-  private writeJsonMirror(payload: PersistedProjectState) {
+  private writeJsonMirror(
+    payload: PersistedProjectState,
+    cleanupProjectIds = [...this.jsonDocumentCleanupProjectIds]
+  ) {
+    if (this.jsonWorkspaceUnreadable) {
+      throw new Error('项目工作区档案不可读取，已保留原文件');
+    }
     const targetDir = dirname(this.storagePath);
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
     const tempPath = `${this.storagePath}.${randomUUID()}.tmp`;
     try {
-      writeFileSync(tempPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', flag: 'wx' });
-      renameSync(tempPath, this.storagePath);
+      const state = cleanupProjectIds.length
+        ? { ...payload, cleanupProjectDocumentIds: cleanupProjectIds }
+        : payload;
+      writeFileSync(tempPath, JSON.stringify(state, null, 2), { encoding: 'utf8', flag: 'wx' });
+      for (let attempt = 0; ; attempt++) {
+        try {
+          renameSync(tempPath, this.storagePath);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            process.platform !== 'win32' ||
+            (code !== 'EPERM' && code !== 'EBUSY') ||
+            attempt >= 4
+          ) {
+            throw error;
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+      }
     } finally {
       try {
         if (existsSync(tempPath)) unlinkSync(tempPath);
@@ -7028,95 +8846,46 @@ export class ProjectsService implements OnModuleInit {
   }
 
   private persistState() {
-    const payload = this.buildPersistedPayload();
-    if (usePostgresPersistence()) {
-      void this.pgSyncQueue
-        .enqueue(() => syncWorkspaceToPostgres(this.prisma, payload))
-        .catch((err) => console.error('[persistence] workspace PG 同步失败', err));
-      return;
-    }
-    this.writeJsonMirror(payload);
+    this.writeJsonMirror(this.buildPersistedPayload());
   }
 
-  /** 关键写操作：持久化完成后再返回（PG 或 JSON 二选一）；PG 经串行队列 */
-  private async persistStateAndAwaitPgSync(
-    scope: WorkspacePgSyncScope = { type: 'full' }
-  ): Promise<void> {
-    const payload = this.buildPersistedPayload(scope.type === 'chapter' ? scope : undefined);
+  private async persistStateAndAwaitPgSync(scope: WorkspaceChapterWrite): Promise<void> {
     if (!usePostgresPersistence()) {
-      this.writeJsonMirror(payload);
+      this.writeJsonMirror(this.buildPersistedPayload(scope));
+      scope.onDurable?.();
       return;
     }
 
+    const { projectId, formalBasis, stagedChapter } = scope;
+    if (!formalBasis || !stagedChapter) {
+      throw new Error('[persistence] PostgreSQL 正文写入必须提供目标章节和编辑基准');
+    }
     try {
-      await this.pgSyncQueue.enqueue(async () => {
-        if (
-          (scope.type === 'chapter' || scope.type === 'project-knowledge') &&
-          scope.includePersonas
-        ) {
-          // 先写旧快照的来源，再保存新正文。两个写操作在同一队列项内按顺序执行。
-          await syncPersonasToPostgres(
-            this.prisma,
-            scope.projectId,
-            payload.personas[scope.projectId] ?? []
-          );
+      const committed = await upsertChapterInPostgres(
+        this.prisma,
+        projectId,
+        storeChapter(stagedChapter),
+        scope.incrementIndexVersion ? { incrementIndexVersion: true } : undefined,
+        formalBasis,
+        {
+          legacyPersonaContentHash: scope.legacyPersonaContentHash,
+          workbenchDraft: scope.workbenchDraft,
         }
-        switch (scope.type) {
-          case 'full':
-            await syncWorkspaceToPostgres(this.prisma, payload);
-            break;
-          case 'chapter': {
-            const knowledge = payload.knowledge[scope.projectId];
-            const chapter = knowledge?.chapters.find((item) => item.chapterNo === scope.chapterNo);
-            if (!chapter) {
-              throw new Error(
-                `[persistence] 无法同步章节：project=${scope.projectId} chapter=${scope.chapterNo}`
-              );
-            }
-            await upsertChapterInPostgres(
-              this.prisma,
-              scope.projectId,
-              chapter,
-              {
-                outlineSummary: knowledge?.outlineSummary,
-                indexVersion: knowledge?.indexVersion,
-                lastIndexedAt: knowledge?.lastIndexedAt ?? null,
-              },
-              scope.expectedChapterText
-            );
-            break;
-          }
-          case 'project-knowledge': {
-            const knowledge = payload.knowledge[scope.projectId];
-            if (!knowledge) {
-              break;
-            }
-            await syncProjectChaptersToPostgres(this.prisma, scope.projectId, knowledge.chapters, {
-              outlineSummary: knowledge.outlineSummary,
-              indexVersion: knowledge.indexVersion,
-              lastIndexedAt: knowledge.lastIndexedAt ?? null,
-            });
-            break;
-          }
-          case 'outline': {
-            const knowledge = payload.knowledge[scope.projectId];
-            await updateProjectOutlineInPostgres(
-              this.prisma,
-              scope.projectId,
-              knowledge?.outlineSummary ?? ''
-            );
-            break;
-          }
-          case 'personas': {
-            await syncPersonasToPostgres(
-              this.prisma,
-              scope.projectId,
-              payload.personas[scope.projectId] ?? []
-            );
-            break;
-          }
+      );
+      stagedChapter.chapterId = committed.chapterId;
+      stagedChapter.chapterNo = committed.chapterNo;
+      stagedChapter.structuredInfo = committed.structuredInfo;
+      scope.onDurable?.(committed.indexVersion);
+      if (committed.chapterNo !== scope.chapterNo) {
+        try {
+          const refreshed = await this.readChapterKnowledgeFromPostgres(projectId);
+          const live = this.knowledgeStore.get(projectId)!;
+          live.chapters = refreshed.chapters;
+          live.workbenchStructuredByChapter = refreshed.workbenchStructuredByChapter;
+        } catch (error) {
+          console.warn('[persistence] 保存后目录缓存刷新失败', error);
         }
-      });
+      }
     } catch (err) {
       if (!(err instanceof ChapterEditConflictError)) {
         console.error('[persistence] workspace PG 同步失败', err);
@@ -7125,9 +8894,20 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
-  private buildPersistedPayload(
-    chapterScope?: Extract<WorkspacePgSyncScope, { type: 'chapter' }>
-  ): PersistedProjectState {
+  private excludeWorkspaceProject(payload: PersistedProjectState, id: string): void {
+    payload.projects = payload.projects.filter((project) => project.id !== id);
+    payload.members = payload.members.filter((member) => member.projectId !== id);
+    delete payload.settings[id];
+    delete payload.personas[id];
+    delete payload.knowledge[id];
+    delete payload.indexJobs[id];
+    delete payload.summarizeJobs[id];
+    delete payload.relationEvents[id];
+    delete payload.identityRelations[id];
+    if (payload.structuredParseTasks) delete payload.structuredParseTasks[id];
+  }
+
+  private buildPersistedPayload(chapterScope?: WorkspaceChapterWrite): PersistedProjectState {
     const payload: PersistedProjectState = {
       projects: this.projects.map((project) => ({
         ...project,
@@ -7147,42 +8927,56 @@ export class ProjectsService implements OnModuleInit {
       identityRelations: {},
     };
 
+    for (const { id } of this.projects) {
+      const tasks = this.structuredParseTasksStore?.get(id);
+      if (tasks?.length) (payload.structuredParseTasks ??= {})[id] = tasks;
+    }
+
     for (const [projectId, settings] of this.settingsStore.entries()) {
       this.patchSettingsDefaults(settings);
-      payload.settings[projectId] = serializeProjectSettingsForJsonMirror({
-        ...settings,
-        activePersonaId: settings.activePersonaId ?? null,
-      });
+      payload.settings[projectId] = {
+        ...this.jsonSettingsExtras.get(projectId),
+        ...serializeProjectSettingsForJsonMirror({
+          ...settings,
+          activePersonaId: settings.activePersonaId ?? null,
+        }),
+      };
     }
 
     for (const [projectId, personas] of this.personasStore.entries()) {
-      payload.personas[projectId] = personas.map((persona) => ({
-        ...persona,
-        createdAt: persona.createdAt.toISOString(),
-        updatedAt: persona.updatedAt.toISOString(),
-      }));
+      const stagedPersonas =
+        chapterScope?.projectId === projectId ? chapterScope.stagedPersonas : undefined;
+      payload.personas[projectId] = personas.map((saved) => {
+        const persona = stagedPersonas?.get(saved.id) ?? saved;
+        return {
+          ...persona,
+          createdAt: persona.createdAt.toISOString(),
+          updatedAt: persona.updatedAt.toISOString(),
+        };
+      });
     }
 
     for (const [projectId, knowledge] of this.knowledgeStore.entries()) {
-      const staged = chapterScope?.projectId === projectId ? chapterScope.stagedChapter : undefined;
+      const scope = chapterScope?.projectId === projectId ? chapterScope : undefined;
+      const staged = scope?.stagedChapter;
+      const chapters =
+        staged && !knowledge.chapters.some(({ chapterNo }) => chapterNo === staged.chapterNo)
+          ? [...knowledge.chapters, staged].sort((a, b) => a.chapterNo - b.chapterNo)
+          : knowledge.chapters;
       const draftEntries = Object.entries(knowledge.workbenchStructuredByChapter ?? {}).filter(
-        ([key]) =>
-          !staged || !chapterScope?.consumeWorkbenchDraft || key !== String(staged.chapterNo)
+        ([key, entry]) =>
+          !staged || key !== String(staged.chapterNo) || entry !== scope?.workbenchDraft
       );
       payload.knowledge[projectId] = {
         outlineSummary: knowledge.outlineSummary,
-        chapters: knowledge.chapters.map((saved) => {
+        chapters: chapters.map((saved) => {
           const chapter = staged?.chapterNo === saved.chapterNo ? staged : saved;
-          return {
-            ...chapter,
-            updatedAt: chapter.updatedAt.toISOString(),
-            summaryUpdatedAt: chapter.summaryUpdatedAt?.toISOString(),
-          };
+          return storeChapter(chapter);
         }),
         ...(draftEntries.length > 0
           ? { workbenchStructuredByChapter: Object.fromEntries(draftEntries) }
           : {}),
-        indexVersion: knowledge.indexVersion,
+        indexVersion: knowledge.indexVersion + (scope?.incrementIndexVersion ? 1 : 0),
         lastIndexedAt: knowledge.lastIndexedAt ? knowledge.lastIndexedAt.toISOString() : null,
       };
     }
@@ -7230,11 +9024,58 @@ export class ProjectsService implements OnModuleInit {
 
     try {
       const raw = readFileSync(this.storagePath, 'utf8');
-      const parsed = JSON.parse(raw) as PersistedProjectState;
-      return this.mapPersistedToRuntime(parsed);
+      const decoded: unknown = JSON.parse(raw);
+      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+        throw new Error('项目工作区档案格式无效');
+      }
+      const parsed = decoded as PersistedProjectState & {
+        cleanupProjectDocumentIds?: unknown;
+      };
+      const restored = this.mapPersistedToRuntime(parsed);
+      const knownSettingsKeys = new Set(
+        Object.keys(
+          serializeProjectSettingsForJsonMirror(this.createDefaultProjectSettings(new Date(0)))
+        )
+      );
+      knownSettingsKeys.add('eventCardMemoryEnabled');
+      knownSettingsKeys.add('generateEventCardsOnSave');
+      for (const [projectId, settings] of Object.entries(parsed.settings ?? {})) {
+        const extras = Object.fromEntries(
+          Object.entries(settings).filter(([key]) => !knownSettingsKeys.has(key))
+        );
+        if (Object.keys(extras).length) this.jsonSettingsExtras.set(projectId, extras);
+      }
+      if (Array.isArray(parsed.cleanupProjectDocumentIds)) {
+        const liveProjectIds = new Set(restored.projects.map(({ id }) => id));
+        for (const id of parsed.cleanupProjectDocumentIds) {
+          if (typeof id === 'string' && !liveProjectIds.has(id)) {
+            this.jsonDocumentCleanupProjectIds.add(id);
+          }
+        }
+      }
+      return restored;
     } catch {
+      this.jsonWorkspaceUnreadable = true;
+      console.error('[persistence] 项目工作区档案读取失败，已保留原文件');
       return null;
     }
+  }
+
+  private mapStoredProjectSettings(
+    value: PersistedProjectState['settings'][string]
+  ): ProjectSettings {
+    const settings = this.createDefaultProjectSettings(new Date(value.updatedAt));
+    settings.systemPromptText = value.systemPromptText;
+    settings.activePersonaId = value.activePersonaId ?? null;
+    settings.chapterSummaryPromptCount = clampChapterSummaryPromptCount(
+      value.chapterSummaryPromptCount
+    );
+    settings.chapterSummaryMemoryCount = clampChapterSummaryMemoryCount(
+      value.chapterSummaryMemoryCount
+    );
+    settings.generationTemperature = clampGenerationTemperature(value.generationTemperature);
+    applyProjectSettingsJsonExtensions(settings, value);
+    return settings;
   }
 
   private mapPersistedToRuntime(parsed: PersistedProjectState): RestoredWorkspace {
@@ -7251,64 +9092,7 @@ export class ProjectsService implements OnModuleInit {
       settings: Object.fromEntries(
         Object.entries(parsed.settings || {}).map(([projectId, value]) => [
           projectId,
-          {
-            systemPromptText: value.systemPromptText,
-            activePersonaId: value.activePersonaId,
-            chapterSummaryPromptCount: clampChapterSummaryPromptCount(
-              value.chapterSummaryPromptCount
-            ),
-            chapterSummaryMemoryCount: clampChapterSummaryMemoryCount(
-              value.chapterSummaryMemoryCount
-            ),
-            priorChapterTailChars: clampPriorChapterTailChars(
-              value.priorChapterTailChars ?? DEFAULT_PRIOR_CHAPTER_TAIL_CHARS
-            ),
-            contextExcerptMaxChars: clampContextExcerptMaxChars(
-              value.contextExcerptMaxChars ?? DEFAULT_CONTEXT_EXCERPT_MAX_CHARS
-            ),
-            outlineMaxChars: clampOutlineMaxChars(
-              value.outlineMaxChars ?? DEFAULT_OUTLINE_MAX_CHARS
-            ),
-            personaProfileMaxChars: clampPersonaProfileMaxChars(
-              value.personaProfileMaxChars ?? DEFAULT_PERSONA_PROFILE_MAX_CHARS
-            ),
-            relationMemoMaxChars: clampRelationMemoMaxChars(
-              value.relationMemoMaxChars ?? DEFAULT_RELATION_MEMO_MAX_CHARS
-            ),
-            generationTemperature: clampGenerationTemperature(value.generationTemperature),
-            updatePersonaOnSave: value.updatePersonaOnSave ?? true,
-            generateRelationEventsOnSave: value.generateRelationEventsOnSave ?? true,
-            parseStructuredInfoOnSave: value.parseStructuredInfoOnSave ?? true,
-            chapterOptimizeSegmentCharSize: clampChapterOptimizeSegmentCharSize(
-              value.chapterOptimizeSegmentCharSize ?? DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE
-            ),
-            contentSafetyScanEnabled: value.contentSafetyScanEnabled ?? true,
-            contentSafetyCustomRules: sanitizeProjectContentSafetyRules(
-              value.contentSafetyCustomRules
-            ),
-            chapterReviewRules: sanitizeProjectChapterReviewRules(value.chapterReviewRules),
-            writingStyleSamples: sanitizeWritingStyleSamples(value.writingStyleSamples),
-            writingStyleGuide: sanitizeWritingStyleGuide(value.writingStyleGuide),
-            generationWritingModel:
-              value.generationWritingModel === undefined
-                ? null
-                : value.generationWritingModel === null
-                  ? null
-                  : normalizeGenerationModelId(value.generationWritingModel),
-            generationUtilityModel:
-              value.generationUtilityModel === undefined
-                ? null
-                : value.generationUtilityModel === null
-                  ? null
-                  : normalizeGenerationModelId(value.generationUtilityModel),
-            writingGenerationTemperature:
-              value.writingGenerationTemperature === undefined
-                ? null
-                : value.writingGenerationTemperature === null
-                  ? null
-                  : resolveWritingGenerationTemperatureOverride(value.writingGenerationTemperature),
-            updatedAt: new Date(value.updatedAt),
-          },
+          this.mapStoredProjectSettings(value),
         ])
       ),
       personas: Object.fromEntries(
@@ -7334,19 +9118,9 @@ export class ProjectsService implements OnModuleInit {
           projectId,
           {
             outlineSummary: knowledge.outlineSummary,
-            chapters: (knowledge.chapters || []).map((chapter) => ({
-              ...chapter,
-              contentHash:
-                typeof chapter.contentHash === 'string'
-                  ? chapter.contentHash
-                  : hashChapterContent(chapter.content),
-              summarySource: chapter.summarySource as ChapterSummarySource | undefined,
-              updatedAt: new Date(chapter.updatedAt),
-              summaryUpdatedAt: chapter.summaryUpdatedAt
-                ? new Date(chapter.summaryUpdatedAt)
-                : undefined,
-              isLocked: chapter.isLocked === true,
-            })),
+            chapters: (knowledge.chapters || []).map((chapter) =>
+              mapStoredChapter(projectId, chapter)
+            ),
             workbenchStructuredByChapter: this.parsePersistedWorkbenchStructuredDrafts(
               knowledge.workbenchStructuredByChapter
             ),
@@ -7370,26 +9144,7 @@ export class ProjectsService implements OnModuleInit {
       summarizeJobs: Object.fromEntries(
         Object.entries(parsed.summarizeJobs || {}).map(([projectId, jobs]) => [
           projectId,
-          (jobs || []).map((job) => ({
-            id: job.id,
-            projectId: job.projectId,
-            scope: job.scope as SummaryJobScope,
-            chapterNo: job.chapterNo,
-            status: job.status as SummaryJobStatus,
-            totalChapters: job.totalChapters,
-            processedChapters: job.processedChapters,
-            chapterNos: job.chapterNos ?? [],
-            summaries: (job.summaries || []).map((s) => ({
-              chapterNo: s.chapterNo,
-              summary: s.summary,
-              summarySource: (s.summarySource === 'llm'
-                ? 'llm'
-                : 'fallback') as ChapterSummarySource,
-            })),
-            createdAt: new Date(job.createdAt),
-            completedAt: job.completedAt ? new Date(job.completedAt) : null,
-            errorMessage: job.errorMessage,
-          })),
+          (jobs || []).map(restoreSummaryJob),
         ])
       ),
       relationEvents: Object.fromEntries(
@@ -7423,6 +9178,25 @@ export class ProjectsService implements OnModuleInit {
           }),
         ])
       ),
+      structuredParseTasks: Object.fromEntries(
+        Object.entries(parsed.structuredParseTasks ?? {})
+          .filter(([, records]) => Array.isArray(records))
+          .map(([projectId, records]) => [
+            projectId,
+            records.filter(
+              (row) =>
+                row &&
+                Number.isSafeInteger(row.chapterNo) &&
+                row.chapterNo > 0 &&
+                ['chapter', 'workbench'].includes(row.target) &&
+                ['chapter', 'workbench'].includes(row.mode) &&
+                ['processing', 'completed', 'failed'].includes(row.status) &&
+                typeof row.attemptId === 'string' &&
+                typeof row.updatedAt === 'string' &&
+                typeof row.expiresAt === 'string'
+            ),
+          ])
+      ),
       identityRelations: Object.fromEntries(
         Object.entries(parsed.identityRelations || {}).map(([projectId, relations]) => [
           projectId,
@@ -7447,8 +9221,7 @@ export class ProjectsService implements OnModuleInit {
   }
 
   private applyRestoredWorkspace(restored: RestoredWorkspace) {
-    this.projects.splice(0, this.projects.length, ...restored.projects);
-    this.members.splice(0, this.members.length, ...restored.members);
+    this.projectCore.replaceCommitted(restored.projects, restored.members);
     this.settingsStore.clear();
     this.personasStore.clear();
     this.knowledgeStore.clear();
@@ -7463,6 +9236,8 @@ export class ProjectsService implements OnModuleInit {
     this.hydrateMap(this.summarizeJobsStore, restored.summarizeJobs);
     this.hydrateMap(this.relationEventsStore, restored.relationEvents);
     this.hydrateMap(this.identityRelationsStore, restored.identityRelations ?? {});
+    this.structuredParseTasksStore.clear();
+    this.hydrateMap(this.structuredParseTasksStore, restored.structuredParseTasks ?? {});
   }
 
   private hydrateMap<T>(target: Map<string, T>, source: Record<string, T>) {
@@ -7485,22 +9260,29 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapterNo: number,
     chapterContent: string,
-    chapterTitle?: string
+    chapterTitle?: string,
+    userId?: string,
+    expectedChapterId?: string
   ): Promise<{ stateUpdated: boolean; stateFailed: boolean }> {
-    const personas = this.personasStore.get(projectId)!;
-    if (personas.length === 0) {
-      return { stateUpdated: false, stateFailed: false };
-    }
     const sourceContentHash = hashChapterContent(chapterContent);
-    const isCurrentChapterContent = () =>
-      this.getChapterRecordForPipeline(projectId, chapterNo)?.content === chapterContent;
-    if (!isCurrentChapterContent()) {
+    const isCurrentChapterContent = async () => {
+      const current = expectedChapterId
+        ? await this.readChapterById(projectId, expectedChapterId)
+        : this.getChapterRecordForPipeline(projectId, chapterNo);
+      return current?.chapterNo === chapterNo && current.content === chapterContent;
+    };
+    if (!(await isCurrentChapterContent())) {
       return { stateUpdated: false, stateFailed: true };
     }
+    const baseline = structuredClone(this.personasStore.get(projectId)!);
+    if (baseline.length === 0) {
+      return { stateUpdated: false, stateFailed: false };
+    }
 
+    // A batch hit and its single-person fallbacks are one chapter update. Keep both off the live graph.
+    const personas = structuredClone(baseline);
     const roster = personas.map((persona) => ({ id: persona.id, name: persona.name }));
     let batchApplied = false;
-    let stateUpdated = false;
     let stateFailed = false;
 
     try {
@@ -7532,7 +9314,7 @@ export class ProjectsService implements OnModuleInit {
         const byName = new Map(items.map((item) => [item.name.trim(), item]));
         for (const persona of personas) {
           if (!isCurrentChapterContent()) {
-            return { stateUpdated, stateFailed: true };
+            return { stateUpdated: false, stateFailed: true };
           }
           const item = byName.get(persona.name.trim());
           if (item) {
@@ -7548,7 +9330,6 @@ export class ProjectsService implements OnModuleInit {
                 chapterContent,
                 true
               );
-              stateUpdated = stateUpdated || fallback.stateUpdated;
               stateFailed = stateFailed || fallback.stateFailed;
               continue;
             }
@@ -7563,7 +9344,6 @@ export class ProjectsService implements OnModuleInit {
             if (persona.chapterStates.at(-1)?.chapterNo === chapterNo) {
               persona.state = summaryLine;
             }
-            stateUpdated = true;
             if (appeared) {
               persona.appearedChapterNos = addChapterAppearance(
                 persona.appearedChapterNos,
@@ -7589,7 +9369,6 @@ export class ProjectsService implements OnModuleInit {
             chapterNo,
             chapterContent
           );
-          stateUpdated = stateUpdated || fallback.stateUpdated;
           stateFailed = stateFailed || fallback.stateFailed;
         }
         batchApplied = true;
@@ -7599,8 +9378,8 @@ export class ProjectsService implements OnModuleInit {
     }
 
     if (!batchApplied) {
-      if (!isCurrentChapterContent()) {
-        return { stateUpdated, stateFailed: true };
+      if (!(await isCurrentChapterContent())) {
+        return { stateUpdated: false, stateFailed: true };
       }
       updateAppearancesForChapter(personas, chapterNo, chapterContent);
       for (const persona of personas) {
@@ -7611,12 +9390,86 @@ export class ProjectsService implements OnModuleInit {
           chapterNo,
           chapterContent
         );
-        stateUpdated = stateUpdated || fallback.stateUpdated;
         stateFailed = stateFailed || fallback.stateFailed;
       }
     }
 
-    return { stateUpdated, stateFailed: stateFailed || !isCurrentChapterContent() };
+    if (!(await isCurrentChapterContent())) return { stateUpdated: false, stateFailed: true };
+
+    const committed = await this.commitProjectGraph(
+      projectId,
+      ({ personas: current }) =>
+        this.mergeChapterPersonaResults(current, baseline, personas, chapterNo),
+      {
+        chapterBasis: { chapterNo, contentHash: sourceContentHash, chapterId: expectedChapterId },
+        userId,
+      }
+    );
+    if (!committed) return { stateUpdated: false, stateFailed: true };
+    return {
+      stateUpdated: committed.stateUpdated,
+      stateFailed: stateFailed || committed.stateFailed,
+    };
+  }
+
+  private mergeChapterPersonaResults(
+    current: PersonaRecord[],
+    baseline: PersonaRecord[],
+    results: PersonaRecord[],
+    chapterNo: number
+  ): { stateUpdated: boolean; stateFailed: boolean } {
+    const originalById = new Map(baseline.map((persona) => [persona.id, persona]));
+    const resultsById = new Map(results.map((persona) => [persona.id, persona]));
+    const getSnapshot = (persona: PersonaRecord) => {
+      const current = persona.chapterStates?.find((snapshot) => snapshot.chapterNo === chapterNo);
+      return (
+        current && {
+          ...current,
+          sourceContentHash: current.sourceContentHash,
+          snapshot: normalizePersonaSnapshot(current.snapshot),
+        }
+      );
+    };
+    let stateUpdated = false;
+    let stateFailed = false;
+    for (const persona of current) {
+      const before = originalById.get(persona.id);
+      const result = resultsById.get(persona.id);
+      if (!before || !result) continue;
+
+      const beforeSnapshot = getSnapshot(before);
+      const nextSnapshot = getSnapshot(result);
+      const beforeAppeared = before.appearedChapterNos.includes(chapterNo);
+      const appeared = result.appearedChapterNos.includes(chapterNo);
+      const snapshotChanged = nextSnapshot && !isDeepStrictEqual(nextSnapshot, beforeSnapshot);
+      if (!snapshotChanged && appeared === beforeAppeared) continue;
+      if (
+        persona.name !== before.name ||
+        persona.profile !== before.profile ||
+        !isDeepStrictEqual(getSnapshot(persona), beforeSnapshot) ||
+        persona.appearedChapterNos.includes(chapterNo) !== beforeAppeared
+      ) {
+        stateFailed = true;
+        continue;
+      }
+
+      if (snapshotChanged) {
+        persona.chapterStates = upsertPersonaChapterState(persona.chapterStates, nextSnapshot);
+        if (
+          persona.chapterStates.at(-1)?.chapterNo === chapterNo &&
+          persona.state === before.state
+        ) {
+          persona.state = nextSnapshot.summaryLine;
+        }
+        stateUpdated = true;
+      }
+      persona.appearedChapterNos = appeared
+        ? addChapterAppearance(persona.appearedChapterNos, chapterNo)
+        : removeChapterFromAppearances(persona.appearedChapterNos, chapterNo);
+      persona.lastAppearedChapterNo = computeLastAppearedChapterNo(persona.appearedChapterNos);
+      persona.updatedAt = new Date();
+    }
+    return { stateUpdated, stateFailed };
   }
 
   private resolveCurrentPriorPersonaSnapshot(
@@ -7730,7 +9583,7 @@ export class ProjectsService implements OnModuleInit {
           useSSE: false,
           context: { task: { chapterNo: input.chapterNo, purpose: 'persona-state-update' } },
         },
-        { timeout: 90000 }
+        { timeout: 90000, ...ragGatewayRequestOptions(input.projectId) }
       );
 
       return parseExtractedPersonaState(String(data?.content || '').trim());
@@ -7739,7 +9592,207 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
-  private createSummaryJobRecord(
+  private async commitSummaryChange<T>(
+    projectId: string,
+    chapterNo: number | undefined,
+    prepare: (
+      current: ChapterRecord | undefined,
+      identityRelations: PersonaIdentityRelationRecord[]
+    ) => SummaryCommit<T>
+  ): Promise<T> {
+    const postgres = usePostgresPersistence();
+    let result!: T;
+    const commit = async () => {
+      this.getProjectOrThrow(projectId);
+      this.ensureProjectState(projectId);
+      const knowledge = this.knowledgeStore.get(projectId)!;
+      const live = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+      const identityRelations = this.identityRelationsStore.get(projectId) ?? [];
+      let staged: SummaryCommit<T>;
+      let indexVersion = knowledge.indexVersion;
+      if (postgres) {
+        const saved = await this.prisma.$transaction(async (tx) => {
+          const project = await lockProjectDerivedState(tx, projectId);
+          if (!project) throw new NotFoundException(`未找到项目: ${projectId}`);
+          const row =
+            chapterNo === undefined
+              ? null
+              : await readLockedDerivedChapter(tx, projectId, chapterNo);
+          const current: ChapterRecord | undefined = row
+            ? {
+                chapterId: row.id,
+                chapterHistoryId: row.chapterHistoryId ?? undefined,
+                chapterNo: row.chapterNo,
+                title: row.title,
+                content: row.content,
+                contentHash: hashChapterContent(row.content),
+                updatedAt: row.updatedAt,
+                isLocked: row.isLocked,
+                summary: row.summary,
+                summarySource: (row.summarySource as ChapterSummarySource | undefined) ?? undefined,
+                summaryUpdatedAt: row.summaryUpdatedAt ?? undefined,
+                summaryContentVersion: row.summaryContentVersion ?? undefined,
+                summaryInputFingerprint: row.summaryInputFingerprint ?? undefined,
+                summaryIndexPending: row.summaryIndexPending,
+                summaryIdentityPending: row.summaryIdentityPending,
+              }
+            : undefined;
+          const currentIdentity = parseIdentityRelationsFromPg(project.identityRelationsJson).map(
+            (record) => ({
+              ...record,
+              createdAt: new Date(record.createdAt),
+              updatedAt: new Date(record.updatedAt),
+            })
+          );
+          const change = prepare(current, currentIdentity);
+          if (row && change.chapter) {
+            const patch = change.chapter;
+            await tx.chapter.updateMany({
+              where: { id: row.id, projectId },
+              data: {
+                ...patch,
+                ...('summaryInputFingerprint' in patch
+                  ? { summaryInputFingerprint: patch.summaryInputFingerprint ?? null }
+                  : {}),
+                ...('summaryContentVersion' in patch
+                  ? { summaryContentVersion: patch.summaryContentVersion ?? null }
+                  : {}),
+              },
+            });
+          }
+          if (change.job) {
+            const record = serializeSummaryJob(change.job.record);
+            if (change.job.create) {
+              await commitSummaryJobInPostgres(tx, record, true);
+              await renewSummaryJobLease(tx, projectId, record.id, true);
+            } else {
+              if (!(await renewSummaryJobLease(tx, projectId, record.id))) {
+                throw new SummaryJobLeaseLostError(SUMMARY_INTERRUPTED_MESSAGE);
+              }
+              await commitSummaryJobInPostgres(tx, record, false);
+            }
+          }
+          const nextIndexVersion = project.indexVersion + (change.indexedAt ? 1 : 0);
+          if (change.identityRelations || change.indexedAt) {
+            await tx.project.update({
+              where: { id: projectId },
+              data: {
+                ...(change.identityRelations
+                  ? {
+                      identityRelationsJson: serializeIdentityRelationsForPg(
+                        change.identityRelations.map((record) => ({
+                          ...record,
+                          createdAt: record.createdAt.toISOString(),
+                          updatedAt: record.updatedAt.toISOString(),
+                        }))
+                      ),
+                    }
+                  : {}),
+                ...(change.indexedAt
+                  ? { indexVersion: nextIndexVersion, lastIndexedAt: change.indexedAt }
+                  : {}),
+              },
+            });
+          }
+          return { change, indexVersion: nextIndexVersion };
+        });
+        staged = saved.change;
+        indexVersion = saved.indexVersion;
+      } else {
+        staged = prepare(live, identityRelations);
+        if (staged.indexedAt) indexVersion += 1;
+        if (staged.chapter || staged.job || staged.identityRelations || staged.indexedAt) {
+          this.writeSummaryChangeJson(projectId, chapterNo, staged, indexVersion);
+        }
+      }
+      if (staged.chapter && live) Object.assign(live, staged.chapter);
+      if (staged.job) {
+        const jobs = this.summarizeJobsStore.get(projectId)!;
+        const existing = jobs.find(({ id }) => id === staged.job?.record.id);
+        if (existing) Object.assign(existing, staged.job.record);
+        else jobs.unshift(staged.job.record);
+      }
+      if (staged.identityRelations)
+        this.identityRelationsStore.set(projectId, staged.identityRelations);
+      if (staged.indexedAt) {
+        knowledge.indexVersion = indexVersion;
+        knowledge.lastIndexedAt = staged.indexedAt;
+      }
+      result = staged.result;
+    };
+    if (postgres) await this.pgSyncQueue.enqueue(commit);
+    else await commit();
+    return result;
+  }
+
+  private writeSummaryChangeJson(
+    projectId: string,
+    chapterNo: number | undefined,
+    change: SummaryCommit<unknown>,
+    indexVersion: number
+  ): void {
+    const payload = this.buildPersistedPayload();
+    const knowledge = payload.knowledge[projectId];
+    const chapter = knowledge?.chapters.find((item) => item.chapterNo === chapterNo);
+    if (chapter && change.chapter) {
+      const { summaryUpdatedAt, ...patch } = change.chapter;
+      Object.assign(chapter, patch);
+      if ('summaryUpdatedAt' in change.chapter)
+        chapter.summaryUpdatedAt = summaryUpdatedAt?.toISOString();
+    }
+    if (change.job) {
+      const record = serializeSummaryJob(change.job.record);
+      const jobs = (payload.summarizeJobs[projectId] ??= []);
+      const index = jobs.findIndex(({ id }) => id === record.id);
+      if (index === -1) jobs.unshift(record);
+      else jobs[index] = record;
+    }
+    if (change.identityRelations) {
+      payload.identityRelations[projectId] = change.identityRelations.map((record) => ({
+        ...record,
+        createdAt: record.createdAt.toISOString(),
+        updatedAt: record.updatedAt.toISOString(),
+      }));
+    }
+    if (knowledge && change.indexedAt) {
+      knowledge.indexVersion = indexVersion;
+      knowledge.lastIndexedAt = change.indexedAt.toISOString();
+    }
+    this.writeJsonMirror(payload);
+  }
+
+  private async recoverInterruptedSummaryJobs(): Promise<void> {
+    const interrupted = [...this.summarizeJobsStore.values()]
+      .flat()
+      .filter(({ status }) => status === 'processing');
+    const failure = {
+      status: 'failed' as const,
+      errorMessage: SUMMARY_INTERRUPTED_MESSAGE,
+      completedAt: new Date(),
+    };
+    if (usePostgresPersistence()) {
+      const expired = await failExpiredSummaryJobs(this.prisma, SUMMARY_INTERRUPTED_MESSAGE);
+      const recovered = new Map(expired.map(({ id, completedAt }) => [id, completedAt]));
+      for (const job of interrupted) {
+        const completedAt = recovered.get(job.id);
+        if (completedAt) Object.assign(job, failure, { completedAt });
+      }
+      return;
+    }
+    if (!interrupted.length) return;
+    const payload = this.buildPersistedPayload();
+    for (const jobs of Object.values(payload.summarizeJobs)) {
+      for (const job of jobs) {
+        if (job.status === 'processing') {
+          Object.assign(job, failure, { completedAt: failure.completedAt.toISOString() });
+        }
+      }
+    }
+    this.writeJsonMirror(payload);
+    for (const job of interrupted) Object.assign(job, failure);
+  }
+
+  private async createSummaryJobRecord(
     projectId: string,
     scope: SummaryJobScope,
     chapterNos: number[],
@@ -7766,13 +9819,43 @@ export class ProjectsService implements OnModuleInit {
       errorMessage: null,
     };
 
-    const jobs = this.summarizeJobsStore.get(projectId)!;
-    jobs.unshift(job);
-    this.persistState();
-    return job;
+    return this.commitSummaryChange(projectId, undefined, () => ({
+      result: job,
+      job: { record: job, create: true },
+    }));
   }
 
   private async runSummaryJob(
+    projectId: string,
+    job: SummaryJobRecord,
+    chapters: ChapterRecord[],
+    options?: Parameters<ProjectsService['executeSummaryJob']>[3]
+  ) {
+    if (!usePostgresPersistence()) return this.executeSummaryJob(projectId, job, chapters, options);
+    let refreshing = false;
+    const heartbeat = setInterval(() => {
+      if (refreshing) return;
+      refreshing = true;
+      void renewSummaryJobLease(this.prisma, projectId, job.id)
+        .catch((error) => console.warn('[persistence] 摘要任务续租失败', error))
+        .finally(() => {
+          refreshing = false;
+        });
+    }, SUMMARY_LEASE_REFRESH_MS);
+    heartbeat.unref();
+    try {
+      return await this.executeSummaryJob(projectId, job, chapters, options);
+    } catch (error) {
+      if (error instanceof SummaryJobLeaseLostError) {
+        return this.getSummaryJob(projectId, job.id);
+      }
+      throw error;
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  private async executeSummaryJob(
     projectId: string,
     job: SummaryJobRecord,
     chapters: ChapterRecord[],
@@ -7784,28 +9867,81 @@ export class ProjectsService implements OnModuleInit {
   ) {
     const knowledge = this.knowledgeStore.get(projectId)!;
     let updatedAny = false;
+    let usage = job.operationUsage;
+    const onUsage = (snapshot: AuthorOperationUsageSnapshot) => {
+      usage = snapshot;
+    };
+    const recordReceipt = (receipt: ChapterSummaryResult) => ({
+      record: {
+        ...job,
+        operationUsage: usage,
+        summaries: [...job.summaries, receipt],
+        processedChapters: job.processedChapters + 1,
+      },
+    });
+    const skip = (chapterNo: number, reason: string, chapter?: ChapterRecord) => ({
+      chapterNo,
+      summary: chapter?.summary ?? '',
+      summarySource: chapter?.summarySource ?? ('fallback' as const),
+      skipped: true,
+      reason,
+    });
+    const checkpoint = (receipt: ChapterSummaryResult) =>
+      this.commitSummaryChange(projectId, undefined, () => ({
+        result: undefined,
+        job: recordReceipt(receipt),
+      }));
+    const completeEffects = async (
+      chapter: ChapterRecord,
+      throttleBefore: boolean,
+      reused: boolean
+    ) => {
+      if (chapter.summaryIdentityPending) {
+        try {
+          await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter, {
+            operationId: job.id,
+            onUsage,
+            job: () => ({ ...job, operationUsage: usage }),
+          });
+        } catch {
+          // 保留已提交摘要和待重试标记。
+        }
+      }
+      if (chapter.summaryIndexPending)
+        await this.finishSummaryIndex(projectId, chapter, throttleBefore);
+      const current = knowledge.chapters.find((item) => item.chapterNo === chapter.chapterNo);
+      if (
+        current?.summaryIdentityPending &&
+        chapterSummaryBasis(current) === chapterSummaryBasis(chapter)
+      ) {
+        const summaries = [...job.summaries];
+        const last = summaries.length - 1;
+        summaries[last] = {
+          ...summaries[last]!,
+          reason: reused ? '摘要已复用，身份关系抽取待重试' : '身份关系抽取待重试',
+        };
+        await this.commitSummaryChange(projectId, undefined, () => ({
+          result: undefined,
+          job: { record: { ...job, summaries, operationUsage: usage } },
+        }));
+      }
+    };
 
     try {
       for (let i = 0; i < chapters.length; i++) {
-        const chapterNo = chapters[i]!.chapterNo;
-        let chapter = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
-        if (!chapter) {
-          job.summaries.push({
-            chapterNo,
-            summary: '',
-            summarySource: 'fallback',
-            skipped: true,
-            reason: '章节已不存在',
-          });
-          job.processedChapters += 1;
+        const requested = chapters[i]!;
+        const live =
+          requested.chapterId && usePostgresPersistence()
+            ? await this.readChapterById(projectId, requested.chapterId)
+            : knowledge.chapters.find((item) => item.chapterNo === requested.chapterNo);
+        const chapterNo = live?.chapterNo ?? requested.chapterNo;
+        if (!live) {
+          await checkpoint(skip(chapterNo, '章节已不存在'));
           continue;
         }
-        const preparedChapter = chapter;
+        const chapter = structuredClone(live);
+        const basis = chapterSummaryBasis(chapter);
         const isManual = chapter.summarySource === 'manual';
-        const versionBefore = chapterSummaryFingerprint(chapter.summary ?? '');
-        const updatedAtBefore = chapter.updatedAt.getTime();
-        const sourceBefore = chapter.summarySource;
-        const summaryUpdatedAtBefore = chapter.summaryUpdatedAt?.getTime();
         if (isManual) {
           const versionMatches =
             options?.expectedVersion === chapterSummaryFingerprint(chapter.summary ?? '');
@@ -7813,194 +9949,111 @@ export class ProjectsService implements OnModuleInit {
             !options?.expectedChapterUpdatedAt ||
             options.expectedChapterUpdatedAt === chapter.updatedAt.toISOString();
           if (!options?.confirmReplace || !versionMatches || !chapterVersionMatches) {
-            job.summaries.push({
-              chapterNo: chapter.chapterNo,
-              summary: chapter.summary,
-              summarySource: 'manual',
-              skipped: true,
-              reason:
+            await checkpoint(
+              skip(
+                chapterNo,
                 !versionMatches || !chapterVersionMatches
                   ? '摘要或章节版本已变化'
                   : '需要显式确认替换人工摘要',
-            });
-            job.processedChapters += 1;
+                chapter
+              )
+            );
             continue;
           }
         }
         const inputFingerprint = summaryInputFingerprint(chapter);
-        const summaryBasis = () =>
-          JSON.stringify([
-            summaryInputFingerprint(preparedChapter),
-            preparedChapter.summaryInputFingerprint,
-            preparedChapter.summary,
-            preparedChapter.summarySource,
-            preparedChapter.summaryUpdatedAt?.getTime(),
-          ]);
-        let expectedBasis = summaryBasis();
-        const isCurrentBasis = () =>
-          this.knowledgeStore.get(projectId)?.chapters.includes(preparedChapter) === true &&
-          summaryBasis() === expectedBasis;
         if (
-          job.scope === 'batch' &&
+          (job.scope === 'batch' ||
+            chapter.summaryIdentityPending ||
+            chapter.summaryIndexPending) &&
           chapter.summarySource === 'llm' &&
           chapter.summary?.trim() &&
           validateChapterSummaryTemplate(chapter.summary).valid &&
           chapter.summaryInputFingerprint === inputFingerprint
         ) {
-          if (chapter.summaryIdentityPending) {
-            try {
-              await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter, {
-                throwOnRequestFailure: true,
-                isCurrent: isCurrentBasis,
-                operationId: job.id,
-                onUsage: (usage) => {
-                  job.operationUsage = usage;
-                },
-              });
-              if (isCurrentBasis()) {
-                chapter.summaryIdentityPending = false;
-                await this.persistStateAndAwaitPgSync();
-              }
-            } catch {
-              // 保留待重试状态。
+          const reusable = await this.commitSummaryChange(projectId, chapterNo, (current) => {
+            if (!current || chapterSummaryBasis(current) !== basis) {
+              return {
+                result: null,
+                job: recordReceipt(
+                  skip(chapterNo, '摘要或章节版本在生成期间已变化', current ?? chapter)
+                ),
+              };
             }
+            return {
+              result: { ...current },
+              job: recordReceipt(skip(chapterNo, '摘要输入未变化，已复用', current)),
+            };
+          });
+          if (reusable) await completeEffects(reusable, i > 0, true);
+          continue;
+        }
+        const generated = await this.summarizeChapterContent(chapter, projectId, job.id, onUsage);
+        const saved = await this.commitSummaryChange(projectId, chapterNo, (current) => {
+          if (!current || chapterSummaryBasis(current) !== basis) {
+            return {
+              result: null,
+              job: recordReceipt(
+                skip(chapterNo, '摘要或章节版本在生成期间已变化', current ?? chapter)
+              ),
+            };
           }
-          if (chapter.summaryIndexPending) {
-            await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, {
-              throttleBefore: i > 0,
-            });
-            if (isCurrentBasis()) {
-              chapter.summaryIndexPending = false;
-              await this.persistStateAndAwaitPgSync();
-            }
+          if (generated.skipped || (isManual && generated.summarySource !== 'llm')) {
+            const reason = generated.skipped
+              ? (generated.reason ?? '摘要更新未应用')
+              : 'AI 摘要未通过模板校验，已保留人工摘要';
+            return { result: null, job: recordReceipt(skip(chapterNo, reason, current)) };
           }
-          job.summaries.push({
-            chapterNo: chapter.chapterNo,
-            summary: chapter.summary,
-            summarySource: 'llm',
-            skipped: true,
-            reason: chapter.summaryIdentityPending
-              ? '摘要已复用，身份关系抽取待重试'
-              : '摘要输入未变化，已复用',
-          });
-          job.processedChapters += 1;
-          continue;
-        }
-        const result = await this.summarizeChapterContent(chapter, projectId, job.id, (usage) => {
-          job.operationUsage = usage;
+          const patch: ChapterSummaryPatch = {
+            summary: generated.summary,
+            summarySource: generated.summarySource,
+            summaryInputFingerprint:
+              generated.summarySource === 'llm' ? inputFingerprint : undefined,
+            summaryIndexPending: true,
+            summaryIdentityPending: generated.summarySource === 'llm',
+            summaryUpdatedAt: this.nextSummaryUpdatedAt(current),
+            summaryContentVersion: discussionContentVersion(current),
+          };
+          return {
+            result: { ...current, ...patch },
+            chapter: patch,
+            job: recordReceipt({
+              chapterNo,
+              summary: generated.summary,
+              summarySource: generated.summarySource,
+            }),
+          };
         });
-        // 必须回到权威 store 重新取章：入参 chapter 可能是调用方传入的副本。
-        const current = this.knowledgeStore
-          .get(projectId)
-          ?.chapters.find((item) => item.chapterNo === chapterNo);
-        const changedWhileGenerating =
-          !current ||
-          current !== preparedChapter ||
-          summaryInputFingerprint(current) !== inputFingerprint ||
-          chapterSummaryFingerprint(current.summary ?? '') !== versionBefore ||
-          current.updatedAt.getTime() !== updatedAtBefore ||
-          current.summarySource !== sourceBefore ||
-          (current.summaryUpdatedAt?.getTime() ?? -1) !== (summaryUpdatedAtBefore ?? -1) ||
-          (current.summarySource === 'manual' && options?.confirmReplace !== true);
-        if (changedWhileGenerating) {
-          job.summaries.push({
-            chapterNo: chapter.chapterNo,
-            summary: current?.summary ?? chapter.summary,
-            summarySource: current?.summarySource ?? chapter.summarySource ?? 'fallback',
-            skipped: true,
-            reason: '摘要或章节版本在生成期间已变化',
-          });
-          job.processedChapters += 1;
-          continue;
+        if (saved) {
+          updatedAny = true;
+          await completeEffects(saved, i > 0, false);
         }
-        // 后续写回一律落在权威对象上，避免副本与 store 分叉。
-        chapter = current;
-        if (result.skipped) {
-          job.summaries.push({
-            chapterNo: chapter.chapterNo,
-            summary: chapter.summary,
-            summarySource: chapter.summarySource ?? 'fallback',
-            skipped: true,
-            reason: result.reason ?? '摘要更新未应用',
-          });
-          job.processedChapters += 1;
-          continue;
-        }
-        // 显式替换人工摘要时，模型结果必须通过三行模板校验；失败保留原文工摘要。
-        if (isManual && result.summarySource !== 'llm') {
-          job.summaries.push({
-            chapterNo: chapter.chapterNo,
-            summary: chapter.summary,
-            summarySource: 'manual',
-            skipped: true,
-            reason: 'AI 摘要未通过模板校验，已保留人工摘要',
-          });
-          job.processedChapters += 1;
-          continue;
-        }
-        chapter.summary = result.summary;
-        chapter.summarySource = result.summarySource;
-        chapter.summaryInputFingerprint =
-          result.summarySource === 'llm' ? inputFingerprint : undefined;
-        chapter.summaryIndexPending = true;
-        chapter.summaryIdentityPending = result.summarySource === 'llm';
-        updatedAny = true;
-        chapter.summaryUpdatedAt = new Date();
-        chapter.updatedAt = new Date();
-        chapter.summaryContentVersion = discussionContentVersion({
-          contentHash: chapter.contentHash,
-          updatedAt: chapter.updatedAt,
-        });
-        expectedBasis = summaryBasis();
-        await this.persistStateAndAwaitPgSync();
-        if (chapter.summaryIdentityPending) {
-          try {
-            await this.extractAndMergeIdentityRelationsFromChapter(projectId, chapter, {
-              throwOnRequestFailure: true,
-              isCurrent: isCurrentBasis,
-              operationId: job.id,
-              onUsage: (usage) => {
-                job.operationUsage = usage;
-              },
-            });
-            if (isCurrentBasis()) {
-              chapter.summaryIdentityPending = false;
-              await this.persistStateAndAwaitPgSync();
-            }
-          } catch {
-            // 留待下次批量任务重试。
-          }
-        }
-        await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, {
-          throttleBefore: i > 0,
-        });
-        if (isCurrentBasis()) {
-          chapter.summaryIndexPending = false;
-          await this.persistStateAndAwaitPgSync();
-        }
-        job.summaries.push({
-          chapterNo: chapter.chapterNo,
-          summary: result.summary,
-          summarySource: result.summarySource,
-          ...(chapter.summaryIdentityPending ? { reason: '身份关系抽取待重试' } : {}),
-        });
-        job.processedChapters += 1;
       }
-
-      if (updatedAny) {
-        knowledge.indexVersion += 1;
-        knowledge.lastIndexedAt = new Date();
-      }
-      job.status = 'completed';
-      job.completedAt = new Date();
     } catch (error) {
-      job.status = 'failed';
-      job.errorMessage = error instanceof Error ? error.message : '摘要生成失败';
-      job.completedAt = new Date();
+      if (error instanceof SummaryJobLeaseLostError) throw error;
+      const failed = {
+        ...job,
+        status: 'failed' as const,
+        operationUsage: usage,
+        errorMessage: error instanceof Error ? error.message : '摘要生成失败',
+        completedAt: new Date(),
+      };
+      return this.commitSummaryChange(projectId, undefined, () => ({
+        result: failed,
+        job: { record: failed },
+      }));
     }
-
-    this.persistState();
-    return job;
+    const completed = {
+      ...job,
+      status: 'completed' as const,
+      operationUsage: usage,
+      completedAt: new Date(),
+    };
+    return this.commitSummaryChange(projectId, undefined, () => ({
+      result: completed,
+      job: { record: completed },
+      indexedAt: updatedAny ? completed.completedAt : undefined,
+    }));
   }
 
   async retrieveDiscussionEntryHits(
@@ -8033,40 +10086,29 @@ export class ProjectsService implements OnModuleInit {
   private async indexChapterSummaryVector(
     projectId: string,
     chapter: ChapterRecord
-  ): Promise<void> {
+  ): Promise<boolean> {
     const summary = chapter.summary?.trim();
     if (!summary) {
-      return;
+      return false;
     }
     const title = chapter.title;
     const chapterNo = chapter.chapterNo;
-    const basis = JSON.stringify([
-      summaryInputFingerprint(chapter),
-      chapter.summary,
-      chapter.summarySource,
-      chapter.summaryUpdatedAt?.getTime(),
-    ]);
+    const basis = chapterSummaryBasis(chapter);
+    let indexed = false;
     const queue = (this.summaryIndexQueue ??= createAsyncSerialQueue());
     await queue.enqueue(async () => {
       const current = this.knowledgeStore
         .get(projectId)
         ?.chapters.find((item) => item.chapterNo === chapterNo);
-      if (
-        current !== chapter ||
-        JSON.stringify([
-          summaryInputFingerprint(current),
-          current.summary,
-          current.summarySource,
-          current.summaryUpdatedAt?.getTime(),
-        ]) !== basis
-      )
-        return;
+      if (!current || chapterSummaryBasis(current) !== basis) return;
       await axios.post(
         `${this.getRagOrchestratorUrl()}/api/projects/${projectId}/chapters/${chapterNo}/index-summary`,
         { title, summary },
         { timeout: 30000 }
       );
+      indexed = true;
     });
+    return indexed;
   }
 
   /** 批量写入向量库时限速 + 可重试（单章保存仍走 indexChapterSummaryVector） */
@@ -8074,7 +10116,7 @@ export class ProjectsService implements OnModuleInit {
     projectId: string,
     chapter: ChapterRecord,
     options?: { throttleBefore?: boolean }
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (options?.throttleBefore) {
       await sleep(resolveChapterSummaryIndexDelayMs());
     }
@@ -8085,8 +10127,7 @@ export class ProjectsService implements OnModuleInit {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        await this.indexChapterSummaryVector(projectId, chapter);
-        return;
+        return await this.indexChapterSummaryVector(projectId, chapter);
       } catch (error) {
         lastError = error;
         if (attempt >= maxRetries || !isRetryableChapterSummaryIndexError(error)) {
@@ -8099,27 +10140,73 @@ export class ProjectsService implements OnModuleInit {
     throw lastError;
   }
 
+  private nextSummaryUpdatedAt(chapter: ChapterRecord): Date {
+    return new Date(Math.max(Date.now(), (chapter.summaryUpdatedAt?.getTime() ?? 0) + 1));
+  }
+
+  private async finishSummaryIndex(
+    projectId: string,
+    chapter: ChapterRecord,
+    throttleBefore?: boolean
+  ): Promise<boolean> {
+    const indexed =
+      throttleBefore === undefined
+        ? await this.indexChapterSummaryVector(projectId, chapter)
+        : await this.indexChapterSummaryVectorWithRateLimit(projectId, chapter, { throttleBefore });
+    if (!indexed) return false;
+    const basis = chapterSummaryBasis(chapter);
+    return this.commitSummaryChange(projectId, chapter.chapterNo, (current) => {
+      if (!current || chapterSummaryBasis(current) !== basis) return { result: false };
+      return {
+        result: true,
+        ...(current.summaryIndexPending ? { chapter: { summaryIndexPending: false } } : {}),
+      };
+    });
+  }
+
   private async extractAndMergeIdentityRelationsFromChapter(
     projectId: string,
     chapter: ChapterRecord,
     options?: {
-      throwOnRequestFailure?: boolean;
-      isCurrent?: () => boolean;
       operationId?: string;
       onUsage?: (usage: AuthorOperationUsageSnapshot) => void;
+      job?: () => SummaryJobRecord;
     }
   ): Promise<void> {
-    if (!chapter.content.trim()) {
-      return;
-    }
+    const basis = chapterSummaryBasis(chapter);
+    const live = this.knowledgeStore
+      .get(projectId)
+      ?.chapters.find((item) => item.chapterNo === chapter.chapterNo);
+    if (!live?.summaryIdentityPending || chapterSummaryBasis(live) !== basis) return;
+    const candidates = await this.requestIdentityRelationsFromChapter(projectId, chapter, options);
+    await this.commitSummaryChange(projectId, chapter.chapterNo, (current, existing) => {
+      if (!current?.summaryIdentityPending || chapterSummaryBasis(current) !== basis)
+        return { result: undefined };
+      const merged = mergeIdentityRelationCandidates({
+        projectId,
+        chapterNo: chapter.chapterNo,
+        existing,
+        candidates,
+        personas: this.personasStore.get(projectId) ?? [],
+      });
+      const job = options?.job?.();
+      return {
+        result: undefined,
+        chapter: { summaryIdentityPending: false },
+        ...(merged.addedCount || merged.updatedCount ? { identityRelations: merged.records } : {}),
+        ...(job ? { job: { record: job } } : {}),
+      };
+    });
+  }
 
+  private async requestIdentityRelationsFromChapter(
+    projectId: string,
+    chapter: ChapterRecord,
+    options?: { operationId?: string; onUsage?: (usage: AuthorOperationUsageSnapshot) => void }
+  ): Promise<ReturnType<typeof parseExtractedIdentityRelationCandidates>> {
     const personas = this.personasStore.get(projectId) ?? [];
     const personaNames = personas.map((item) => item.name).filter(Boolean);
-    if (personaNames.length < 2) {
-      return;
-    }
-
-    let candidates;
+    if (!chapter.content.trim() || personaNames.length < 2) return [];
     try {
       const response = await axios.post<{
         relations?: unknown;
@@ -8138,38 +10225,16 @@ export class ProjectsService implements OnModuleInit {
         { timeout: 120000 }
       );
       if (response.data?.operationUsage) options?.onUsage?.(response.data.operationUsage);
-      candidates = parseExtractedIdentityRelationCandidates(
-        response.data?.relations ?? response.data
-      );
+      return parseExtractedIdentityRelationCandidates(response.data?.relations ?? response.data);
     } catch (error) {
       if (
         axios.isAxiosError<{ operationUsage?: AuthorOperationUsageSnapshot }>(error) &&
         error.response?.data?.operationUsage
-      )
+      ) {
         options?.onUsage?.(error.response.data.operationUsage);
-      if (options?.throwOnRequestFailure) throw error;
-      return;
+      }
+      throw error;
     }
-
-    if (candidates.length === 0 || (options?.isCurrent && !options.isCurrent())) {
-      return;
-    }
-
-    const existing = this.identityRelationsStore.get(projectId) ?? [];
-    const merged = mergeIdentityRelationCandidates({
-      projectId,
-      chapterNo: chapter.chapterNo,
-      existing,
-      candidates,
-      personas,
-    });
-
-    if (merged.addedCount === 0 && merged.updatedCount === 0) {
-      return;
-    }
-
-    this.identityRelationsStore.set(projectId, merged.records);
-    this.persistState();
   }
 
   private async summarizeChapterContent(
@@ -8252,32 +10317,38 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
+  private createDefaultProjectSettings(updatedAt = new Date()): ProjectSettings {
+    const settings: ProjectSettings = {
+      systemPromptText: '你是一位专业的小说写作助手，请保持设定一致与剧情连贯。',
+      activePersonaId: null,
+      chapterSummaryPromptCount: DEFAULT_CHAPTER_SUMMARY_PROMPT_COUNT,
+      chapterSummaryMemoryCount: DEFAULT_CHAPTER_SUMMARY_MEMORY_COUNT,
+      priorChapterTailChars: DEFAULT_PRIOR_CHAPTER_TAIL_CHARS,
+      contextExcerptMaxChars: DEFAULT_CONTEXT_EXCERPT_MAX_CHARS,
+      outlineMaxChars: DEFAULT_OUTLINE_MAX_CHARS,
+      personaProfileMaxChars: DEFAULT_PERSONA_PROFILE_MAX_CHARS,
+      relationMemoMaxChars: DEFAULT_RELATION_MEMO_MAX_CHARS,
+      generationTemperature: DEFAULT_GENERATION_TEMPERATURE,
+      updatePersonaOnSave: true,
+      generateRelationEventsOnSave: true,
+      parseStructuredInfoOnSave: true,
+      chapterOptimizeSegmentCharSize: DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE,
+      contentSafetyScanEnabled: true,
+      contentSafetyCustomRules: [],
+      chapterReviewRules: [],
+      writingStyleSamples: [],
+      generationWritingModel: null,
+      generationUtilityModel: null,
+      writingGenerationTemperature: null,
+      updatedAt,
+    };
+    this.patchSettingsDefaults(settings);
+    return settings;
+  }
+
   private ensureProjectState(projectId: string) {
     if (!this.settingsStore.has(projectId)) {
-      this.settingsStore.set(projectId, {
-        systemPromptText: '你是一位专业的小说写作助手，请保持设定一致与剧情连贯。',
-        activePersonaId: null,
-        chapterSummaryPromptCount: DEFAULT_CHAPTER_SUMMARY_PROMPT_COUNT,
-        chapterSummaryMemoryCount: DEFAULT_CHAPTER_SUMMARY_MEMORY_COUNT,
-        priorChapterTailChars: DEFAULT_PRIOR_CHAPTER_TAIL_CHARS,
-        contextExcerptMaxChars: DEFAULT_CONTEXT_EXCERPT_MAX_CHARS,
-        outlineMaxChars: DEFAULT_OUTLINE_MAX_CHARS,
-        personaProfileMaxChars: DEFAULT_PERSONA_PROFILE_MAX_CHARS,
-        relationMemoMaxChars: DEFAULT_RELATION_MEMO_MAX_CHARS,
-        generationTemperature: DEFAULT_GENERATION_TEMPERATURE,
-        updatePersonaOnSave: true,
-        generateRelationEventsOnSave: true,
-        parseStructuredInfoOnSave: true,
-        chapterOptimizeSegmentCharSize: DEFAULT_CHAPTER_OPTIMIZE_SEGMENT_CHAR_SIZE,
-        contentSafetyScanEnabled: true,
-        contentSafetyCustomRules: [],
-        chapterReviewRules: [],
-        writingStyleSamples: [],
-        generationWritingModel: null,
-        generationUtilityModel: null,
-        writingGenerationTemperature: null,
-        updatedAt: new Date(),
-      });
+      this.settingsStore.set(projectId, this.createDefaultProjectSettings());
     } else {
       this.patchSettingsDefaults(this.settingsStore.get(projectId)!);
     }
@@ -8294,8 +10365,6 @@ export class ProjectsService implements OnModuleInit {
         indexVersion: 0,
         lastIndexedAt: null,
       });
-    } else if (!this.knowledgeStore.get(projectId)!.workbenchStructuredByChapter) {
-      this.knowledgeStore.get(projectId)!.workbenchStructuredByChapter = {};
     }
 
     if (!this.indexJobsStore.has(projectId)) {
@@ -8448,34 +10517,11 @@ export class ProjectsService implements OnModuleInit {
     return drafts;
   }
 
-  /** 将历史误创建的空章节（仅 workbench 结构化）迁回草稿，避免章节列表出现空章 */
-  private migrateOrphanWorkbenchStructuredChapters(knowledge: KnowledgeRecord): boolean {
-    const drafts = this.ensureWorkbenchStructuredDrafts(knowledge);
-    const retained: ChapterRecord[] = [];
-
-    for (const chapter of knowledge.chapters) {
-      const defaultTitle = `第${chapter.chapterNo}章`;
-      const isOrphanWorkbenchStructured =
-        !chapter.content?.trim() &&
-        chapter.structuredInfo?.parseSource === 'workbench' &&
-        (!chapter.title?.trim() || chapter.title.trim() === defaultTitle);
-
-      if (isOrphanWorkbenchStructured && chapter.structuredInfo) {
-        drafts[chapter.chapterNo] = chapter.structuredInfo;
-        continue;
-      }
-      retained.push(chapter);
-    }
-
-    const changed = retained.length !== knowledge.chapters.length;
-    knowledge.chapters = retained;
-    return changed;
-  }
-
   private buildOrchestratorChapterContexts(
     knowledge: KnowledgeRecord,
     settings: { priorChapterTailChars: number; contextExcerptMaxChars: number }
   ) {
+    const { chapters, workbenchStructuredByChapter } = projectWorkbenchKnowledge(knowledge);
     const tailK = Math.max(settings.priorChapterTailChars, settings.contextExcerptMaxChars);
     const byNo = new Map<
       number,
@@ -8492,14 +10538,16 @@ export class ProjectsService implements OnModuleInit {
       }
     >();
 
-    for (const chapter of knowledge.chapters) {
+    for (const chapter of chapters) {
       byNo.set(chapter.chapterNo, {
         chapterNo: chapter.chapterNo,
         title: chapter.title,
         summary: chapter.summary || '',
         content: chapter.content,
         contentTail: sliceContentTail(chapter.content, tailK),
-        structuredMatchingText: resolveStructuredMatchingTextForSync(chapter.structuredInfo ?? {}),
+        structuredMatchingText: resolveStructuredMatchingTextForSync(
+          chapter.structuredInfo ?? workbenchStructuredByChapter[chapter.chapterNo] ?? {}
+        ),
         contentHash: chapter.contentHash,
         ...(chapter.summaryContentVersion
           ? { summaryContentVersion: chapter.summaryContentVersion }
@@ -8508,7 +10556,7 @@ export class ProjectsService implements OnModuleInit {
       });
     }
 
-    for (const [key, draft] of Object.entries(knowledge.workbenchStructuredByChapter ?? {})) {
+    for (const [key, draft] of Object.entries(workbenchStructuredByChapter)) {
       const chapterNo = Number(key);
       if (!Number.isFinite(chapterNo) || chapterNo <= 0 || byNo.has(chapterNo)) {
         continue;
@@ -8528,7 +10576,9 @@ export class ProjectsService implements OnModuleInit {
 
   private getProjectOrThrow(projectId: string) {
     this.assertProjectId(projectId);
-    const project = this.projects.find((item) => item.id === projectId);
+    const project =
+      this.projectCore?.scopedProject(projectId) ??
+      this.projects.find((item) => item.id === projectId);
     if (!project) {
       throw new NotFoundException(`未找到项目: ${projectId}`);
     }
@@ -8772,7 +10822,12 @@ export class ProjectsService implements OnModuleInit {
         systemPromptOverride: input.systemPromptOverride,
         context: input.context,
       },
-      { responseType: 'stream', timeout: 0, ...(input.signal ? { signal: input.signal } : {}) }
+      {
+        responseType: 'stream',
+        timeout: 0,
+        ...ragGatewayRequestOptions(input.projectId),
+        ...(input.signal ? { signal: input.signal } : {}),
+      }
     );
 
     const sseResult = await this.readOrchestratorGenerateSseStream(
@@ -8846,7 +10901,11 @@ export class ProjectsService implements OnModuleInit {
               : {}),
           },
         },
-        { responseType: 'stream', ...(input.signal ? { signal: input.signal } : {}) }
+        {
+          responseType: 'stream',
+          ...ragGatewayRequestOptions(input.projectId),
+          ...(input.signal ? { signal: input.signal } : {}),
+        }
       );
     } catch (error) {
       const message = await resolveUpstreamFailureMessage(error, '调用优化方案生成失败');
@@ -9013,7 +11072,12 @@ export class ProjectsService implements OnModuleInit {
               : {}),
           },
         },
-        { responseType: 'stream', timeout: 0, ...(input.signal ? { signal: input.signal } : {}) }
+        {
+          responseType: 'stream',
+          timeout: 0,
+          ...ragGatewayRequestOptions(input.projectId),
+          ...(input.signal ? { signal: input.signal } : {}),
+        }
       );
     } catch (error) {
       return {
@@ -9227,7 +11291,7 @@ export class ProjectsService implements OnModuleInit {
           traceId,
         },
       },
-      { responseType: 'stream' }
+      { responseType: 'stream', ...ragGatewayRequestOptions(projectId) }
     );
 
     const sseResult = await this.readOrchestratorGenerateSseStream(
@@ -9273,27 +11337,24 @@ export class ProjectsService implements OnModuleInit {
     return this.lastActingUserIdByProject.get(projectId);
   }
 
-  private async syncProjectContextToOrchestrator(
+  private buildOrchestratorContext(
     projectId: string,
     settings: ProjectSettings,
     personas: PersonaRecord[],
     knowledge: KnowledgeRecord,
-    usedRelationEvents: UsedRelationEventRecord[] = [],
-    actingUserId?: string,
-    signal?: AbortSignal
+    usedRelationEvents: UsedRelationEventRecord[],
+    userId?: string,
+    docs = this.documentsService.findAll(projectId)
   ) {
     const activePersona =
       personas.find((item) => item.id === settings.activePersonaId) ||
       personas.find((item) => item.status === 'published') ||
       null;
 
-    const docs = this.documentsService.findAll(projectId);
-
     const personaConsistencyNotes = this.buildPersonaGraphConsistencyNotes(projectId, personas);
     const identityRelations = this.identityRelationsStore.get(projectId) ?? [];
     const identityRelationMemory = buildIdentityRelationMemoryBlock(identityRelations, personas);
 
-    const userId = this.resolveActingUserIdForSync(projectId, actingUserId);
     let userGenerationPreferences: ReturnType<AuthService['getGenerationPreferences']> | undefined;
     if (userId) {
       try {
@@ -9303,69 +11364,94 @@ export class ProjectsService implements OnModuleInit {
       }
     }
 
+    return {
+      systemPromptText: this.promptTemplatesService.resolveProjectSystemPromptText(projectId),
+      taskPrompts: this.taskPromptsService.getEffectivePublishedTaskPromptsMap(projectId),
+      personaProfile: activePersona
+        ? `${activePersona.name}\n人物设定：${activePersona.profile}${
+            activePersona.chapterStates?.length ? '' : `\n当前状态：${activePersona.state}`
+          }`
+        : '未配置人物设定',
+      outlineSummary: knowledge.outlineSummary,
+      chapterSummaryPromptCount: settings.chapterSummaryPromptCount,
+      chapterSummaryMemoryCount: settings.chapterSummaryMemoryCount,
+      priorChapterTailChars: settings.priorChapterTailChars,
+      contextExcerptMaxChars: settings.contextExcerptMaxChars,
+      outlineMaxChars: settings.outlineMaxChars,
+      personaProfileMaxChars: settings.personaProfileMaxChars,
+      relationMemoMaxChars: settings.relationMemoMaxChars,
+      generationTemperature: settings.generationTemperature,
+      contentSafetyScanEnabled: settings.contentSafetyScanEnabled !== false,
+      contentSafetyCustomRules: settings.contentSafetyCustomRules,
+      generationWritingModel: settings.generationWritingModel ?? null,
+      generationUtilityModel: settings.generationUtilityModel ?? null,
+      writingGenerationTemperature: settings.writingGenerationTemperature ?? null,
+      ...(userGenerationPreferences ? { userGenerationPreferences } : {}),
+      chapters: this.buildOrchestratorChapterContexts(knowledge, settings),
+      knowledgeDocuments: docs.map((doc) => ({
+        id: doc.id,
+        title: doc.title,
+        content: doc.content,
+        docType: doc.docType,
+        personaId: doc.personaId ?? null,
+      })),
+      selectedRelationMemory: buildRelationMemoryBlock(usedRelationEvents),
+      identityRelationMemory,
+      usedRelationEvents,
+      personaConsistencyNotes,
+      personas: personas.map((persona) => ({
+        id: persona.id,
+        name: persona.name,
+        profile: persona.profile,
+        state: persona.state,
+        status: persona.status,
+        chapterStates: persona.chapterStates?.map((record) => ({
+          chapterNo: record.chapterNo,
+          appeared: record.appeared,
+          snapshot: record.snapshot,
+          summaryLine: record.summaryLine,
+          ...(record.sourceContentHash ? { sourceContentHash: record.sourceContentHash } : {}),
+          updatedAt: record.updatedAt,
+        })),
+      })),
+      writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map(
+        (item) => ({
+          ...item,
+        })
+      ),
+      writingStyleGuide: sanitizeWritingStyleGuide(
+        settings.writingStyleGuide ?? emptyWritingStyleGuide()
+      ),
+    };
+  }
+
+  private async syncProjectContextToOrchestrator(
+    projectId: string,
+    settings: ProjectSettings,
+    personas: PersonaRecord[],
+    knowledge: KnowledgeRecord,
+    usedRelationEvents: UsedRelationEventRecord[] = [],
+    actingUserId?: string,
+    signal?: AbortSignal
+  ) {
+    signal?.throwIfAborted();
+    const userId = this.resolveActingUserIdForSync(projectId, actingUserId);
     try {
+      const docs = usePostgresPersistence()
+        ? await this.documentsService.readProjectDocuments(projectId)
+        : undefined;
       await axios.post(
-        `${this.getRagOrchestratorUrl()}/api/projects/${projectId}/context`,
-        {
-          systemPromptText: this.promptTemplatesService.resolveProjectSystemPromptText(projectId),
-          taskPrompts: this.taskPromptsService.getEffectivePublishedTaskPromptsMap(projectId),
-          personaProfile: activePersona
-            ? `${activePersona.name}\n人物设定：${activePersona.profile}${
-                activePersona.chapterStates?.length ? '' : `\n当前状态：${activePersona.state}`
-              }`
-            : '未配置人物设定',
-          outlineSummary: knowledge.outlineSummary,
-          chapterSummaryPromptCount: settings.chapterSummaryPromptCount,
-          chapterSummaryMemoryCount: settings.chapterSummaryMemoryCount,
-          priorChapterTailChars: settings.priorChapterTailChars,
-          contextExcerptMaxChars: settings.contextExcerptMaxChars,
-          outlineMaxChars: settings.outlineMaxChars,
-          personaProfileMaxChars: settings.personaProfileMaxChars,
-          relationMemoMaxChars: settings.relationMemoMaxChars,
-          generationTemperature: settings.generationTemperature,
-          contentSafetyScanEnabled: settings.contentSafetyScanEnabled !== false,
-          contentSafetyCustomRules: settings.contentSafetyCustomRules,
-          generationWritingModel: settings.generationWritingModel ?? null,
-          generationUtilityModel: settings.generationUtilityModel ?? null,
-          writingGenerationTemperature: settings.writingGenerationTemperature ?? null,
-          ...(userGenerationPreferences ? { userGenerationPreferences } : {}),
-          chapters: this.buildOrchestratorChapterContexts(knowledge, settings),
-          knowledgeDocuments: docs.map((doc) => ({
-            id: doc.id,
-            title: doc.title,
-            content: doc.content,
-            docType: doc.docType,
-            personaId: doc.personaId ?? null,
-          })),
-          selectedRelationMemory: buildRelationMemoryBlock(usedRelationEvents),
-          identityRelationMemory,
+        `${this.getRagOrchestratorUrl()}/api/projects/${encodeURIComponent(projectId)}/context`,
+        this.buildOrchestratorContext(
+          projectId,
+          settings,
+          personas,
+          knowledge,
           usedRelationEvents,
-          personaConsistencyNotes,
-          personas: personas.map((persona) => ({
-            id: persona.id,
-            name: persona.name,
-            profile: persona.profile,
-            state: persona.state,
-            status: persona.status,
-            chapterStates: persona.chapterStates?.map((record) => ({
-              chapterNo: record.chapterNo,
-              appeared: record.appeared,
-              snapshot: record.snapshot,
-              summaryLine: record.summaryLine,
-              ...(record.sourceContentHash ? { sourceContentHash: record.sourceContentHash } : {}),
-              updatedAt: record.updatedAt,
-            })),
-          })),
-          writingStyleSamples: sanitizeWritingStyleSamples(settings.writingStyleSamples).map(
-            (item) => ({
-              ...item,
-            })
-          ),
-          writingStyleGuide: sanitizeWritingStyleGuide(
-            settings.writingStyleGuide ?? emptyWritingStyleGuide()
-          ),
-        },
-        { timeout: 120_000, ...(signal ? { signal } : {}) }
+          userId,
+          docs
+        ),
+        { timeout: 120_000, ...ragGatewayRequestOptions(), ...(signal ? { signal } : {}) }
       );
     } catch (error) {
       const code = axios.isAxiosError(error) ? error.code : undefined;
@@ -9430,21 +11516,16 @@ export class ProjectsService implements OnModuleInit {
     }
   }
 
-  private relinkRelationEventsForProject(projectId: string) {
-    const personas = this.personasStore.get(projectId)!;
-    const events = this.relationEventsStore.get(projectId)!.filter((event) => !event.deletedAt);
-    relinkAllRelationEvents(personas, events);
-  }
-
   private buildPersonaGraphConsistencyNotes(
     projectId: string,
     personas: PersonaRecord[]
   ): Array<{ level: 'warning'; message: string }> {
     const knowledge = this.knowledgeStore.get(projectId);
-    if (!knowledge || knowledge.chapters.length === 0) {
+    const chapters = knowledge?.chapters.filter((chapter) => !isLegacyWorkbenchChapter(chapter));
+    if (!chapters?.length) {
       return [];
     }
-    const maxChapterNo = Math.max(...knowledge.chapters.map((chapter) => chapter.chapterNo));
+    const maxChapterNo = Math.max(...chapters.map((chapter) => chapter.chapterNo));
     const warnings = detectAbsentPersonaWarnings(personas, maxChapterNo);
     return buildAbsentPersonaConsistencyNotes(warnings);
   }
@@ -9452,11 +11533,8 @@ export class ProjectsService implements OnModuleInit {
   private async bootstrapPersonasAfterImport(
     projectId: string,
     importedChapters: ChapterRecord[],
-    options?: { autoExtractRelationEvents?: boolean }
+    options?: { autoExtractRelationEvents?: boolean; userId?: string }
   ): Promise<ChapterImportPersonaBootstrap> {
-    const knowledge = this.knowledgeStore.get(projectId)!;
-    const personas = this.personasStore.get(projectId)!;
-    const existingNames = personas.map((persona) => persona.name);
     const candidateNames = new Set<string>();
     let createdRelationEventCount = 0;
     const shouldExtractRelationEvents = options?.autoExtractRelationEvents !== false;
@@ -9470,7 +11548,9 @@ export class ProjectsService implements OnModuleInit {
           const result = await this.generateChapterRelationEvents(
             projectId,
             chapter.chapterNo,
-            undefined
+            options?.userId,
+            chapter.contentHash ?? hashChapterContent(chapter.content),
+            chapter.chapterId
           );
           createdRelationEventCount += result.createdCount;
           for (const event of result.events) {
@@ -9486,47 +11566,67 @@ export class ProjectsService implements OnModuleInit {
       }
     }
 
-    const createdPersonas: Array<{ id: string; name: string }> = [];
-    const roster = () => personas.map((persona) => ({ id: persona.id, name: persona.name }));
-    for (const rawName of candidateNames) {
-      const name = rawName.trim();
-      if (!name || existingNames.some((item) => item.trim() === name)) {
-        continue;
-      }
-      const chapterHits = countChapterAppearancesForName(knowledge.chapters, name, roster());
-      if (chapterHits < IMPORT_AUTO_PERSONA_MIN_CHAPTER_COUNT) {
-        continue;
-      }
-
-      const now = new Date();
-      const persona: PersonaRecord = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name,
-        profile: '由导入小说自动创建，请补充详细设定',
-        state: '待更新',
-        status: 'draft',
-        ...createEmptyPersonaGraphFields(),
-        createdAt: now,
-        updatedAt: now,
-      };
-      personas.push(persona);
-      existingNames.push(name);
-      createdPersonas.push({ id: persona.id, name: persona.name });
-    }
-
-    rebuildPersonaAppearancesFromChapters(personas, knowledge.chapters);
-
-    const suspectedNameConflicts = findSimilarPersonaNameConflicts(
-      [...candidateNames],
-      personas.map((persona) => persona.name)
-    );
-
-    return {
-      createdPersonaCount: createdPersonas.length,
+    const emptyResult = {
+      createdPersonaCount: 0,
       createdRelationEventCount,
-      suspectedNameConflicts,
-      createdPersonas,
+      suspectedNameConflicts: [],
+      createdPersonas: [],
     };
+    if (!candidateNames.size) return emptyResult;
+    try {
+      const knowledge = usePostgresPersistence()
+        ? await this.readChapterKnowledgeFromPostgres(projectId)
+        : this.knowledgeStore.get(projectId)!;
+      const chapters = projectWorkbenchKnowledge(knowledge).chapters;
+      return await this.commitProjectGraph(
+        projectId,
+        ({ personas, relationEvents }) => {
+          const createdPersonas: Array<{ id: string; name: string }> = [];
+          const names = new Set(personas.map(({ name }) => name.trim()));
+          for (const rawName of candidateNames) {
+            const name = rawName.trim();
+            if (!name || names.has(name)) continue;
+            const roster = personas.map(({ id, name }) => ({ id, name }));
+            const chapterHits = countChapterAppearancesForName(chapters, name, roster);
+            if (chapterHits < IMPORT_AUTO_PERSONA_MIN_CHAPTER_COUNT) continue;
+
+            const now = new Date();
+            const persona: PersonaRecord = {
+              id: randomUUID(),
+              name,
+              profile: '由导入小说自动创建，请补充详细设定',
+              state: '待更新',
+              status: 'draft',
+              ...createEmptyPersonaGraphFields(),
+              createdAt: now,
+              updatedAt: now,
+            };
+            rebuildPersonaAppearancesFromChapters([persona], chapters);
+            personas.push(persona);
+            names.add(name);
+            createdPersonas.push({ id: persona.id, name });
+            for (const event of relationEvents) {
+              if (!event.deletedAt && (event.protagonist === name || event.counterparty === name)) {
+                linkRelationEventToPersonas(event, personas);
+              }
+            }
+          }
+          return {
+            createdPersonaCount: createdPersonas.length,
+            createdRelationEventCount,
+            suspectedNameConflicts: findSimilarPersonaNameConflicts(
+              [...candidateNames],
+              [...names]
+            ),
+            createdPersonas,
+          };
+        },
+        { userId: options?.userId }
+      );
+    } catch (error) {
+      console.warn('[import] 人物补齐未提交', error);
+      return emptyResult;
+    }
   }
 
   private normalizeRelationEventInput(
@@ -9580,7 +11680,8 @@ export class ProjectsService implements OnModuleInit {
 
   private resolveSelectedRelationEvents(
     projectId: string,
-    selectedEventIds?: string[]
+    selectedEventIds?: string[],
+    committedEvents?: RelationEventRecord[]
   ): UsedRelationEventRecord[] {
     const normalizedIds = normalizeSelectedEventIds(selectedEventIds);
     if (normalizedIds.length === 0) {
@@ -9593,7 +11694,7 @@ export class ProjectsService implements OnModuleInit {
     }
 
     this.ensureProjectState(projectId);
-    const events = this.relationEventsStore.get(projectId)!;
+    const events = committedEvents ?? this.relationEventsStore.get(projectId)!;
     const resolved: UsedRelationEventRecord[] = [];
 
     for (const eventId of normalizedIds) {

@@ -6,7 +6,7 @@
  *   pnpm exec tsx scripts/eval/gs-r/run-gs-r.ts --fail-on-threshold
  *
  * 可选 live（依赖本机 orchestrator + 向量，默认不启用）：
- *   GS_R_LIVE=1 RAG_ORCHESTRATOR_URL=http://localhost:3001 pnpm eval:gs-r
+ *   GS_R_LIVE=1 API_BASE_URL=http://localhost:3000 pnpm eval:gs-r
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -57,7 +57,9 @@ const REPORT_DIR = join(__dirname, 'reports');
 function parseArgs(argv: string[]) {
   const failOnThreshold = argv.includes('--fail-on-threshold');
   const goldenArg = argv.find((a) => a.startsWith('--golden='));
-  const goldenPath = goldenArg ? resolve(ROOT, goldenArg.slice('--golden='.length)) : DEFAULT_GOLDEN;
+  const goldenPath = goldenArg
+    ? resolve(ROOT, goldenArg.slice('--golden='.length))
+    : DEFAULT_GOLDEN;
   return { failOnThreshold, goldenPath };
 }
 
@@ -126,7 +128,9 @@ function runOfflineStructured(golden: GoldenFile, ks: number[]): GsRItemResult[]
 }
 
 async function runLivePreview(golden: GoldenFile, ks: number[]): Promise<GsRItemResult[]> {
-  const base = (process.env.RAG_ORCHESTRATOR_URL || 'http://localhost:3001').replace(/\/$/, '');
+  const base = (process.env.API_BASE_URL || 'http://localhost:3000').replace(/\/$/, '');
+  const accessToken = process.env.GS_R_ACCESS_TOKEN?.trim();
+  if (!accessToken) throw new Error('GS_R_ACCESS_TOKEN is required for live preview');
   const results: GsRItemResult[] = [];
 
   for (const item of golden.items) {
@@ -152,24 +156,15 @@ async function runLivePreview(golden: GoldenFile, ks: number[]): Promise<GsRItem
       // AQ-360：live 回归按 golden 样本的 mode 强制单路径，避免默认 hybrid 混入向量噪声导致结果不确定
       retrievalMode: item.mode === 'vector' ? 'vector_only' : 'structured_only',
       prompt: item.structuredMatchingText || item.id,
-      projectCtx: {
-        outlineSummary: '',
-        personaProfile: '',
-        chapters: [
-          {
-            chapterNo: item.chapterNo,
-            title: `第${item.chapterNo}章`,
-            summary: '',
-            structuredMatchingText: item.structuredMatchingText || '',
-          },
-        ],
-        knowledgeDocuments: golden.corpus.knowledgeDocuments,
-      },
     };
 
     const res = await fetch(`${base}/api/preview-retrieval`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${accessToken}`,
+      },
+      redirect: 'error',
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -219,9 +214,7 @@ async function main() {
     throw new Error(`GS-R golden 样本不足 30 条：当前 ${golden.items.length}`);
   }
 
-  const results = live
-    ? await runLivePreview(golden, ks)
-    : runOfflineStructured(golden, ks);
+  const results = live ? await runLivePreview(golden, ks) : runOfflineStructured(golden, ks);
 
   const report = aggregateMetrics({
     datasetVersion: golden.version,

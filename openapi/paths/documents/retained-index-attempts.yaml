@@ -1,0 +1,54 @@
+post:
+  tags:
+    - Documents
+  summary: Read the current vector retention scope for a batch of documents
+  description: >
+    Internal Worker endpoint. Returns only committed active and published attempt
+    IDs for the requested documents in the specified project. Deleted project
+    and document IDs are omitted. A null published ID retains the legacy
+    unversioned representation of an existing document.
+  security:
+    - DocumentWorkerToken: []
+  parameters:
+    - name: projectId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [documentIds]
+          properties:
+            documentIds:
+              type: array
+              minItems: 1
+              maxItems: 128
+              items: { type: string, minLength: 1 }
+  responses:
+    '200':
+      description: Committed attempt IDs for existing documents in the requested project
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, publishedIndexAttemptId, activeIndexAttemptId]
+                      properties:
+                        id: { type: string }
+                        publishedIndexAttemptId: { type: string, nullable: true }
+                        activeIndexAttemptId: { type: string, nullable: true }
+    '400':
+      $ref: '../../openapi.yaml#/components/responses/DocumentInvalidRequest'
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'

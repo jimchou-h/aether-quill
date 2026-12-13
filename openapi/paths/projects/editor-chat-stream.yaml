@@ -8,10 +8,10 @@ post:
     from the caller's session), reads that chapter's latest full text and the persona cards that
     match it, and streams the answer with the project's currently effective system prompt.
 
-    When no chapter anchor exists, the response still uses SSE but the stream contains a guidance
-    answer asking the author to name a chapter; the model is not called. A missing chapter returns
-    the standard not-found error before headers are sent; a project access violation returns the
-    standard forbidden error and no project material is sent to the model.
+    The server checks project membership first, then validates the question before opening the
+    stream. Missing project access returns JSON 404. A missing chapter also returns JSON 404.
+    Invalid questions from members return JSON 400. A valid question without a chapter anchor
+    receives SSE guidance asking the author to name a chapter.
 
     Read-only by contract: this endpoint never modifies chapters, persona cards or prompts.
   security:
@@ -38,26 +38,20 @@ post:
           schema:
             type: string
     '400':
-      description: Invalid request (empty question)
+      description: A nonblank question of at most 20,000 characters is required
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
-    '403':
-      description: No access to the project
-      content:
-        application/json:
-          schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project or referenced chapter not found
+      description: Project is missing or outside the caller's scope, or the referenced chapter is missing
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

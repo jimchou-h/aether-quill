@@ -19,6 +19,13 @@ test('editor chat stream path is registered and refed', () => {
     /\$ref: '\.\.\/\.\.\/openapi\.yaml#\/components\/schemas\/EditorChatStreamRequest'/
   );
   assert.match(body, /text\/event-stream/);
+  for (const status of [400, 401, 404]) {
+    assert.match(
+      body,
+      new RegExp(`'${status}':[\\s\\S]*?application/json:[\\s\\S]*?ErrorResponse`)
+    );
+  }
+  assert.doesNotMatch(body, /'403':/);
 });
 
 test('EditorChatStreamRequest schema locks required fields and history bounds', () => {
@@ -31,7 +38,7 @@ test('EditorChatStreamRequest schema locks required fields and history bounds', 
   assert.match(required[1], /\bquestion\b/);
   assert.doesNotMatch(required[1], /\bhistory\b/);
   assert.doesNotMatch(required[1], /\bcurrentChapterNo\b/);
-  assert.match(schema, /question:[\s\S]*?maxLength: \d{3,}/);
+  assert.match(schema, /question:[\s\S]*?maxLength: 20000\b/);
   assert.match(schema, /maxItems: 24/);
   assert.match(schema, /enum:[\s\S]*?user[\s\S]*?assistant/);
   assert.match(schema, /currentChapterNo:[\s\S]*?minimum: 1/);

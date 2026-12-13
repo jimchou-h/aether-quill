@@ -2,7 +2,7 @@ get:
   tags:
     - Documents
   summary: List documents
-  description: Get all documents for a project
+  description: List documents as an owner, editor, or viewer of this project
   security:
     - BearerAuth: []
   parameters:
@@ -11,7 +11,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Documents retrieved
@@ -19,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -31,19 +30,19 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project not found
+      description: Project not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 post:
   tags:
     - Documents
   summary: Create document
-  description: Create a new document in a project
+  description: Create a document as the project owner or editor and durably schedule its first index
   security:
     - BearerAuth: []
   parameters:
@@ -52,7 +51,6 @@ post:
       required: true
       schema:
         type: string
-        format: uuid
   requestBody:
     required: true
     content:
@@ -82,7 +80,7 @@ post:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -92,16 +90,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project not found
+      description: Project not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

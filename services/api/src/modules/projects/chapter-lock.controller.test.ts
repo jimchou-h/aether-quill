@@ -7,7 +7,6 @@ import { ProjectsController } from './projects.controller';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import type { ProjectsService } from './projects.service';
 import type { ChapterAutoLoopService } from './chapter-auto-loop.service';
-import type { DocumentsService } from '../documents/documents.service';
 
 function handlerOf(method: string): (...args: unknown[]) => unknown {
   const descriptor = Object.getOwnPropertyDescriptor(ProjectsController.prototype, method);
@@ -35,11 +34,7 @@ test('锁定处理器把章号转数值并透传 isLocked 与 userId', async () 
     },
   } as unknown as ProjectsService;
 
-  const controller = new ProjectsController(
-    stub,
-    {} as unknown as ChapterAutoLoopService,
-    {} as unknown as DocumentsService
-  );
+  const controller = new ProjectsController(stub, {} as ChapterAutoLoopService);
   const result = await controller.setChapterLock('p1', '3', { isLocked: true }, {
     user: { userId: 'u1', email: 'e', name: 'n' },
   } as never);

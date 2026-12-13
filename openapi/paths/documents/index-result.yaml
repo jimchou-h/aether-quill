@@ -1,0 +1,62 @@
+put:
+  tags: [Documents]
+  summary: Commit the result of the Worker assignment
+  description: A result can change the document only if the project, document, version and attempt match its current indexing assignment.
+  security:
+    - DocumentWorkerToken: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema: { type: string }
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [projectId, version, attemptId, status]
+          properties:
+            projectId: { type: string, minLength: 1 }
+            version: { type: integer, minimum: 1 }
+            attemptId: { type: string, minLength: 1 }
+            status: { type: string, enum: [completed, failed] }
+            errorMessage: { type: string }
+            chunks:
+              type: array
+              items:
+                type: object
+                required: [id, content]
+                properties:
+                  id: { type: string, minLength: 1 }
+                  content: { type: string }
+                  embedding:
+                    type: array
+                    items: { type: number }
+                  metadata:
+                    type: object
+                    additionalProperties: true
+  responses:
+    '200':
+      description: Current assignment result committed
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/Document'
+    '400':
+      $ref: '../../openapi.yaml#/components/responses/DocumentInvalidRequest'
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'
+    '409':
+      description: Document changed concurrently (1206). Check the assignment again before retrying.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

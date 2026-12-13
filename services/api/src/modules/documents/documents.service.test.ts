@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it, before, after, mock } from 'node:test';
 import axios from 'axios';
 import { BadRequestException } from '@nestjs/common';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeDocType } from './documents-type.util';
@@ -35,6 +35,7 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
 
     const projectsServiceStub = {
       findOne: (projectId: string) => ({ id: projectId }),
+      checkAccess: () => undefined,
       getPersonas: () => [{ id: KNOWN_PERSONA_ID, name: '林晚' }],
     };
     service = new DocumentsService(projectsServiceStub as never, {} as never);
@@ -270,25 +271,79 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
   it('does not infer a published version for a legacy unversioned callback', async () => {
     const doc = await service.create(PROJECT_ID, { title: 'Legacy', content: 'Old' });
     try {
-      await service.commitIndexResult(doc.id, {
+      const path = join(tempDir, 'data', 'documents.json');
+      const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+      const saved = snapshot.documents.find((item: { id: string }) => item.id === doc.id);
+      delete saved.indexAttemptId;
+      delete saved.indexAttemptVersion;
+      delete saved.versionedIndexing;
+      writeFileSync(path, JSON.stringify(snapshot));
+      const restored = new DocumentsService(
+        { findOne: (id: string) => ({ id }) } as never,
+        {} as never
+      );
+      const published = await restored.commitIndexResult(doc.id, {
         status: 'completed',
         chunks: [{ id: 'old', content: 'Old', metadata: { publishedIndexVersion: 999 } }],
       });
-      assert.equal(doc.publishedIndexVersion, null);
-      assert.equal(service.getChunks(doc.id)[0].metadata.publishedIndexVersion, undefined);
+      assert.equal(published.publishedIndexVersion, null);
+      assert.equal(restored.getChunks(doc.id)[0].metadata.publishedIndexVersion, undefined);
     } finally {
       await service.remove(doc.id);
+    }
+  });
+
+  it('restores the committed JSON attempt when the API restarts before dispatch', async () => {
+    let received!: (value: { version: number; attemptId: string }) => void;
+    const dispatch = new Promise<{ version: number; attemptId: string }>((resolve) => {
+      received = resolve;
+    });
+    const post = mock.method(
+      axios,
+      'post',
+      async (
+        _url: string,
+        data: {
+          version: number;
+          attemptId: string;
+        }
+      ) => {
+        received(data);
+        return { data: {} } as never;
+      }
+    );
+    const doc = await service.create(PROJECT_ID, { title: 'Recover', content: 'Saved' });
+    const restored = new DocumentsService(
+      {
+        findOne: (id: string) => ({ id }),
+        getPendingJsonProjectDocumentCleanup: () => [],
+      } as never,
+      {} as never
+    );
+    try {
+      assert.equal(post.mock.callCount(), 0);
+      assert.ok(doc.indexAttemptId);
+      await restored.onModuleInit();
+      const receipt = await dispatch;
+      assert.equal(receipt.version, doc.version);
+      assert.equal(receipt.attemptId, doc.indexAttemptId);
+    } finally {
+      restored.onModuleDestroy();
+      await service.remove(doc.id);
+      post.mock.restore();
     }
   });
 
   it('exposes unknown and known published versions in list and detail reads', async () => {
     const doc = await service.create(PROJECT_ID, { title: 'Read', content: 'Content' });
     const controller = new DocumentsController(service);
+    const request = { user: { userId: 'owner' } };
     const post = mock.method(axios, 'post', async () => ({ data: {} }) as never);
     try {
-      assert.equal(controller.findOne(doc.id).publishedIndexVersion, null);
+      assert.equal((await controller.findOne(doc.id, request)).publishedIndexVersion, null);
       assert.equal(
-        controller.findAll(PROJECT_ID).find((item) => item.id === doc.id)?.publishedIndexVersion,
+        (await controller.findAll(PROJECT_ID, request)).find((item) => item.id === doc.id)
+          ?.publishedIndexVersion,
         null
       );
       await service.reindex(doc.id);
@@ -299,9 +354,10 @@ describe('DocumentsService personaId persistence (AQ-364)', () => {
         attemptId: doc.indexAttemptId!,
         chunks: [],
       });
-      assert.equal(controller.findOne(doc.id).publishedIndexVersion, version);
+      assert.equal((await controller.findOne(doc.id, request)).publishedIndexVersion, version);
       assert.equal(
-        controller.findAll(PROJECT_ID).find((item) => item.id === doc.id)?.publishedIndexVersion,
+        (await controller.findAll(PROJECT_ID, request)).find((item) => item.id === doc.id)
+          ?.publishedIndexVersion,
         version
       );
     } finally {

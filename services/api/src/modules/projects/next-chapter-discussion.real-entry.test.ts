@@ -10,6 +10,7 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
+import { verifyDocumentScope } from '../auth/document-scope';
 import { NextChapterDiscussionController } from './next-chapter-discussion.controller';
 import {
   NextChapterDiscussionService,
@@ -17,6 +18,20 @@ import {
   type NextChapterDiscussionProjectsPort,
 } from './next-chapter-discussion.service';
 import type { AuthorOperationUsageDetails } from './projects.service';
+
+const GATEWAY_TOKEN = 'synthetic-discussion-gateway-token';
+const ragJsonHeaders = {
+  'Content-Type': 'application/json',
+  'x-aq-rag-gateway-token': GATEWAY_TOKEN,
+};
+const previousGatewayToken = process.env.RAG_GATEWAY_TOKEN;
+test.before(() => {
+  process.env.RAG_GATEWAY_TOKEN = GATEWAY_TOKEN;
+});
+test.after(() => {
+  if (previousGatewayToken === undefined) delete process.env.RAG_GATEWAY_TOKEN;
+  else process.env.RAG_GATEWAY_TOKEN = previousGatewayToken;
+});
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1');
@@ -31,7 +46,8 @@ async function close(server: Server): Promise<void> {
 async function startOrchestrator(
   testContext: TestContext,
   provider: Server,
-  historicalTraces: unknown[] = []
+  historicalTraces: unknown[] = [],
+  documentsToken?: string
 ): Promise<string> {
   testContext.after(() => close(provider));
   const providerPort = await listen(provider);
@@ -57,6 +73,7 @@ async function startOrchestrator(
   Object.assign(env, {
     NODE_ENV: 'test',
     RAG_ORCHESTRATOR_PORT: String(orchestratorPort),
+    RAG_GATEWAY_TOKEN: GATEWAY_TOKEN,
     DEEPSEEK_API_URL: `${providerUrl}/v1`,
     SILICONFLOW_API_URL: `${providerUrl}/v1`,
     PROVIDER_API_KEY: 'discussion-test-only',
@@ -66,6 +83,7 @@ async function startOrchestrator(
     EMBEDDING_API_KEY: 'discussion-test-only',
     EMBEDDING_API_BASE: `${providerUrl}/v1`,
     API_BASE_URL: providerUrl,
+    ...(documentsToken ? { DOCS_RAG_TOKEN: documentsToken } : {}),
     NO_PROXY: '127.0.0.1,localhost',
   });
   const child = spawn(
@@ -137,7 +155,7 @@ test('重连后按操作查询已送出的请求和用量，项目间隔离', as
   const generate = (phase: string, signal: AbortSignal) =>
     fetch(`${base}/api/generate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: ragJsonHeaders,
       body: JSON.stringify({
         projectId,
         operationId,
@@ -319,7 +337,16 @@ test('整理大纲保留可用内容，并从暂时故障恢复', async (testCon
 });
 
 test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普通向量', async (testContext) => {
+  const projectId = 'discussion-stale-card';
+  const documentsToken = 'synthetic-discussion-docs-token';
+  const previousSigningSecret = process.env.DOCS_SCOPE_SIGNING_SECRET;
+  testContext.after(() => {
+    if (previousSigningSecret === undefined) delete process.env.DOCS_SCOPE_SIGNING_SECRET;
+    else process.env.DOCS_SCOPE_SIGNING_SECRET = previousSigningSecret;
+  });
+  process.env.DOCS_SCOPE_SIGNING_SECRET = 'synthetic-discussion-scope-signing-key';
   const modelRequests: string[] = [];
+  let authorizedDocumentRequests = 0;
   const staleTitle = '旧标题正文：周鸣从不离开钟楼。';
   const staleVector = '旧向量正文：周鸣有一份暗号册。';
   const currentTitle = '当前标题正文：河埠有两艘渡船。';
@@ -345,7 +372,17 @@ test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普�
       res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }));
       return;
     }
-    if (req.url === '/api/projects/discussion-stale-card/documents') {
+    if (req.url === `/api/internal/projects/${projectId}/documents/published-index`) {
+      const grant = req.headers['x-aq-docs-scope'];
+      if (
+        req.headers['x-aq-rag-token'] !== documentsToken ||
+        typeof grant !== 'string' ||
+        !verifyDocumentScope(grant, projectId)
+      ) {
+        res.writeHead(401).end('{}');
+        return;
+      }
+      authorizedDocumentRequests++;
       res.end(
         JSON.stringify({
           code: 0,
@@ -376,11 +413,10 @@ test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普�
     }
     res.writeHead(404).end('{}');
   });
-  const orchestratorUrl = await startOrchestrator(testContext, provider);
-  const projectId = 'discussion-stale-card';
+  const orchestratorUrl = await startOrchestrator(testContext, provider, [], documentsToken);
   const snapshot = await fetch(`${orchestratorUrl}/api/projects/${projectId}/context`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ragJsonHeaders,
     body: JSON.stringify({
       chapters: [{ chapterNo: 1, structuredMatchingText: '周鸣旧档案，河埠渡船' }],
       knowledgeDocuments: [
@@ -432,6 +468,7 @@ test('讨论与整理最终入模时剔除已删除角色卡的旧标题和普�
   const outline = await discussion.organizeOutline(input);
 
   assert.equal(modelRequests.length, 2);
+  assert.ok(authorizedDocumentRequests >= 2);
   for (const request of modelRequests) {
     assert.ok(!request.includes(staleTitle));
     assert.ok(!request.includes(staleVector));
@@ -470,7 +507,7 @@ test('讨论和整理最终请求开启思考，保留较长会话并只带入�
   }));
   await fetch(`${url}/api/projects/selected/context`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ragJsonHeaders,
     body: JSON.stringify({
       chapters,
       priorChapterTailChars: 800,
@@ -558,36 +595,70 @@ test('讨论和整理最终请求开启思考，保留较长会话并只带入�
   );
 });
 
-test('新章大纲和正文真实编排入口归属同一操作', async (t) => {
+test('工作台的预览、大纲及正文保留证据、流终态、追踪和同一操作的用量', async (t) => {
   const projectId = 'write-usage-fixture';
   const operationId = randomUUID();
+  const evidenceId = 'approved-dock-note';
+  const evidence = '合成资料：值守员在北门交接簿写下时刻。';
+  const modelInputs: string[] = [];
+  let pauseDraft = false;
+  let notifyDraftStarted!: () => void;
+  let notifyDraftClosed!: () => void;
+  const draftStarted = new Promise<void>((resolve) => (notifyDraftStarted = resolve));
+  const draftClosed = new Promise<void>((resolve) => (notifyDraftClosed = resolve));
   const provider = createServer((req, res) => {
-    req.resume();
     if (req.url === '/v1/chat/completions') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end(
-        'data: {"choices":[{"delta":{"content":"示例正文"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
-      );
+      let input = '';
+      req.on('data', (chunk) => (input += String(chunk)));
+      req.once('end', () => {
+        modelInputs.push(input);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (pauseDraft) {
+          res.once('close', notifyDraftClosed);
+          res.write('data: {"choices":[{"delta":{"content":"合成片段"}}]}\n\n');
+          notifyDraftStarted();
+          return;
+        }
+        res.end(
+          'data: {"choices":[{"delta":{"content":"示例正文"}}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+        );
+      });
       return;
     }
-    res.writeHead(404).end();
+    req.resume();
+    res.writeHead(503).end();
   });
   const base = await startOrchestrator(t, provider);
-  const post = async (path: string, data: unknown) => {
-    const response = await fetch(base + path, {
+  const send = (path: string, data: unknown, signal = AbortSignal.timeout(10_000)) =>
+    fetch(base + path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: ragJsonHeaders,
       body: JSON.stringify(data),
-      signal: AbortSignal.timeout(10000),
+      signal,
     });
+  const post = async (path: string, data: unknown) => {
+    const response = await send(path, data);
     const text = await response.text();
     assert.equal(response.status, 200, text);
-    return text;
+    return { text, headers: response.headers };
   };
-  await post('/api/projects/' + projectId + '/context', {
-    chapters: [],
+  const context = {
+    outlineSummary: '记录值守。',
+    personaProfile: '',
+    chapters: [{ chapterNo: 3, title: '夜值', summary: '', structuredMatchingText: '北门交接簿' }],
+    chapterSummaryMemoryCount: 0,
     contentSafetyScanEnabled: false,
-  });
+    knowledgeDocuments: [{ id: evidenceId, title: '北门交接簿', content: evidence }],
+  };
+  await post('/api/projects/' + projectId + '/context', context);
+  const preview = JSON.parse(
+    (await post('/api/preview-retrieval', { projectId, chapterNo: 3, projectCtx: context })).text
+  ) as { retrievalStatus: string; items: Array<{ id: string; preview: string }> };
+  assert.equal(preview.retrievalStatus, 'degraded');
+  assert.ok(
+    preview.items.some((item) => item.id === evidenceId && item.preview.includes(evidence))
+  );
+  assert.equal(modelInputs.length, 0);
   await post('/api/generate', {
     projectId,
     operationId,
@@ -597,14 +668,71 @@ test('新章大纲和正文真实编排入口归属同一操作', async (t) => {
     useSSE: true,
     context: { chapterNo: 3, frozenRetrievedEvidence: '' },
   });
-  await post('/api/generate/draft', {
+  const draftRequest = {
     projectId,
     operationId,
     operationType: 'new-chapter',
     phase: 'draft',
-    task: { chapterNo: 3, goal: '推进情节', pov: '第三人称', mustInclude: [], avoid: [] },
+    task: { chapterNo: 3, goal: '推进情节', pov: '第三人称', selectedEvidenceIds: [evidenceId] },
     confirmedOutlineText: '章节大纲',
-  });
+  };
+  const invalid = await send('/api/generate/draft', { ...draftRequest, confirmedOutlineText: ' ' });
+  assert.equal(invalid.status, 400);
+  assert.equal(((await invalid.json()) as { code: number }).code, 1321);
+  assert.equal(modelInputs.length, 1);
+  const draft = await post('/api/generate/draft', draftRequest);
+  assert.match(draft.headers.get('content-type') ?? '', /^text\/event-stream/);
+  assert.ok(modelInputs[1]?.includes(evidence));
+  const frames = draft.text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: '))
+    .map(
+      (line) =>
+        JSON.parse(line.slice(6)) as {
+          event: string;
+          traceId?: string;
+          evidenceSelection?: { includedIds: string[] };
+        }
+    );
+  const last = frames.at(-1);
+  const modelTrace = frames.find((frame) => frame.event === 'start')?.traceId;
+  assert.ok(modelTrace);
+  assert.ok(frames.some((frame) => frame.event === 'content' && frame.traceId === modelTrace));
+  assert.equal(last?.event, 'end');
+  assert.equal(last.traceId, modelTrace);
+  assert.deepEqual(last.evidenceSelection?.includedIds, [evidenceId]);
+  const fetchTrace = async (traceId: string) => {
+    const response = await fetch(base + '/api/observability/traces/' + traceId, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(response.status, 200);
+    return (
+      (await response.json()) as {
+        spans: Array<{
+          operation: string;
+          spanId: string;
+          parentSpanId?: string;
+          attributes: Record<string, unknown>;
+        }>;
+      }
+    ).spans;
+  };
+  const requestTrace = draft.headers.get('x-trace-id');
+  assert.ok(requestTrace);
+  const requestSpans = await fetchTrace(requestTrace);
+  const http = requestSpans.find((span) => span.operation === 'POST /api/generate/draft');
+  assert.equal(http?.attributes.requestId, draft.headers.get('x-request-id'));
+  assert.equal(
+    requestSpans.find((span) => span.operation === 'retrieval.status')?.attributes.retrieval_status,
+    'degraded'
+  );
+  const draftSpan = requestSpans.find((span) => span.operation === 'generate.draft');
+  assert.ok(draftSpan);
+  assert.equal(
+    (await fetchTrace(modelTrace)).find((span) => span.operation === 'generate.stream')
+      ?.parentSpanId,
+    draftSpan.spanId
+  );
   const signature = createHmac('sha256', 'aether-quill-secret-key')
     .update('token-usage:' + projectId)
     .digest('hex');
@@ -634,6 +762,32 @@ test('新章大纲和正文真实编排入口归属同一操作', async (t) => {
   assert.equal(result.total.attempts, 2);
   assert.deepEqual(result.total.input, { tokens: 24, covered: 2 });
   assert.deepEqual(result.total.output, { tokens: 4, covered: 2 });
+
+  pauseDraft = true;
+  const abort = new AbortController();
+  try {
+    const cancellable = await send(
+      '/api/generate/draft',
+      { ...draftRequest, operationId: undefined },
+      AbortSignal.any([abort.signal, AbortSignal.timeout(5_000)])
+    );
+    await Promise.race([
+      draftStarted,
+      setTimeout(5_000).then(() => {
+        throw new Error('Draft provider did not start');
+      }),
+    ]);
+    abort.abort();
+    await assert.rejects(cancellable.text());
+    await Promise.race([
+      draftClosed,
+      setTimeout(5_000).then(() => {
+        throw new Error('Draft provider did not close');
+      }),
+    ]);
+  } finally {
+    abort.abort();
+  }
 });
 
 test('分段改写和批量摘要按操作聚合到项目明细', async (t) => {
@@ -673,7 +827,7 @@ test('分段改写和批量摘要按操作聚合到项目明细', async (t) => {
   const post = async (path: string, data: unknown) => {
     const response = await fetch(base + path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: ragJsonHeaders,
       body: JSON.stringify(data),
       signal: AbortSignal.timeout(10000),
     });
@@ -760,7 +914,7 @@ test('已有可核实 trace 只作为历史基线计入一次', async (t) => {
   const operationId = randomUUID();
   const generation = await fetch(base + '/api/generate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ragJsonHeaders,
     body: JSON.stringify({
       projectId,
       operationId,

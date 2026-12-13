@@ -2,7 +2,7 @@ get:
   tags:
     - Projects
   summary: Get project by ID
-  description: Get a specific project by ID
+  description: Get a project the authenticated account belongs to.
   security:
     - BearerAuth: []
   parameters:
@@ -11,7 +11,6 @@ get:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
     '200':
       description: Project retrieved
@@ -19,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -29,13 +28,13 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project not found
+      description: The project is missing or the caller is outside the project.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 patch:
   tags:
@@ -97,7 +96,7 @@ delete:
   tags:
     - Projects
   summary: Delete project
-  description: Permanently delete a project and its workspace data. Only the project owner may delete.
+  description: Permanently delete a project and its workspace and knowledge data. Only the project owner may delete.
   security:
     - BearerAuth: []
   parameters:
@@ -106,7 +105,7 @@ delete:
       required: true
       schema:
         type: string
-        format: uuid
+        description: Existing project identifier, including numeric strings.
   responses:
     '200':
       description: Project deleted
@@ -124,27 +123,20 @@ delete:
                     properties:
                       id:
                         type: string
-                        format: uuid
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
             $ref: '../../openapi.yaml#/components/schemas/Error'
-    '403':
-      description: Forbidden
-      content:
-        application/json:
-          schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
     '404':
-      description: Project not found
+      description: Project does not exist or the caller is not its owner.
       content:
         application/json:
           schema:
             $ref: '../../openapi.yaml#/components/schemas/Error'
     '500':
-      description: Project deletion failed
+      description: Project deletion did not commit. The project's data remains readable and its owner can retry after recovery.
       content:
         application/json:
           schema:

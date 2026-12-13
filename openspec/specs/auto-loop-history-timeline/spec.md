@@ -1,7 +1,8 @@
 # auto-loop-history-timeline Specification
 
 ## Purpose
-TBD - created by archiving change add-auto-loop-history-timeline. Update Purpose after archive.
+为作者保留本次自动优化跨窗口的轮次记录，支持回看每轮诊断条目，同时保持当前正文预览及可应用稿的状态。
+
 ## Requirements
 ### Requirement: Timeline lists every window and round
 

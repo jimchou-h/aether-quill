@@ -1,0 +1,72 @@
+post:
+  tags: [Generation]
+  summary: Generate workbench writing content as the project owner or editor
+  description: The API checks project access and prepares stored context before forwarding the generation request. SSE clients receive the orchestrator's original events.
+  security:
+    - BearerAuth: []
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [projectId, prompt]
+          properties:
+            projectId: { type: string }
+            prompt: { type: string }
+            useSSE: { type: boolean, default: true }
+            temperature: { type: number, minimum: 0, maximum: 2 }
+            templateKey:
+              type: string
+              enum: ['write.chapter.outline']
+            context:
+              $ref: '../../openapi.yaml#/components/schemas/WorkbenchAuthorContext'
+            selectedEventIds:
+              type: array
+              items: { type: string }
+            selectedEvidenceIds:
+              type: array
+              items: { type: string }
+            operationId: { type: string }
+            operationType: { type: string }
+            phase: { type: string }
+  responses:
+    '200':
+      description: Original RAG result or stream, depending on useSSE.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+        text/event-stream:
+          schema: { type: string }
+    '400':
+      description: Missing project or prompt, or invalid author input.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/WorkbenchGenerationRequestError'
+    '401':
+      description: Valid user credentials required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: Project not found or the user cannot generate in this project.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '502':
+      description: The orchestrator did not accept the prepared context.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '503':
+      description: Orchestrator unavailable before streaming.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

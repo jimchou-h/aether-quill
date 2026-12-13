@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
-import type { ChapterItem, ChapterStructuredInfo, PersonaItem } from '../../services/api';
+import type {
+  ChapterDeleteBasis,
+  ChapterItem,
+  ChapterStructuredInfo,
+  PersonaItem,
+} from '../../services/api';
 import ChapterPersonaStates from './ChapterPersonaStates.vue';
 import {
-  listChapterDrafts,
+  listProjectChapterDrafts,
   putChapterDraft,
   deleteChapterDraft,
   type ChapterDraftPointer,
@@ -27,6 +32,7 @@ const props = defineProps<{
   updatingPersonaChapterNo: number | null;
   draftScope: string;
   chapters: ChapterItem[];
+  chapterDirectoryVersion?: string;
   loading: boolean;
   selectedChapterNo: number | null;
   summarizingChapterNo: number | null;
@@ -50,7 +56,7 @@ const emit = defineEmits<{
   sceneWorkbench: [chapter: ChapterItem];
   save: [payload: ChapterEditSubmission];
   parseStructured: [chapterNo: number];
-  delete: [chapterNo: number];
+  delete: [chapterNo: number, basis: ChapterDeleteBasis];
   toggleLock: [chapterNo: number];
   saveSummary: [
     payload: {
@@ -65,43 +71,48 @@ const emit = defineEmits<{
   ];
 }>();
 
-const showDeleteConfirm = ref(false);
-const deletingChapterNo = ref<number | null>(null);
+const deleteTarget = ref<{ chapterNo: number; basis: ChapterDeleteBasis }>();
 
 function confirmDelete(chapterNo: number) {
-  deletingChapterNo.value = chapterNo;
-  showDeleteConfirm.value = true;
+  const chapter = props.chapters.find((item) => item.chapterNo === chapterNo);
+  if (!chapter) return;
+  deleteTarget.value = {
+    chapterNo,
+    basis: {
+      chapterId: chapter.chapterId,
+      expectedChapterUpdatedAt: chapter.updatedAt,
+      expectedDirectoryVersion: props.chapterDirectoryVersion,
+    },
+  };
 }
 
 function cancelDelete() {
-  showDeleteConfirm.value = false;
-  deletingChapterNo.value = null;
+  deleteTarget.value = undefined;
 }
 
 function handleDelete() {
-  if (deletingChapterNo.value !== null) {
-    emit('delete', deletingChapterNo.value);
-    showDeleteConfirm.value = false;
-    deletingChapterNo.value = null;
-  }
+  const target = deleteTarget.value;
+  if (!target) return;
+  emit('delete', target.chapterNo, target.basis);
+  cancelDelete();
 }
 
 const editingChapterNo = ref<number | null>(null);
 const editTitle = ref('');
 const editContent = ref('');
 const draft = ref<ChapterLocalDraft | null>(null);
-const drafts = ref<ChapterLocalDraft[]>([]);
+const projectDrafts = ref<ChapterLocalDraft[]>([]);
 const draftNotice = ref('');
 const restoredFrom = ref<ChapterDraftPointer>();
 let draftRead = 0;
 
 async function refreshDrafts() {
   const read = ++draftRead;
-  const { selectedChapterNo, draftScope } = props;
-  if (selectedChapterNo === null || !draftScope) return;
+  const { draftScope } = props;
+  if (!draftScope) return;
   try {
-    const records = await listChapterDrafts(draftScope, selectedChapterNo);
-    if (read === draftRead) drafts.value = records;
+    const records = await listProjectChapterDrafts(draftScope);
+    if (read === draftRead) projectDrafts.value = records;
   } catch {
     if (read === draftRead) draftNotice.value = '读取本地草稿失败';
   }
@@ -120,9 +131,18 @@ function draftMatchesChapter(item: ChapterLocalDraft, chapter: ChapterItem) {
   return item.basisTitle === chapter.title && item.basisContent === chapter.content;
 }
 
+function chapterForDraft(item: ChapterLocalDraft) {
+  if (item.chapterId) return props.chapters.find((chapter) => chapter.chapterId === item.chapterId);
+  const originalPosition = props.chapters.find((chapter) => chapter.chapterNo === item.chapterNo);
+  if (originalPosition && !originalPosition.chapterId) return originalPosition;
+  const matches = props.chapters.filter((chapter) => draftMatchesChapter(item, chapter));
+  if (matches.length === 1) return matches[0];
+  return undefined;
+}
+
 function restoreDraft(item: ChapterLocalDraft) {
   const chapter = selectedChapter.value;
-  if (!chapter || item.scope !== props.draftScope || chapter.chapterNo !== item.chapterNo) return;
+  if (!chapter || item.scope !== props.draftScope || chapterForDraft(item) !== chapter) return;
   startEdit(chapter);
   restoredFrom.value = { id: item.id, changedAt: item.changedAt };
   editTitle.value = item.title;
@@ -178,6 +198,10 @@ const chapterTabsRef = ref<HTMLElement | null>(null);
 const selectedChapter = computed(
   () => props.chapters.find((chapter) => chapter.chapterNo === props.selectedChapterNo) ?? null
 );
+const drafts = computed(() =>
+  projectDrafts.value.filter((item) => chapterForDraft(item) === selectedChapter.value)
+);
+const detachedDrafts = computed(() => projectDrafts.value.filter((item) => !chapterForDraft(item)));
 
 const filteredChapters = computed(() => {
   if (!searchQuery.value.trim()) {
@@ -261,6 +285,7 @@ function startEdit(chapter: ChapterItem) {
   draft.value = {
     id: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'),
     scope: props.draftScope,
+    chapterId: chapter.chapterId,
     chapterNo: chapter.chapterNo,
     title: chapter.title,
     content: chapter.content,
@@ -298,7 +323,7 @@ function handleSave(chapterNo: number) {
   }
 
   localError.value = '';
-  if (!draft.value || draft.value.chapterNo !== chapterNo) return;
+  if (!draft.value || editingChapterNo.value !== chapterNo) return;
   emit('save', {
     chapterNo,
     title,
@@ -477,17 +502,27 @@ onUnmounted(() => {
 });
 
 watch(
-  () => [props.selectedChapterNo, props.draftScope] as const,
-  ([nextChapterNo]) => {
-    drafts.value = [];
-    if (editingChapterNo.value !== null) {
-      cancelEdit();
-    } else void refreshDrafts();
-    if (nextChapterNo !== null) {
-      scrollToSelectedChapter();
-    }
+  () => props.draftScope,
+  () => {
+    projectDrafts.value = [];
+    cancelDelete();
+    cancelEdit();
   },
   { immediate: true }
+);
+
+watch(
+  [() => selectedChapter.value?.chapterId, () => props.selectedChapterNo],
+  ([chapterId, chapterNo]) => {
+    if (draft.value?.chapterId && draft.value.chapterId === chapterId) {
+      editingChapterNo.value = chapterNo;
+    } else if (editingChapterNo.value !== null) {
+      cancelEdit();
+    } else {
+      void refreshDrafts();
+    }
+    if (chapterNo !== null) scrollToSelectedChapter();
+  }
 );
 
 watch(
@@ -499,7 +534,7 @@ watch(
   }
 );
 
-defineExpose({ clearEditing, getPendingEdit });
+defineExpose({ clearEditing, getPendingEdit, refreshDrafts });
 </script>
 
 <template>
@@ -580,6 +615,16 @@ defineExpose({ clearEditing, getPendingEdit });
 
     <div class="chapter-detail">
       <p v-if="localError" class="message message-error">{{ localError }}</p>
+      <details v-if="detachedDrafts.length" class="chapter-local-draft">
+        <summary>查看无法匹配到章节的本地草稿</summary>
+        <div v-for="item in detachedDrafts" :key="item.id" class="chapter-local-draft">
+          <p>原第{{ item.chapterNo }}章 · {{ item.title }}</p>
+          <pre>{{ item.content }}</pre>
+          <button class="secondary-button" type="button" @click="discardDraft(item)">
+            丢弃草稿
+          </button>
+        </div>
+      </details>
 
       <p v-if="!props.loading && props.chapters.length === 0" class="message detail-empty">
         新增章节后，可在此查看正文与摘要。
@@ -974,11 +1019,11 @@ defineExpose({ clearEditing, getPendingEdit });
   </section>
 
   <Teleport to="body">
-    <div v-if="showDeleteConfirm" class="modal-overlay" @click.self="cancelDelete">
+    <div v-if="deleteTarget" class="modal-overlay" @click.self="cancelDelete">
       <div class="modal-content">
         <h3 class="modal-title">确认删除章节</h3>
         <p class="modal-message">
-          确定要删除第 {{ deletingChapterNo }} 章吗？删除后将无法恢复，且后续章节号将自动调整。
+          确定要删除第 {{ deleteTarget.chapterNo }} 章吗？删除后将无法恢复，且后续章节号将自动调整。
         </p>
         <div class="modal-actions">
           <button class="secondary-button" @click="cancelDelete">取消</button>

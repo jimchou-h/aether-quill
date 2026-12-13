@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import type {
   TemplateRecord,
   TemplateVersion,
@@ -77,6 +77,80 @@ export interface RestoredPromptTemplatesState {
   versions: Record<string, TemplateVersion[]>;
 }
 
+export interface PromptTemplateSnapshot {
+  template: TemplateRecord;
+  versions: TemplateVersion[];
+}
+
+export type PromptTemplateWrite =
+  | { before?: PromptTemplateSnapshot; after: PromptTemplateSnapshot }
+  | { before: PromptTemplateSnapshot; after?: undefined };
+
+export class PromptTemplateWriteConflict extends Error {}
+
+export function promptTemplateKey(projectId: string, templateId: string): string {
+  return JSON.stringify([projectId, templateId]);
+}
+
+/** Apply only the requested template revisions inside the caller's transaction. */
+export async function writePromptTemplateChanges(
+  tx: Prisma.TransactionClient,
+  changes: readonly PromptTemplateWrite[]
+): Promise<void> {
+  for (const { before, after } of changes) {
+    if (before) {
+      const { id, projectId, version, isPublished, updatedAt } = before.template;
+      const where = { id, projectId, version, isPublished, updatedAt };
+      const result = after
+        ? await tx.promptTemplate.updateMany({
+            where,
+            data: {
+              name: after.template.name,
+              content: after.template.content,
+              version: after.template.version,
+              isPublished: after.template.isPublished,
+              updatedAt: after.template.updatedAt,
+            },
+          })
+        : await tx.promptTemplate.deleteMany({ where });
+      if (result.count !== 1) throw new PromptTemplateWriteConflict();
+    } else if (after) {
+      await tx.promptTemplate.create({ data: after.template });
+    }
+    if (!after) continue;
+
+    const where = { projectId: after.template.projectId, templateId: after.template.id };
+    const plan = planPromptTemplateVersionWrites({
+      existing: before?.versions ?? [],
+      incoming: after.versions.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })),
+    });
+    if (plan.toInsert.length > 0) {
+      await createManyInBatches(plan.toInsert, VERSION_CREATE_BATCH_SIZE, (batch) =>
+        tx.promptTemplateVersion.createMany({
+          data: batch.map((row) => ({
+            ...where,
+            ...row,
+            id: randomUUID(),
+            createdAt: new Date(row.createdAt),
+          })),
+        })
+      );
+    }
+    if (before && plan.needRepublish) {
+      await tx.promptTemplateVersion.updateMany({
+        where: { ...where, isPublished: true },
+        data: { isPublished: false },
+      });
+      if (plan.publishedVersions.length > 0) {
+        await tx.promptTemplateVersion.updateMany({
+          where: { ...where, version: { in: plan.publishedVersions } },
+          data: { isPublished: true },
+        });
+      }
+    }
+  }
+}
+
 export async function loadPromptTemplatesFromPostgres(
   prisma: PrismaClient
 ): Promise<RestoredPromptTemplatesState | null> {
@@ -106,7 +180,7 @@ export async function loadPromptTemplatesFromPostgres(
 
   const versions: Record<string, TemplateVersion[]> = {};
   for (const t of rows) {
-    versions[t.id] = t.versions.map((v) => ({
+    versions[promptTemplateKey(t.projectId, t.id)] = t.versions.map((v) => ({
       version: v.version,
       content: v.content,
       createdAt: v.createdAt,
@@ -181,7 +255,8 @@ export async function syncPromptTemplatesToPostgres(
         },
       });
 
-      const vers = payload.versions[t.id] ?? [];
+      const vers =
+        payload.versions[promptTemplateKey(t.projectId, t.id)] ?? payload.versions[t.id] ?? [];
       if (vers.length === 0) {
         continue;
       }

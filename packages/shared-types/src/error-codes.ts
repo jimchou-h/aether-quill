@@ -34,6 +34,7 @@ export const DocumentErrorCodes = {
   DocumentContentRequired: 1203,
   ReindexInProgress: 1204,
   DocumentTooLarge: 1205,
+  DocumentVersionConflict: 1206,
 } as const;
 
 /**
@@ -139,7 +140,13 @@ export function getHttpStatusCode(errorCode: ErrorCode): number {
   if (errorCode >= 1000 && errorCode <= 1099) return 401; // Auth errors
   if (errorCode === 1003) return 403; // Forbidden
   if (errorCode >= 1100 && errorCode <= 1499) {
-    if (errorCode === 1102 || errorCode === 1202 || errorCode === 1204 || errorCode === 1307)
+    if (
+      errorCode === 1102 ||
+      errorCode === 1202 ||
+      errorCode === 1204 ||
+      errorCode === 1206 ||
+      errorCode === 1307
+    )
       return 409;
     if (errorCode === 1205) return 413;
     if (errorCode === 1304) return 429;
@@ -221,6 +228,7 @@ export function getErrorMessage(errorCode: ErrorCode): string {
     1203: 'Document content required',
     1204: 'Reindex in progress',
     1205: 'Document too large',
+    1206: 'Document version conflict',
     // Generation errors
     1300: 'Generation failed',
     1301: 'Model service unavailable',

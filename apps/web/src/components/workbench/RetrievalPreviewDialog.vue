@@ -90,6 +90,16 @@ function handleConfirm() {
 
     <template v-else-if="result">
       <p class="token-report">Token 预算 {{ result.tokenUsed }} / {{ result.tokenBudget }}</p>
+      <a-alert
+        v-if="result.retrievalStatus === 'degraded'"
+        type="warning"
+        message="向量检索暂不可用"
+        class="retrieval-status"
+        show-icon
+      />
+      <p v-else-if="result.retrievalStatus === 'no_match'" class="retrieval-status">
+        本次检索未匹配到资料。
+      </p>
 
       <div v-for="[pool, items] in groupedItems" :key="pool" class="pool-group">
         <h4 class="pool-title">{{ poolLabels[pool] }}</h4>
@@ -152,6 +162,10 @@ function handleConfirm() {
 .token-report {
   font-size: 0.85rem;
   color: #374151;
+  margin-bottom: 0.75rem;
+}
+
+.retrieval-status {
   margin-bottom: 0.75rem;
 }
 

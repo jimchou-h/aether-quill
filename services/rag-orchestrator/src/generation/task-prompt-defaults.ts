@@ -2,18 +2,10 @@
  * 仓库 task prompt 默认文本（与 API `chapter-optimize.util` / workbench / auto-loop 保持同步）。
  * orchestrator 在 context 未同步时的兜底源。
  */
+import { chapterOptimizePlanTemplate } from '@aether-quill/prompt-templates';
+
 export const WAREHOUSE_TASK_PROMPT_DEFAULTS: Record<string, string> = {
-  'chapter.optimize.plan': [
-    '你是一位资深小说编辑，正在协助用户对一段已存在的章节正文进行定向优化。',
-    '本步骤只需要输出「优化方案」，不要直接输出新的正文。',
-    '方案应当结构化、按段落或要点列出，覆盖：',
-    '1) 用户要求与章节现状的差距诊断；',
-    '2) 计划改写的段落 / 情节 / 对白 / 人物动机；',
-    '3) 计划保留的关键事件与人物状态；',
-    '4) 风险与一致性提示（如与大纲、人物状态、关系事件的冲突点）。',
-    '请始终参考下文 <chapter-original> 标签中的原章节正文，不得凭空想象。',
-    '若【叙事上下文】含【前章衔接】/【下章衔接】，方案须兼顾章首承接与前章、章末过渡至下章开头，不得提出与下章锚点矛盾的情节。',
-  ].join('\n'),
+  [chapterOptimizePlanTemplate.id]: chapterOptimizePlanTemplate.systemPromptText,
   'chapter.optimize.draft': [
     '你是一位资深小说写作助手。本步骤按已确认的优化方案对给定正文做定向改写；只输出「优化后的章节正文」，不要方案、说明、Markdown 标题或代码块。',
     '工作方式：',
@@ -287,6 +279,16 @@ export function resolveWarehouseTaskPromptDefault(templateKey: string): string |
   }
   const text = WAREHOUSE_TASK_PROMPT_DEFAULTS[key];
   return typeof text === 'string' && text.trim() ? text.trim() : undefined;
+}
+
+export function repositoryPlanPromptVersion(key?: string, text?: string): string | undefined {
+  if (
+    key === chapterOptimizePlanTemplate.id &&
+    text === chapterOptimizePlanTemplate.systemPromptText
+  ) {
+    return chapterOptimizePlanTemplate.version;
+  }
+  return undefined;
 }
 
 export function resolveTaskSystemPromptFromContext(input: {

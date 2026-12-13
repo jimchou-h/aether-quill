@@ -2,7 +2,9 @@ post:
   tags:
     - Documents
   summary: Batch get documents by ids
-  description: Fetch multiple documents for a project in one request (used by RAG orchestrator for persona card hydration).
+  description: Fetch documents visible to a member of this project. Unknown IDs and IDs belonging to other projects are omitted.
+  security:
+    - BearerAuth: []
   requestBody:
     required: true
     content:
@@ -20,15 +22,15 @@ post:
               items:
                 type: string
               minItems: 1
-              maxItems: 50
+              description: Up to 50 distinct nonblank IDs are read.
   responses:
-    '200':
+    '201':
       description: Documents retrieved
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -45,4 +47,8 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'

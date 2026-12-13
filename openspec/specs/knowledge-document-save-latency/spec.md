@@ -1,7 +1,8 @@
 # knowledge-document-save-latency Specification
 
 ## Purpose
-TBD - created by archiving change fix-persona-link-status-kb-save. Update Purpose after archive.
+使知识文档新增和编辑在增量持久化后及时确认，保护并发保存时的内容、角色卡绑定和既有知识库数据，并以常见资料量的单次保存时延检验这条路径。
+
 ## Requirements
 ### Requirement: Knowledge document save must not block on full-library PG rewrite
 Creating or updating a knowledge document MUST NOT wait for a full rewrite of all documents’ versions and chunks in PostgreSQL before returning success to the client.

@@ -1,10 +1,10 @@
-import { forwardRef, Module } from '@nestjs/common';
-import { ProjectsModule } from '../projects/projects.module';
+import { Module } from '@nestjs/common';
+import { ProjectCoreModule } from '../project-core/project-core.module';
 import { TaskPromptsController } from './task-prompts.controller';
 import { TaskPromptsService } from './task-prompts.service';
 
 @Module({
-  imports: [forwardRef(() => ProjectsModule)],
+  imports: [ProjectCoreModule],
   controllers: [TaskPromptsController],
   providers: [TaskPromptsService],
   exports: [TaskPromptsService],

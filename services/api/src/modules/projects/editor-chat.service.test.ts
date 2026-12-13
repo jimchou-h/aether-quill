@@ -4,7 +4,6 @@ import { describe, it } from 'node:test';
 import { NotFoundException } from '@nestjs/common';
 
 import {
-  EditorChatAccessDeniedError,
   EditorChatService,
   type EditorChatGenerationGateway,
   type EditorChatProjectsPort,
@@ -57,7 +56,7 @@ function writeEvents() {
 const projects: EditorChatProjectsPort = {
   checkAccess(projectId) {
     if (projectId === 'p-forbidden') {
-      throw new EditorChatAccessDeniedError();
+      throw new NotFoundException('未找到项目');
     }
   },
   getChapter(_projectId, chapterNo) {
@@ -122,7 +121,7 @@ describe('EditorChatService', () => {
     assert.ok(events.some((e) => e.event === 'end'));
   });
 
-  it('forwards forbidden access before any model call', async () => {
+  it('hides inaccessible projects before any model call', async () => {
     const fake = makeFakeGateway();
     const service = new EditorChatService(projects, fake.gateway);
     const { ctx } = writeEvents();
@@ -134,7 +133,7 @@ describe('EditorChatService', () => {
           question: '第7章怎么改',
           sse: ctx,
         }),
-      EditorChatAccessDeniedError
+      NotFoundException
     );
     assert.equal(fake.calls.length, 0);
   });

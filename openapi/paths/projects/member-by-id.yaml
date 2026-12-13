@@ -1,0 +1,46 @@
+delete:
+  tags: [Projects]
+  summary: Remove a project member
+  description: Only a project owner may remove a member. A missing membership returns the current list. The project must retain at least one owner. A removal is visible after it commits.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: memberId
+      in: path
+      required: true
+      description: Account ID of the member to remove.
+      schema:
+        type: string
+        minLength: 1
+  responses:
+    '200':
+      $ref: '../../openapi.yaml#/components/responses/ProjectMembers'
+    '400':
+      description: The project or member ID is invalid, or removal would leave the project without an owner.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      description: A JWT with a valid account subject is required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: The project is missing or the caller lacks owner access.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The member change did not commit. Existing membership remains readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

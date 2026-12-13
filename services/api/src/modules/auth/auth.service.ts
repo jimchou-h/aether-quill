@@ -184,6 +184,10 @@ export class AuthService implements OnModuleInit {
     writeFileSync(this.preferencesStoragePath, JSON.stringify(payload, null, 2), 'utf8');
   }
 
+  hasUser(userId: string): boolean {
+    return this.users.has(userId);
+  }
+
   getGenerationPreferences(userId: string): UserGenerationPreferences {
     const user = this.users.get(userId);
     if (!user) {

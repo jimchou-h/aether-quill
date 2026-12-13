@@ -121,6 +121,7 @@ function buildController(): NextChapterDiscussionController {
   };
   const discussion = new NextChapterDiscussionService(port, {} as NextChapterDiscussionGateway);
   const projects = {
+    checkAccess: port.checkAccess,
     syncDiscussionDraftContext: async () => undefined,
   };
   return new NextChapterDiscussionController(discussion, projects as never, {

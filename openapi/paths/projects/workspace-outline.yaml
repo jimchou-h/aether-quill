@@ -1,0 +1,42 @@
+put:
+  tags: [Projects]
+  summary: Save the project's outline summary
+  description: Commit the outline summary for the selected project. Requires owner or editor access.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema:
+        type: string
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [outlineSummary]
+          properties:
+            outlineSummary:
+              type: string
+  responses:
+    '200':
+      description: The project outline was committed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    $ref: '../../openapi.yaml#/components/schemas/ProjectKnowledgeSnapshot'
+    '400':
+      description: The outline summary is missing or invalid.
+    '401':
+      description: A JWT with an account subject is required.
+    '404':
+      description: The project is missing or the caller lacks write access.
+    '500':
+      description: The outline failed to commit.

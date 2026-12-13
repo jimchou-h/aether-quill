@@ -64,8 +64,10 @@ export interface NextChapterDiscussionChapter extends DiscussionChapterInput {
   content: string;
 }
 
+type DiscussionAdoptionResult = boolean | 'draft_conflict' | 'chapter_conflict';
+
 export interface NextChapterDiscussionProjectsPort {
-  checkAccess(projectId: string, userId: string): void;
+  checkAccess(projectId: string, userId: string, roles?: ('owner' | 'editor' | 'viewer')[]): void;
   getChapters(projectId: string): NextChapterDiscussionChapter[];
   getOutlineSummary(projectId: string): string;
   getChapterSummaryMemoryCount(projectId: string): number;
@@ -122,7 +124,7 @@ export interface NextChapterDiscussionProjectsPort {
       overwrite?: boolean;
     },
     userId: string
-  ): boolean | 'draft_conflict' | 'chapter_conflict';
+  ): DiscussionAdoptionResult | Promise<DiscussionAdoptionResult>;
 }
 
 export interface DiscussionChapterReportItem {
@@ -1113,7 +1115,7 @@ export class NextChapterDiscussionService {
     outlineId: string;
     evidenceRefs: DiscussionEvidenceRef[];
   }> {
-    this.projects.checkAccess(input.projectId, input.userId);
+    this.projects.checkAccess(input.projectId, input.userId, ['owner', 'editor']);
     const outlineText = String(input.outlineText ?? '').trim();
     if (!outlineText) {
       throw new BadRequestException({ code: 1503, message: '大纲草案不能为空' });
@@ -1151,7 +1153,7 @@ export class NextChapterDiscussionService {
     });
     // 语义引用绑定采纳时的大纲版本；标点变化不改变绑定。
     const refsWithDigest = validRefs.map((ref) => ({ ...ref, outlineDigest: outlineFingerprint }));
-    const adopted = this.projects.adoptDiscussionOutline(
+    const adopted = await this.projects.adoptDiscussionOutline(
       input.projectId,
       input.targetChapterNo,
       {

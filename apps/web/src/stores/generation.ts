@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
+import type { ChapterEditBasis } from '@aether-quill/shared-types';
 import {
   apiClient,
   type ChapterUpsertResult,
@@ -34,6 +35,35 @@ function newAuthorOperationId(): string {
 export type GenerationStatus = 'idle' | 'streaming' | 'done' | 'error';
 export type OutlineStatus = 'idle' | 'streaming' | 'done' | 'error';
 
+type DraftSaveCondition = { createOnly: true } | { expectedEditBasis: ChapterEditBasis };
+
+async function readDraftSaveCondition(
+  projectId: string,
+  chapterNo: number,
+  signal: AbortSignal
+): Promise<DraftSaveCondition> {
+  const knowledge = await apiClient.getKnowledge(projectId, signal);
+  if (!Array.isArray(knowledge?.chapters)) throw new Error('无法读取已保存章节');
+  const chapter = knowledge.chapters.find((item) => item.chapterNo === chapterNo);
+  if (!chapter) return { createOnly: true };
+  const { title, content } = chapter;
+  if (typeof title !== 'string' || typeof content !== 'string') {
+    throw new Error('无法读取已保存的标题和正文');
+  }
+  let contentHash = chapter.contentHash;
+  if (!contentHash || !/^[0-9a-f]{64}$/.test(contentHash)) {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) throw new Error('无法计算正文版本，请保留草稿后重试');
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(content));
+    contentHash = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0')
+    ).join('');
+  }
+  const expectedEditBasis: ChapterEditBasis = { title, contentHash };
+  if (chapter.chapterId) expectedEditBasis.chapterId = chapter.chapterId;
+  return { expectedEditBasis };
+}
+
 export const useGenerationStore = defineStore('generation', () => {
   const status = ref<GenerationStatus>('idle');
   const traceId = ref('');
@@ -54,10 +84,9 @@ export const useGenerationStore = defineStore('generation', () => {
   const aiTaskProgress = createAiTaskProgressState();
   let outlineAbortController: AbortController | null = null;
   let draftAbortController: AbortController | null = null;
-  /** 每次重置或重新发起时递增；旧流的迟到事件按来源令牌丢弃。 */
-  let outlineStreamToken = 0;
-  let draftStreamToken = 0;
   let workbenchScope: string | undefined;
+  let draftTarget: { projectId: string; chapterNo: number; condition: DraftSaveCondition } | null =
+    null;
 
   const outlineStatus = ref<OutlineStatus>('idle');
   const outlineEvidenceSelection = ref<EvidenceSelectionReceipt>();
@@ -83,9 +112,9 @@ export const useGenerationStore = defineStore('generation', () => {
     () => outlineStatus.value === 'done' && Boolean(outlineText.value.trim())
   );
 
-  function resetDraft() {
+  function clearDraft() {
     draftEvidenceSelection.value = undefined;
-    draftStreamToken += 1;
+    draftTarget = null;
     status.value = 'idle';
     traceId.value = '';
     draftText.value = '';
@@ -100,10 +129,25 @@ export const useGenerationStore = defineStore('generation', () => {
     resetAiTaskProgress(aiTaskProgress);
   }
 
+  function cancelDraftRequest() {
+    draftAbortController?.abort();
+    draftAbortController = null;
+  }
+
+  function cancelOutlineRequest() {
+    outlineAbortController?.abort();
+    outlineAbortController = null;
+  }
+
+  function resetDraft() {
+    cancelDraftRequest();
+    clearDraft();
+  }
+
   function resetOutline() {
+    cancelOutlineRequest();
     authorOperationId.value = '';
     outlineEvidenceSelection.value = undefined;
-    outlineStreamToken += 1;
     outlineStatus.value = 'idle';
     outlineText.value = '';
     outlineId.value = '';
@@ -121,11 +165,7 @@ export const useGenerationStore = defineStore('generation', () => {
   }
 
   function bindWorkbenchScope(scope: string) {
-    if (workbenchScope !== undefined && workbenchScope !== scope) {
-      draftAbortController?.abort();
-      outlineAbortController?.abort();
-      reset();
-    }
+    if (workbenchScope !== undefined && workbenchScope !== scope) reset();
     workbenchScope = scope;
   }
 
@@ -155,7 +195,6 @@ export const useGenerationStore = defineStore('generation', () => {
   }) {
     interruptStreaming();
     resetDraft();
-    outlineStreamToken += 1;
     authorOperationId.value = newAuthorOperationId();
     outlineStatus.value = 'done';
     outlineText.value = input.outlineText.trim();
@@ -173,6 +212,7 @@ export const useGenerationStore = defineStore('generation', () => {
       outlineErrorMessage.value = presentError('大纲内容为空，无法确认');
       return false;
     }
+    if (!hasOutline.value) return false;
     outlineConfirmed.value = true;
     outlineErrorMessage.value = '';
     return true;
@@ -191,10 +231,8 @@ export const useGenerationStore = defineStore('generation', () => {
   };
 
   function interruptStreaming() {
-    outlineAbortController?.abort();
-    draftAbortController?.abort();
-    outlineAbortController = null;
-    draftAbortController = null;
+    cancelOutlineRequest();
+    cancelDraftRequest();
     if (outlineStatus.value === 'streaming') {
       outlineStatus.value = 'idle';
       cancelAiTaskProgress(aiTaskProgress, '大纲生成已中断');
@@ -210,12 +248,13 @@ export const useGenerationStore = defineStore('generation', () => {
     resetDraft();
     authorOperationId.value = newAuthorOperationId();
     outlineStatus.value = 'streaming';
-    outlineText.value = '';
     chapterNo.value = task.chapterNo;
-    outlineAbortController?.abort();
-    outlineAbortController = new AbortController();
-    const token = ++outlineStreamToken;
-    const isCurrent = () => token === outlineStreamToken;
+    const request = new AbortController();
+    outlineAbortController = request;
+    const isCurrentStream = () =>
+      outlineAbortController === request &&
+      !request.signal.aborted &&
+      outlineStatus.value === 'streaming';
 
     try {
       await apiClient.generateWriteOutlineSSE(
@@ -223,17 +262,22 @@ export const useGenerationStore = defineStore('generation', () => {
         { ...task, operationId: authorOperationId.value },
         {
           onStart: (event) => {
-            if (!isCurrent()) return;
+            if (!isCurrentStream()) return;
             outlineId.value = event.outlineId;
             outlineTraceId.value = event.traceId;
             chapterNo.value = event.chapterNo;
           },
           onContent: (text) => {
-            if (!isCurrent()) return;
+            if (!isCurrentStream()) return;
             outlineText.value += text;
           },
           onEnd: (result: WriteChapterOutlineResult) => {
-            if (!isCurrent()) return;
+            if (!isCurrentStream()) return;
+            if (!result.outlineText.trim()) {
+              outlineErrorMessage.value = presentError('大纲生成没有返回完整内容，请重试');
+              outlineStatus.value = 'error';
+              return;
+            }
             outlineEvidenceSelection.value = result.evidenceSelection;
             outlineText.value = result.outlineText;
             outlineId.value = result.outlineId;
@@ -242,15 +286,19 @@ export const useGenerationStore = defineStore('generation', () => {
             invalidateOutlineConfirmation();
           },
           onError: (msg) => {
-            if (!isCurrent()) return;
+            if (!isCurrentStream()) return;
             outlineErrorMessage.value = presentError(msg);
             outlineStatus.value = 'error';
           },
         },
-        { signal: outlineAbortController.signal }
+        { signal: request.signal }
       );
+      if (isCurrentStream()) {
+        outlineErrorMessage.value = presentError('大纲生成中断，缺少完成回执，请重试');
+        outlineStatus.value = 'error';
+      }
     } catch (error) {
-      if (!isCurrent()) {
+      if (!isCurrentStream()) {
         return;
       }
       if (isSseAbortError(error)) {
@@ -261,42 +309,63 @@ export const useGenerationStore = defineStore('generation', () => {
       outlineErrorMessage.value = presentErrorFromCaught(error, '生成章节大纲失败');
       outlineStatus.value = 'error';
     } finally {
-      if (isCurrent()) {
+      if (outlineAbortController === request) {
         outlineAbortController = null;
       }
     }
   }
 
   async function generate(projectId: string, task: WriteTask) {
-    if (!outlineConfirmed.value || !outlineText.value.trim()) {
+    if (accepting.value) return false;
+    const confirmedOutlineText = outlineText.value.trim();
+    if (!outlineConfirmed.value || !confirmedOutlineText) {
       errorMessage.value = presentError('请先确认章节大纲后再生成正文');
-      return;
+      return false;
     }
+    const targetChapterNo = task.chapterNo;
+    const discussion = fromDiscussion.value;
+    if (discussion && targetChapterNo !== chapterNo.value) return false;
 
-    resetDraft();
-    if (!authorOperationId.value || chapterNo.value !== task.chapterNo)
-      authorOperationId.value = newAuthorOperationId();
-    chapterNo.value = task.chapterNo;
-    status.value = 'streaming';
-    draftText.value = '';
-    resetAiTaskProgress(aiTaskProgress);
-    startAiTaskProgress(aiTaskProgress, {
-      taskKey: 'write.chapter.draft',
-      message: '正在生成章节正文…',
-    });
-    draftAbortController?.abort();
-    draftAbortController = new AbortController();
-    const token = ++draftStreamToken;
-    const isCurrent = () => token === draftStreamToken;
+    cancelDraftRequest();
+    if (status.value === 'streaming') {
+      status.value = 'idle';
+      cancelAiTaskProgress(aiTaskProgress, '正文生成已中断');
+    }
+    const request = new AbortController();
+    draftAbortController = request;
+    const isCurrent = () => draftAbortController === request && !request.signal.aborted;
     const sourceChanges: ConsistencyNote[] = [];
+    let generating = false;
 
     try {
+      const condition: DraftSaveCondition = discussion
+        ? { createOnly: true }
+        : await readDraftSaveCondition(projectId, targetChapterNo, request.signal);
+      if (
+        !isCurrent() ||
+        !outlineConfirmed.value ||
+        outlineText.value.trim() !== confirmedOutlineText
+      ) {
+        return false;
+      }
+
+      clearDraft();
+      draftTarget = { projectId, chapterNo: targetChapterNo, condition };
+      if (!authorOperationId.value || chapterNo.value !== targetChapterNo)
+        authorOperationId.value = newAuthorOperationId();
+      chapterNo.value = targetChapterNo;
+      status.value = 'streaming';
+      generating = true;
+      startAiTaskProgress(aiTaskProgress, {
+        taskKey: 'write.chapter.draft',
+        message: '正在生成章节正文…',
+      });
       await apiClient.generateDraftSSE(
         projectId,
-        task,
+        { ...task, chapterNo: targetChapterNo },
         {
           operationId: authorOperationId.value,
-          confirmedOutlineText: outlineText.value.trim(),
+          confirmedOutlineText,
           outlineId: outlineId.value || undefined,
           outlineTraceId: outlineTraceId.value || undefined,
         },
@@ -374,9 +443,9 @@ export const useGenerationStore = defineStore('generation', () => {
             failAiTaskProgress(aiTaskProgress, msg, traceId.value || undefined);
           },
         },
-        { signal: draftAbortController.signal },
+        { signal: request.signal },
         outlineConfirmed.value ? discussionEvidenceRefs.value : [],
-        fromDiscussion.value
+        discussion
       );
       if (isCurrent() && status.value === 'streaming') {
         const message = '正文生成中断，缺少完成回执，请重试';
@@ -384,17 +453,24 @@ export const useGenerationStore = defineStore('generation', () => {
         status.value = 'error';
         failAiTaskProgress(aiTaskProgress, message, traceId.value || undefined);
       }
+      return isCurrent() && isDone.value;
     } catch (error) {
-      if (!isCurrent() || status.value !== 'streaming') {
-        return;
+      if (!isCurrent() || (generating && status.value !== 'streaming')) {
+        return false;
       }
       if (isSseAbortError(error)) {
-        cancelAiTaskProgress(aiTaskProgress, '正文生成已中断');
-        status.value = 'idle';
-        return;
+        if (generating) {
+          cancelAiTaskProgress(aiTaskProgress, '正文生成已中断');
+          status.value = 'idle';
+        }
+        return false;
       }
-      errorMessage.value = presentErrorFromCaught(error, '生成请求失败');
-      status.value = 'error';
+      errorMessage.value = presentErrorFromCaught(
+        error,
+        generating ? '生成请求失败' : '读取章节版本失败'
+      );
+      if (status.value !== 'done') status.value = 'error';
+      return false;
     } finally {
       if (isCurrent()) {
         draftAbortController = null;
@@ -411,20 +487,27 @@ export const useGenerationStore = defineStore('generation', () => {
       return null;
     }
 
+    const target = draftTarget;
+    if (!target || target.projectId !== projectId || target.chapterNo !== chapterNoVal) return null;
+
+    cancelDraftRequest();
     accepting.value = true;
     try {
-      return await apiClient.upsertChapter(projectId, {
+      const saved = await apiClient.upsertChapter(projectId, {
         writeSource: 'accepted-draft',
         chapterNo: chapterNoVal,
         title: `第${chapterNoVal}章`,
         content: draftText.value,
-        ...(fromDiscussion.value ? { createOnly: true } : {}),
+        ...target.condition,
       });
+      return draftTarget === target ? saved : null;
     } catch (error) {
-      errorMessage.value = presentErrorFromCaught(error, '接受草稿失败');
+      if (draftTarget === target) {
+        errorMessage.value = presentErrorFromCaught(error, '接受草稿失败');
+      }
       return null;
     } finally {
-      accepting.value = false;
+      if (draftTarget === target) accepting.value = false;
     }
   }
 

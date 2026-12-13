@@ -1,0 +1,36 @@
+get:
+  tags: [Documents]
+  summary: Read published index metadata for an authorized RAG request
+  description: Only documents with a committed publication are included. A null attempt identifies a published legacy index with committed chunks.
+  security:
+    - DocumentRagToken: []
+      BearerAuth: []
+    - DocumentRagToken: []
+      ApiDocumentScope: []
+  parameters:
+    - name: projectId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    '200':
+      description: Index metadata for the requested project
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, publishedIndexAttemptId]
+                      properties:
+                        id: { type: string }
+                        publishedIndexAttemptId: { type: string, nullable: true }
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'

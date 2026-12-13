@@ -2,7 +2,7 @@ post:
   tags:
     - Projects
   summary: Batch summarize project chapters
-  description: Trigger semantic summary generation for multiple chapters
+  description: Generate and persist summaries and job progress for the selected chapters.
   security:
     - BearerAuth: []
   parameters:
@@ -24,13 +24,13 @@ post:
                 type: integer
                 minimum: 1
   responses:
-    '200':
+    '201':
       description: Summary job created
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -40,16 +40,22 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The change failed to commit. Previously committed body, history and derived content remain readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

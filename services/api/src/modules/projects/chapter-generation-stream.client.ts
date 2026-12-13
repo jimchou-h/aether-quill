@@ -3,6 +3,7 @@
  */
 
 import axios from 'axios';
+import { ragGatewayRequestOptions } from '../auth/rag-gateway-auth';
 import { resolveUpstreamFailureMessage } from './orchestrator-error.util';
 import { createUtf8StreamDecoder } from '../../common/utf8-stream-decoder';
 
@@ -100,6 +101,7 @@ export async function streamPipelineGeneration(input: {
       {
         responseType: 'stream',
         timeout: 300000,
+        ...ragGatewayRequestOptions(input.projectId),
         ...(input.signal ? { signal: input.signal } : {}),
       }
     );
@@ -338,6 +340,7 @@ export async function generatePipelinePlainText(input: {
       },
       {
         timeout: input.timeoutMs ?? 180000,
+        ...ragGatewayRequestOptions(input.projectId),
         ...(input.signal ? { signal: input.signal } : {}),
       }
     );

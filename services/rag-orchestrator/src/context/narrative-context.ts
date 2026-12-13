@@ -58,6 +58,7 @@ export type NarrativeContextMeta = {
   outline_budget_mode: 'full' | 'sectioned' | 'truncated' | 'omitted' | null;
   discussion_source_injected: boolean;
   discussion_source_chapter_nos: number[];
+  memory_retrieval_unavailable?: true;
 };
 
 export type NarrativeContextBuildInput = {
@@ -178,6 +179,7 @@ export async function buildNarrativeContextText(
   const sections: string[] = [];
   const includedEvidenceIds: string[] = [];
   const excerptFallbackChapterNos: number[] = [];
+  let memoryUnavailable = false;
 
   const tailChars = clampPriorChapterTailChars(input.priorChapterTailChars);
   const excerptMax = clampContextExcerptMaxChars(input.contextExcerptMaxChars);
@@ -304,6 +306,9 @@ export async function buildNarrativeContextText(
           currentChapterNo,
           maxCount: memoryMax,
           excludeChapterNos: [...prior.map((ch) => ch.chapterNo), ...discussionNos, ...staleNos],
+          onUnavailable: () => {
+            memoryUnavailable = true;
+          },
         })
       ).filter(
         (chapter) =>
@@ -395,6 +400,7 @@ export async function buildNarrativeContextText(
     outline_budget_mode: outlineBudgetMode,
     discussion_source_injected: Boolean(input.discussionEvidenceText?.trim()),
     discussion_source_chapter_nos: [...discussionNos],
+    ...(memoryUnavailable ? { memory_retrieval_unavailable: true } : {}),
   };
 
   return { text: sections.join('\n\n'), meta };

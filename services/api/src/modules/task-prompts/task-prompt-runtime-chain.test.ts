@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { chapterOptimizePlanTemplate, templateRegistry } from '@aether-quill/prompt-templates';
 import {
   CHAPTER_OPTIMIZE_DIRECT_DRAFT_SYSTEM_PROMPT,
   CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY,
@@ -86,5 +88,30 @@ describe('task prompt runtime resolution chain', () => {
     const map = service.getEffectivePublishedTaskPromptsMap(projectId);
     assert.equal(Object.keys(map).length, TASK_PROMPT_DEFINITIONS.length);
     assert.match(map[CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY] ?? '', /./);
+  });
+
+  it('retains the versioned default until publish and restores it on rollback', () => {
+    const { service, projects } = createService();
+    const projectId = randomUUID();
+    projects.set(projectId, { id: projectId });
+    const key = CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY;
+    const base = service.getDetail(projectId, key);
+    const warehouse = templateRegistry[key];
+    assert.equal(warehouse, chapterOptimizePlanTemplate);
+    assert.equal(base.version, 0);
+    assert.equal(base.defaultText, warehouse?.systemPromptText);
+
+    const beforePublish = service.saveDraft(projectId, key, '合成方案草稿 A');
+    assert.equal(service.getEffectivePublishedTaskPromptsMap(projectId)[key], base.defaultText);
+    const firstPublish = service.publish(projectId, key);
+    assert.ok(firstPublish.version > beforePublish.version);
+    assert.equal(service.getEffectivePublishedTaskPromptsMap(projectId)[key], '合成方案草稿 A');
+
+    service.saveDraft(projectId, key, '合成方案草稿 B');
+    assert.equal(service.getEffectivePublishedTaskPromptsMap(projectId)[key], '合成方案草稿 A');
+    const current = service.publish(projectId, key);
+    const rolled = service.rollback(projectId, key, beforePublish.version);
+    assert.ok(rolled.version > current.version);
+    assert.equal(service.getEffectivePublishedTaskPromptsMap(projectId)[key], base.defaultText);
   });
 });

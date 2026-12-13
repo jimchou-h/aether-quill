@@ -13,10 +13,10 @@ bash scripts/rag-eval.sh
 # Windows: scripts\rag-eval.bat
 ```
 
-可选 live（需本机 rag-orchestrator）：
+可选 live 通过运行中的业务 API 使用已保存资料。先在隔离环境准备与 Golden 文件一致的项目、章节结构化资料和索引，再通过 `GS_R_ACCESS_TOKEN` 提供该项目成员的访问令牌。
 
 ```bash
-GS_R_LIVE=1 RAG_ORCHESTRATOR_URL=http://localhost:3001 pnpm eval:gs-r
+GS_R_LIVE=1 API_BASE_URL=http://localhost:3000 pnpm eval:gs-r
 ```
 
 报告写入 `scripts/eval/gs-r/reports/`（默认不入库，见 `.gitignore`）。

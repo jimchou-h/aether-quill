@@ -9,8 +9,8 @@ post:
     补足，按 documentId 去重合并，冲突时 A 优先；无 `structuredMatchingText` 时自动退化为纯向量检索，
     避免返回空证据。可通过 `retrievalMode` 强制指定策略，便于离线回归对比（如 GS-R `structured_only`）。
 
-    经由 `services/api` 的 `RagProxyController` 转发到 rag-orchestrator，服务本身运行在
-    `RAG_ORCHESTRATOR_URL`（默认 `http://localhost:3001`）。
+    经由 API 核对登录用户的项目成员身份。检索使用服务端已存项目快照和作者输入。
+    `retrievalStatus` 标记命中、正常无匹配或检索降级。向量路不可用时，仍可返回合法的标题证据。
   security:
     - BearerAuth: []
   requestBody:
@@ -27,20 +27,26 @@ post:
           schema:
             $ref: '../../openapi.yaml#/components/schemas/PreviewRetrievalResult'
     '400':
-      description: Missing projectId or projectCtx
+      description: Missing projectId or invalid author input
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/WorkbenchGenerationRequestError'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: Project not found or not visible to this user.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '503':
       description: RAG orchestrator unavailable
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
