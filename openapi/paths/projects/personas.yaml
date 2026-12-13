@@ -18,7 +18,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -30,19 +30,19 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 post:
   tags:
     - Projects
   summary: Create persona draft
-  description: Create a persona draft with merged profile text and optional initial state
+  description: Creates and commits a persona draft with merged profile text and optional initial state.
   security:
     - BearerAuth: []
   parameters:
@@ -70,13 +70,13 @@ post:
               type: string
               description: Optional initial persona state
   responses:
-    '200':
+    '201':
       description: Persona draft created
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -86,16 +86,22 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The project change failed to commit. Previously committed data remains readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

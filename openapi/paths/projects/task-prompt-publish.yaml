@@ -2,6 +2,7 @@ post:
   tags:
     - PromptConfig
   summary: Publish project task prompt
+  description: Requires owner or editor access to the project.
   security:
     - BearerAuth: []
   parameters:
@@ -10,20 +11,19 @@ post:
       required: true
       schema:
         type: string
-        format: uuid
     - name: templateKey
       in: path
       required: true
       schema:
         type: string
   responses:
-    '200':
+    '201':
       description: Task prompt published
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -33,16 +33,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project not found
+      description: The project is missing, the caller lacks required project access, or the template is missing.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

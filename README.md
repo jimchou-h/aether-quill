@@ -55,14 +55,15 @@ aether-quill/
 ├── openapi/                   # API 合同（Contract First）
 ├── scripts/                   # 部署、迁移、评测脚本
 ├── infra/docker/              # PostgreSQL / Redis / Qdrant / MinIO
-└── .docs/                     # 需求、架构、任务进度与协作规范
+├── docs/                      # 架构、开发与治理入口
+└── openspec/                  # 需求规格与进行中的变更
 ```
 
 **技术栈速览**：
 
 - **前端**：Vue 3 + TypeScript + Vite + Pinia + Ant Design Vue
 - **后端**：NestJS（API）+ Express（RAG 编排）+ BullMQ Worker
-- **存储**：默认 JSON 落盘（`services/api/data/`）；可选 PostgreSQL + Prisma 双写
+- **存储**：默认 JSON 落盘（`services/api/data/`），配置 `DATABASE_URL` 后使用 PostgreSQL 主存
 - **向量与队列**：Qdrant + Redis + BullMQ
 - **模型**：DeepSeek / SiliconFlow（LLM 与 Embedding 可分别配置）
 
@@ -86,7 +87,9 @@ cd aether-quill
 ### 第二步：安装依赖
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm --filter @aether-quill/api exec prisma generate
+pnpm --filter "./packages/**" run build
 ```
 
 ### 第三步：启动依赖服务
@@ -123,7 +126,9 @@ EMBEDDING_MODEL=BAAI/bge-large-zh-v1.5
 SILICONFLOW_API_KEY=sk-your-siliconflow-key
 ```
 
-完整变量说明见 `.env.example` 与 `/.docs/环境变量与配置规范-v1.md`。
+完整变量说明见[本地环境示例](.env.example)和[生产部署指南](infra/deploy/README.md)。
+
+启用本地 PostgreSQL 后，在启动应用前运行 `pnpm --filter @aether-quill/api db:migrate`。
 
 > 本地 CI 或无密钥调试可设 `AETHER_QUILL_SKIP_RAG_INFRA_ENV_VALIDATION=true`（**禁止用于生产**）。
 
@@ -228,9 +233,9 @@ pnpm --filter @aether-quill/worker dev
 | :--- | :--- |
 | 项目 / 人物 / 章节 / 身份关系等 | `services/api/data/project-workspaces.json` |
 | Prompt 模板 | `services/api/data/prompt-templates.json` |
-| 生成 trace（编排层） | 内存 + 可选落盘（重启可能丢失，见 `.docs`） |
+| 生成 trace（编排层） | 内存追踪，最近部分记录的摘要写到 `services/rag-orchestrator/data/traces.json` |
 | 向量 | Qdrant 容器 |
-| 可选 PostgreSQL | 配置 `DATABASE_URL` 后 PG 主存 + JSON 镜像双写 |
+| 可选 PostgreSQL | 配置 `DATABASE_URL` 后工作区以 PG 为主存，JSON 档案可用于显式迁移 |
 
 迁移脚本：`pnpm --filter @aether-quill/api migrate:json-to-pg -- --dry-run`
 
@@ -285,8 +290,9 @@ curl http://localhost:3000/api/projects/1715403000000/workspace \
 | 文档 | 说明 |
 | :--- | :--- |
 | [`AGENTS.md`](./AGENTS.md) | AI / 开发者协作入口、快速命令、提交规范 |
-| [`.docs/README.md`](./.docs/README.md) | 需求、架构、接口、质量与任务看板 |
+| [开发与架构](docs/development.md) | 干净克隆、模块归属、配置与质量检查 |
 | [`openapi/openapi.yaml`](./openapi/openapi.yaml) | API 合同（Contract First） |
+| [OpenSpec 变更](openspec/changes/) | 开发中需求、设计、任务与验收 |
 
 常用自检：
 
@@ -297,7 +303,7 @@ pnpm -r lint && pnpm -r typecheck && pnpm -r test && pnpm -r build
 单包示例：
 
 ```bash
-pnpm --filter @aether-quill/api lint typecheck test
+pnpm --filter @aether-quill/api test
 pnpm --filter @aether-quill/rag-orchestrator test
 pnpm --filter @aether-quill/web build
 ```

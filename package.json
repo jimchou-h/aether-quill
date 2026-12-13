@@ -13,6 +13,9 @@
     "dev:packages": "pnpm -r --filter \"./packages/**\" dev",
     "dev:all-recursive": "pnpm -r dev",
     "clean": "pnpm -r clean",
+    "generate:segment-review": "node scripts/generate-segment-review.mjs",
+    "check:segment-review": "node scripts/generate-segment-review.mjs --check",
+    "check:development-links": "node scripts/check-development-links.mjs",
     "eval:gs-r": "pnpm --filter @aether-quill/rag-orchestrator run eval:gs-r",
     "eval:rag": "pnpm --filter @aether-quill/rag-orchestrator run eval:gs-r -- --fail-on-threshold && pnpm --filter @aether-quill/rag-orchestrator test"
   },

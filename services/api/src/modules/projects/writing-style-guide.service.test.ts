@@ -26,7 +26,7 @@ interface GuideHarness {
   checkAccess: () => void;
   getProjectOrThrow: () => void;
   ensureProjectState: () => void;
-  persistState: () => void;
+  writeProjectSettingsJson: () => void;
   syncProjectContextToOrchestrator: () => Promise<void>;
   callOrchestratorGeneratePlainTextDetailed: (input: Record<string, unknown>) => Promise<{
     text: string;
@@ -36,7 +36,7 @@ interface GuideHarness {
     sawEnd: boolean;
   }>;
   getWritingStyleGuide: ProjectsService['getWritingStyleGuide'];
-  saveWritingStyleGuide: (projectId: string, payload: unknown, userId?: string) => unknown;
+  saveWritingStyleGuide: ProjectsService['saveWritingStyleGuide'];
   extractWritingStyleGuide: (
     projectId: string,
     payload: unknown,
@@ -97,7 +97,7 @@ function createHarness(
   service.checkAccess = () => undefined;
   service.getProjectOrThrow = () => undefined;
   service.ensureProjectState = () => undefined;
-  service.persistState = () => undefined;
+  service.writeProjectSettingsJson = () => undefined;
   service.syncProjectContextToOrchestrator = async () => undefined;
   service.callOrchestratorGeneratePlainTextDetailed =
     options.orchestrator ??
@@ -144,7 +144,7 @@ test('get keeps legacy guides above the limit so the author can see every entry'
   assert.equal(guide.entries.at(-1)?.id, 'entry-21');
 });
 
-test('save rejects more than twenty entries with 1346', () => {
+test('save rejects more than twenty entries with 1346', async () => {
   const service = createHarness({ guide: { version: 0, entries: [] } });
   const entries = Array.from({ length: 21 }, (_, index) => ({
     ...entry,
@@ -152,31 +152,31 @@ test('save rejects more than twenty entries with 1346', () => {
     text: `偏好 ${index + 1}`,
   }));
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, { baseVersion: 0, entries });
+    await service.saveWritingStyleGuide(PROJECT_ID, { baseVersion: 0, entries });
     assert.fail('expected over-limit rejection');
   } catch (error) {
     assert.equal(errorCode(error), 1346);
   }
 });
 
-test('save bumps the version and keeps createdAt for unchanged entries', () => {
+test('save bumps the version and keeps createdAt for unchanged entries', async () => {
   const service = createHarness({
     guide: { version: 3, entries: [entry], updatedAt: '2026-01-01T00:00:00.000Z' },
   });
-  const saved = service.saveWritingStyleGuide(
+  const saved = (await service.saveWritingStyleGuide(
     PROJECT_ID,
     {
       baseVersion: 3,
       entries: [{ ...entry, text: '叙述保持近距离视角，句长克制。' }],
     },
     'u1'
-  ) as { version: number; entries: Array<{ createdAt: string; updatedAt: string }> };
+  )) as { version: number; entries: Array<{ createdAt: string; updatedAt: string }> };
   assert.equal(saved.version, 4);
   assert.equal(saved.entries[0]?.createdAt, entry.createdAt);
   assert.notEqual(saved.entries[0]?.updatedAt, entry.updatedAt);
 });
 
-test('save and read preserve the original evidence and appended evidence', () => {
+test('save and read preserve the original evidence and appended evidence', async () => {
   const first = {
     chapterNo: 1,
     chapterTitle: '雨夜',
@@ -207,7 +207,7 @@ test('save and read preserve the original evidence and appended evidence', () =>
       },
     ],
   });
-  service.saveWritingStyleGuide(PROJECT_ID, {
+  await service.saveWritingStyleGuide(PROJECT_ID, {
     baseVersion: 3,
     entries: [{ ...existing, additionalEvidence: [second] }],
   });
@@ -217,20 +217,20 @@ test('save and read preserve the original evidence and appended evidence', () =>
   assert.deepEqual(saved?.additionalEvidence, [second]);
 });
 
-test('save rejects a stale base version with 1348', () => {
+test('save rejects a stale base version with 1348', async () => {
   const service = createHarness({ guide: { version: 2, entries: [] } });
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, { baseVersion: 1, entries: [] });
+    await service.saveWritingStyleGuide(PROJECT_ID, { baseVersion: 1, entries: [] });
     assert.fail('expected conflict');
   } catch (error) {
     assert.equal(errorCode(error), 1348);
   }
 });
 
-test('save rejects forged evidence that no longer matches the current chapter text', () => {
+test('save rejects forged evidence that no longer matches the current chapter text', async () => {
   const service = createHarness({ guide: { version: 0, entries: [] } });
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, {
+    await service.saveWritingStyleGuide(PROJECT_ID, {
       baseVersion: 0,
       entries: [
         {
@@ -254,7 +254,7 @@ test('save rejects forged evidence that no longer matches the current chapter te
   }
 });
 
-test('save keeps historical evidence already stored when the chapter changed afterwards', () => {
+test('save keeps historical evidence already stored when the chapter changed afterwards', async () => {
   const historical = {
     chapterNo: 1,
     chapterTitle: '雨夜',
@@ -266,17 +266,17 @@ test('save keeps historical evidence already stored when the chapter changed aft
   };
   const existing = { ...entry, source: 'extracted' as const, evidence: historical };
   const service = createHarness({ guide: { version: 2, entries: [existing] } });
-  const saved = service.saveWritingStyleGuide(PROJECT_ID, {
+  const saved = (await service.saveWritingStyleGuide(PROJECT_ID, {
     baseVersion: 2,
     entries: [{ ...existing, text: '叙述保持近距离视角，句长克制。' }],
-  }) as { entries: Array<{ evidence?: unknown }> };
+  })) as { entries: Array<{ evidence?: unknown }> };
   assert.deepEqual(saved.entries[0]?.evidence, historical);
 });
 
-test('save rejects new evidence whose chapter changed after extraction', () => {
+test('save rejects new evidence whose chapter changed after extraction', async () => {
   const service = createHarness({ guide: { version: 0, entries: [] } });
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, {
+    await service.saveWritingStyleGuide(PROJECT_ID, {
       baseVersion: 0,
       entries: [
         {
@@ -300,10 +300,10 @@ test('save rejects new evidence whose chapter changed after extraction', () => {
   }
 });
 
-test('save rejects new evidence pointing at a deleted chapter', () => {
+test('save rejects new evidence pointing at a deleted chapter', async () => {
   const service = createHarness({ guide: { version: 0, entries: [] } });
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, {
+    await service.saveWritingStyleGuide(PROJECT_ID, {
       baseVersion: 0,
       entries: [
         {
@@ -327,10 +327,10 @@ test('save rejects new evidence pointing at a deleted chapter', () => {
   }
 });
 
-test('save rejects invalid guide input with 1346', () => {
+test('save rejects invalid guide input with 1346', async () => {
   const service = createHarness({ guide: { version: 0, entries: [] } });
   try {
-    service.saveWritingStyleGuide(PROJECT_ID, {
+    await service.saveWritingStyleGuide(PROJECT_ID, {
       baseVersion: 0,
       entries: [{ ...entry, scope: 'scene' }],
     });

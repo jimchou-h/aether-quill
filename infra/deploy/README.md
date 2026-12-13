@@ -2,23 +2,22 @@
 
 适用：腾讯云轻量应用服务器 2 核 2G / 2 核 4G，单机全栈自用。
 交付物：本目录 `Dockerfile`、`docker-compose.prod.yml`、`nginx.conf`、`.env.production.example`。
-开发期 `infra/docker/docker-compose.yml` 与 `pnpm dev` 不受影响。
+开发期仍使用 `infra/docker/docker-compose.yml` 与 `pnpm dev`，Vite 将浏览器的 `/api` 请求统一转发给 API。
 
 ## 架构
 
 ```text
 浏览器 ──80/443──> Nginx（前端静态产物 + 反代）
-                     ├─ /api/projects/*/context、/api/generate*、/api/preview-retrieval ──> rag-orchestrator:3001（SSE）
-                     └─ 其余 /api ──> api:3000
-api ──> postgres:5432 / worker:3002 / rag-orchestrator:3001
+                     └─ /api ──> api:3000（用户身份和项目授权）
+api ──> postgres:5432 / worker:3002 / rag-orchestrator:3001（内部写作调用与 SSE）
 worker ──> redis:6379（BullMQ）/ qdrant:6333 / api:3000
-rag-orchestrator ──> qdrant:6333 / api:3001→3000
+rag-orchestrator ──> qdrant:6333 / api:3000（授权资料）
 ```
 
 - PG / Redis / Qdrant **不映射宿主端口**，只在 Docker 内网互通，公网无法直连。
 - MinIO 当前代码未消费，生产不启动（省约 200MB 内存）。
 - `migrate` 一次性容器自动执行 `prisma migrate deploy`，成功后 api 才启动。
-- 前端生产构建已注入 `VITE_API_BASE_URL=/`、`VITE_RAG_ORCHESTRATOR_BASE_URL=/`，全部走同源相对路径。
+- 前端生产构建注入 `VITE_API_BASE_URL=/`。上下文、检索预览和生成沿用原 URL，由 API 完成项目授权后调用编排器。
 
 ## 第 1 步：控制台与系统准备
 
@@ -86,13 +85,19 @@ cp infra/deploy/.env.production.example .env
 vi .env
 ```
 
-必改三项：
+配置所需的环境变量。
 
 | 变量 | 要求 |
 |------|------|
 | `POSTGRES_PASSWORD` | 强密码（初始化 PG 用，之后改它不会改库内密码） |
 | `JWT_SECRET` | `openssl rand -hex 32` 生成；代码默认值不安全 |
 | `DEEPSEEK_API_KEY` / `SILICONFLOW_API_KEY` | 真实密钥；embedding 硬校验，缺了 orchestrator/worker 起不来 |
+| `DOCS_WORKER_TOKEN` | API 和 Worker 共用的索引凭据 |
+| `DOCS_RAG_TOKEN` | API 和编排器共用的知识资料回源凭据 |
+| `DOCS_SCOPE_SIGNING_SECRET` | API 签发短期项目资料读取授权的独立密钥 |
+| `RAG_GATEWAY_TOKEN` | API 请求编排器的上下文、预览和生成端点时使用的独立凭据 |
+
+为 JWT 和四项服务凭据分别生成至少 32 字符的随机值，可使用 `openssl rand -hex 32`。JWT 签名密钥和资料授权签名密钥仅由 API 使用。
 
 `.env` 已被 `.gitignore` / `.dockerignore` 排除，不会进 git 也不会打进镜像。
 
@@ -109,11 +114,29 @@ docker compose --env-file .env -f infra/deploy/docker-compose.prod.yml up -d --b
 
 ```bash
 docker compose --env-file .env -f infra/deploy/docker-compose.prod.yml ps   # 全部 running/healthy，migrate 为 exited(0)
-curl http://localhost/health        # {"status":"ok",...}
-curl http://localhost/api/generate  # 应返回 orchestrator 的 404/405（证明分流生效），而不是 api 的响应
+curl -i http://localhost/health     # API 进程活性
+curl -i http://localhost/ready      # API 工作区和 PostgreSQL 就绪，未就绪时返回 503
+curl -i -X POST http://localhost/api/generate/draft -H 'Content-Type: application/json' -d '{}'
+# 未登录时，API 返回 401 与统一 JSON 错误响应。
 ```
 
 浏览器打开 `http://<服务器公网IP>`：注册账号 → 建项目 → 导入/创建章节 → 触发一次章节生成，确认 SSE 逐字流出、引用证据正常。
+
+### 在本地复现 CI 部署冒烟
+
+在仓库根目录用 Node.js 20 和本机 Linux 容器模式的 Docker Compose 运行。Windows 可直接在 PowerShell 执行同一条命令。
+
+```sh
+node scripts/deploy-smoke.mjs --artifacts ./deploy-smoke-logs
+```
+
+脚本构建生产应用和 Nginx 镜像，启动独立的 PostgreSQL、Redis 和 Qdrant，等待 Prisma 迁移完成。模型请求只发往同一隔离网络内的模拟服务。测试账号、密码、凭据和数据卷由本次执行单独创建，Nginx 使用系统分配的本机回环端口。
+
+冒烟通过 Nginx 检查空库就绪、已鉴权的章节写入和读回、SSE 终态及 API 重启后的逐段会话恢复。它还会在隔离库中模拟 PostgreSQL 中断和工作区初始化失败，核对服务仍报告活性、就绪返回 503、受影响的写入失败，并验证普通就绪检查返回非零。
+
+冒烟使用固定合成文档和确定性 embedding，核对实际索引发布、工作台向量命中、混合去重、无结构化文本时的回落以及项目和版本隔离。运行结果写入 `live-retrieval.json`。CI 单独运行离线 GS-R 标题基线并上传 `offline-gs-r` 报告。
+
+失败时检查日志目录里的 `lifecycle.log` 和 `compose.log`。CI 会在失败时上传这些日志，发布依赖冒烟通过。脚本收集诊断后清理本次 Compose 项目的容器、网络和卷。加入 `--validate-config` 可单独验证配置，无需连接 Docker daemon。
 
 ## 第 6 步（可选）：域名 + HTTPS
 
@@ -148,15 +171,38 @@ migrate 容器每次都会跑 `prisma migrate deploy`，有新迁移自动应用
 
 ## 备份与恢复
 
+备份脚本读取 PostgreSQL 的同一事务快照，写出 `postgres.dump` 和 `manifest.json`。清单记录项目、账号与角色、章节、历史、逐段改写会话和章节精修检查点的条数与指纹。请保存整个备份目录，恢复时会核对清单和文件。
+
+在仓库根目录运行以下命令。将示例用户名与数据库名替换为部署时的 `POSTGRES_USER` 与 `POSTGRES_DB`。
+
 ```bash
-# 备份（PG 主存 + Qdrant 向量 + api 会话 JSON）
-docker compose --env-file .env -f infra/deploy/docker-compose.prod.yml \
-  exec -T postgres pg_dump -U aether aether_quill > backup-$(date +%F).sql
-docker run --rm -v aether-quill_qdrant_data:/data -v $(pwd):/backup alpine \
-  tar -czf /backup/qdrant-$(date +%F).tar.gz -C /data .
+postgres_container=$(docker compose --env-file .env -f infra/deploy/docker-compose.prod.yml ps -q postgres)
+rag_container=$(docker compose --env-file .env -f infra/deploy/docker-compose.prod.yml ps -q rag-orchestrator)
+node scripts/workspace-backup.mjs create "./backup-$(date +%F)" \
+  --postgres "$postgres_container" --user aether --database aether_quill --rag "$rag_container"
 ```
 
-向量库丢了可用 worker 重新索引恢复；PG 是主存，**必须定期备份**。
+使用 `restore` 在新建的 PostgreSQL 容器中进行恢复演练。脚本还原后会检查每项必恢复内容。清单缺项、文件损坏、数据库结构错误或内容差异都会返回非零状态并指出对应项。
+
+```bash
+node scripts/workspace-backup.mjs restore ./backup-2026-12-12
+```
+
+默认演练完成后清理恢复容器及其临时数据。加上 `--keep` 可保留校验成功的恢复库。输出中的容器名用于查询回环端口、生成的临时密码或通过 `docker exec` 连接。在指向恢复库的隔离 API 中，以原账号登录并检查成员角色、书稿正文和历史，再打开原有逐段改写或精修会话。结束演练时，停止保留的临时容器会清理其临时库。
+
+```bash
+restore_container='替换为恢复命令输出的容器名'
+docker port "$restore_container" 5432
+docker exec "$restore_container" psql -U aq_restore -d aq_restore
+```
+
+| 数据 | 恢复检查 |
+| --- | --- |
+| 项目权限、正文、历史、已有写作检查点 | 必须按清单校验通过 |
+| Qdrant 向量索引 | 报告需重建，由恢复环境的 Worker 重新索引 |
+| Token 用量历史 | 报告是否随备份可用。可把核验后的用量文件放入恢复环境编排器的 `data/author-operation-usage.jsonl` |
+
+部署冒烟使用合成数据库执行这套备份恢复，并检查还原后仍包含已建立的写作检查点。本地可在构建 API 后运行 `AQ_WORKSPACE_BACKUP_TEST=1 node --test scripts/workspace-backup.test.mjs`。PowerShell 可先设置 `$env:AQ_WORKSPACE_BACKUP_TEST='1'` 后再运行 Node 测试。用例还会经真实 API 核验恢复后的正文、历史、viewer 限制和会话继续。
 
 ## 排障
 

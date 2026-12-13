@@ -3,6 +3,7 @@ import { SpanEvent } from './types';
 const MAX_SPANS = 5000;
 const spans: SpanEvent[] = [];
 const activeSpans = new Map<string, SpanEvent>();
+let spanSequence = 0;
 
 export function startSpan(
   traceId: string,
@@ -10,7 +11,7 @@ export function startSpan(
   attributes: Record<string, unknown> = {},
   parentSpanId?: string
 ): string {
-  const spanId = `${traceId}-${spans.length + 1}`;
+  const spanId = `${traceId}-${++spanSequence}`;
   const span: SpanEvent = {
     spanId,
     traceId,

@@ -16,11 +16,13 @@ import {
   Request,
   Res,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { createSseStreamContext } from '../../common/sse-stream.util';
 import { ChapterRefinementService } from './chapter-refinement.service';
+import { ProjectAccessInterceptor } from './project-access.interceptor';
 import type {
   RefinementCancelInput,
   RefinementCreateInput,
@@ -35,6 +37,7 @@ interface AuthenticatedRequest extends ExpressRequest {
 }
 
 @Controller('api/projects')
+@UseInterceptors(ProjectAccessInterceptor)
 export class ChapterRefinementController {
   constructor(private readonly chapterRefinementService: ChapterRefinementService) {}
 

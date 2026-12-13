@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
+import { resolveApiJwtSecret } from '@aether-quill/config';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
@@ -11,9 +12,11 @@ import { JwtAuthGuard } from './jwt-auth.guard';
   imports: [
     PrismaModule,
     PassportModule,
-    JwtModule.register({
-      secret: process.env.JWT_SECRET || 'aether-quill-secret-key',
-      signOptions: { expiresIn: '30m' },
+    JwtModule.registerAsync({
+      useFactory: () => ({
+        secret: resolveApiJwtSecret(),
+        signOptions: { expiresIn: '30m' },
+      }),
     }),
   ],
   controllers: [AuthController],

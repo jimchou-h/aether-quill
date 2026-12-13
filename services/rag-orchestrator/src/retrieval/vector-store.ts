@@ -7,21 +7,24 @@
  * - `embeddingQuery`（可选）：仅该文本参与 embedding；传空串则跳过向量检索
  *
  * Worker 入库的 chunk payload 含 content / document_id / docTitle 等字段；
- * 检索失败时返回空数组（main 层对部分端点有关键词 fallback）。
+ * 检索失败时通过 onUnavailable 反馈，调用者可继续使用标题证据。
  */
 
 import { getEmbeddingProvider } from '@aether-quill/model-providers';
-import axios from 'axios';
 import {
   DISCUSSION_SUMMARY_ENTRY_DOC_TYPE,
   getResolvedRagInfrastructureEnv,
 } from '@aether-quill/config';
 import { ChunkWithEmbedding } from './types';
+import {
+  documentRetrievalErrorDetails,
+  fetchPublishedIndexDocuments,
+  type DocumentReadCredentials,
+} from './document-batch-client';
 import { buildPublishedIndexFilter } from './published-index-filter';
 import {
   CHAPTER_SUMMARY_DOC_TYPE,
   createQdrantClientFromEnv,
-  ensureProjectChunkCollection,
   projectChunksCollectionName,
 } from './qdrant-client';
 
@@ -41,7 +44,7 @@ function extractSearchPoints(raw: unknown): QdrantSearchHit[] {
       return pts as QdrantSearchHit[];
     }
   }
-  return [];
+  throw new Error('Invalid vector search response');
 }
 
 export class VectorStore {
@@ -59,6 +62,9 @@ export class VectorStore {
   async retrieve(request: {
     query: string;
     projectId: string;
+    documentCredentials?: DocumentReadCredentials;
+    signal?: AbortSignal;
+    onUnavailable?: () => void;
     topK?: number;
     minScore?: number;
     /**
@@ -74,27 +80,30 @@ export class VectorStore {
     const embedText = (
       request.embeddingQuery !== undefined ? request.embeddingQuery : request.query
     ).trim();
-    if (!embedText) {
+    if (!embedText || request.signal?.aborted) {
+      return [];
+    }
+    if (!request.documentCredentials || !process.env.DOCS_RAG_TOKEN?.trim()) {
+      request.onUnavailable?.();
       return [];
     }
 
     try {
-      const response = await axios.get(
-        `${process.env.API_BASE_URL || 'http://localhost:3000'}/api/projects/${encodeURIComponent(request.projectId)}/documents`,
-        { timeout: 5000 }
+      const docs = await fetchPublishedIndexDocuments(
+        process.env.API_BASE_URL || 'http://localhost:3000',
+        request.projectId,
+        request.documentCredentials,
+        request.signal
       );
-      const docs: unknown = Array.isArray(response.data) ? response.data : response.data?.data;
-      if (!Array.isArray(docs)) return [];
+      if (request.signal?.aborted) return [];
       const should = buildPublishedIndexFilter(docs);
+      if (should.length !== docs.length) throw new Error('Invalid published index metadata');
       if (!should.length) return [];
       const provider = getEmbeddingProvider();
       const { embeddings } = await provider.embed([embedText]);
       const vector = embeddings[0];
-      if (!vector?.length) {
-        return [];
-      }
-
-      await ensureProjectChunkCollection(this.qdrant, collection, vector.length);
+      if (request.signal?.aborted) return [];
+      if (!vector?.length) throw new Error('Embedding provider returned no vector');
 
       const res = await this.qdrant.search(collection, {
         vector,
@@ -103,6 +112,7 @@ export class VectorStore {
         score_threshold: minScore,
         // 章节摘要和讨论分条共用此集合，由各自的召回查询读取。
         filter: {
+          must: [{ key: 'project_id', match: { value: request.projectId } }],
           should,
           must_not: [
             { key: 'doc_type', match: { value: CHAPTER_SUMMARY_DOC_TYPE } },
@@ -110,6 +120,7 @@ export class VectorStore {
           ],
         },
       });
+      if (request.signal?.aborted) return [];
 
       const rows = extractSearchPoints(res);
       return rows.map((p) => {
@@ -130,12 +141,11 @@ export class VectorStore {
         };
       });
     } catch (error) {
-      console.error(`Qdrant retrieve failed for project ${request.projectId}:`, error);
+      if (!request.signal?.aborted) {
+        console.error('Qdrant retrieve failed:', documentRetrievalErrorDetails(error));
+        request.onUnavailable?.();
+      }
       return [];
     }
-  }
-
-  invalidateProject(_projectId: string): void {
-    void _projectId;
   }
 }

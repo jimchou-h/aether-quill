@@ -7,12 +7,14 @@
  */
 
 import axios, { AxiosInstance } from 'axios';
-import type { ChapterUpsertRequest, paths, components } from '@aether-quill/shared-types';
-import {
-  resolveEffectiveStructuredMatchingText,
-  resolveWorkbenchStructuredInfo,
-} from '../utils/structured-matching';
+import type {
+  ChapterEditBasis,
+  ChapterUpsertRequest,
+  paths,
+  components,
+} from '@aether-quill/shared-types';
 import { readSseLines, readSseSegments, type SseDataLineHandler } from '../utils/sseStream';
+import { createSegmentReviewApi } from './segmentReviewApi';
 import {
   parseRefinementStreamEvent,
   type ChapterRefinementCreateRequest,
@@ -291,21 +293,12 @@ export interface ProjectTokenUsage {
   }>;
 }
 
-/**
- * 安全读取 Vite 注入的环境变量。
- *
- * 在 Node（tsx --test）下 `import.meta.env` 不存在，直接取属性会抛错；此处统一降级，
- * 使本模块在无 Vite 环境也能被导入（便于对依赖它的 composable 做单测）。
- */
+/** Node 测试没有 Vite 注入的环境变量。 */
 function readViteEnv(): {
   DEV?: boolean;
   VITE_API_BASE_URL?: unknown;
-  VITE_RAG_ORCHESTRATOR_BASE_URL?: unknown;
 } {
-  const meta = import.meta as ImportMeta & {
-    env?: { DEV?: boolean; VITE_API_BASE_URL?: unknown; VITE_RAG_ORCHESTRATOR_BASE_URL?: unknown };
-  };
-  return meta.env ?? {};
+  return import.meta.env ?? {};
 }
 
 /** 开发默认相对路径，走 Vite proxy，支持 localhost / 局域网 IP 访问 */
@@ -328,23 +321,6 @@ const http: AxiosInstance = axios.create({
     'Content-Type': 'application/json',
   },
 });
-
-function getRagOrchestratorBaseURL() {
-  const env = readViteEnv();
-  const configured =
-    typeof env.VITE_RAG_ORCHESTRATOR_BASE_URL === 'string'
-      ? env.VITE_RAG_ORCHESTRATOR_BASE_URL.trim()
-      : '';
-  if (configured) {
-    return configured.replace(/\/$/, '');
-  }
-
-  if (env.DEV) {
-    return '';
-  }
-
-  return 'http://localhost:3001';
-}
 
 function shouldSkipSessionRefresh(url: string): boolean {
   return url.includes('/api/auth/login') || url.includes('/api/auth/refresh');
@@ -434,136 +410,42 @@ http.interceptors.response.use(
   }
 );
 
-export interface SegmentReviewChange {
-  subject: string;
-  field: string;
-  value: string;
-  evidence: string;
-  timeline?: string;
-}
-export interface SegmentReviewSession {
-  id: string;
-  revision: number;
-  status: 'waiting' | 'generating' | 'complete' | 'cancelled' | 'failed' | 'applied';
-  canRetry?: boolean;
-  chapter?: ChapterItem;
-  postprocessWarning?: string;
-  baseUpdatedAt: string;
-  operationId: string;
-  confirmed: string[];
-  pending: string;
-  pendingOriginal?: string;
-  chapterOriginal?: string;
-  completedDraft?: string;
-  segmentTotal: number;
-  changes: SegmentReviewChange[];
-  stateKnown: boolean;
-  inheritedState: string;
-  timelineOptions?: Array<{ id: string; label: string }>;
-}
-export interface SegmentReviewRequest {
-  action: 'start' | 'continue' | 'rewrite' | 'cancel' | 'cancel-start' | 'apply' | 'retry';
-  revision?: number;
-  clientRequestId?: string;
-  startRequestId?: string;
-  instruction?: string;
-  sessionId?: string;
-  text?: string;
-  expectedIndex?: number;
-  stateUnknown?: boolean;
-  appearingCharacters?: string[];
-  changes?: SegmentReviewChange[];
+export type {
+  SegmentReviewChange,
+  SegmentReviewSession,
+  SegmentReviewPreview,
+  SegmentReviewRequest,
+} from './segmentReviewApi';
+
+function unwrapPayload<T>(result: unknown): T {
+  if (
+    result &&
+    typeof result === 'object' &&
+    'data' in result &&
+    (result as { data?: unknown }).data !== undefined
+  ) {
+    return (result as { data: T }).data;
+  }
+  return result as T;
 }
 
-export interface SegmentReviewPreview {
-  pendingOriginal: string;
-  segmentIndex: number;
-  segmentTotal: number;
-  operationId: string;
-}
+export const segmentReviewApi = createSegmentReviewApi({
+  http,
+  getApiBaseURL,
+  requestAuthorizedSse,
+  unwrapPayload,
+});
 
 // Legacy API methods for backward compatibility
 export const apiClient = {
-  async getSegmentReview(projectId: string, chapterNo: number) {
-    const response = await http.get(
-      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`
-    );
-    return this.unwrapPayload<SegmentReviewSession | null>(response.data);
-  },
-  async segmentReview(
-    projectId: string,
-    chapterNo: number,
-    payload: SegmentReviewRequest,
-    options?: { signal?: AbortSignal; timeout?: number }
-  ) {
-    const response = await http.post(
-      `/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review`,
-      payload,
-      options
-    );
-    return this.unwrapPayload<SegmentReviewSession | { single: true }>(response.data);
-  },
-  async streamSegmentReview(
-    projectId: string,
-    chapterNo: number,
-    payload: SegmentReviewRequest,
-    callbacks: {
-      onSegmentStart: (preview: SegmentReviewPreview) => void;
-      onContent: (text: string) => void;
-      onStage: (stage: 'draft' | 'continuity') => void;
-    },
-    signal: AbortSignal
-  ) {
-    let result: SegmentReviewSession | { single: true } | undefined;
-    const url = `${getApiBaseURL()}/api/projects/${encodeURIComponent(projectId)}/knowledge/chapters/${chapterNo}/optimize/segment-review/stream`;
-    await requestAuthorizedSse(
-      url,
-      { method: 'POST', body: JSON.stringify(payload), signal },
-      'segments',
-      (data) => {
-        const event = JSON.parse(data) as
-          | ({ event: 'segment_start' } & SegmentReviewPreview)
-          | { event: 'stage'; stage: 'draft' | 'continuity' }
-          | { event: 'content' | 'error'; data: string }
-          | { event: 'end'; data: SegmentReviewSession | { single: true } };
-        switch (event.event) {
-          case 'segment_start':
-            callbacks.onSegmentStart(event);
-            break;
-          case 'content':
-            callbacks.onContent(event.data);
-            break;
-          case 'stage':
-            callbacks.onStage(event.stage);
-            break;
-          case 'end':
-            result = event.data;
-            return true;
-          case 'error':
-            throw new Error(event.data);
-        }
-      }
-    );
-    if (!result) throw new Error('逐段改写连接已断开，可重新打开以恢复进度');
-    return result;
-  },
+  ...segmentReviewApi,
   async getAuthorOperationUsage(projectId: string, operationId: string) {
     const response = await http.get(
       `/api/projects/${encodeURIComponent(projectId)}/author-operations/${encodeURIComponent(operationId)}/usage`
     );
     return this.unwrapPayload<NonNullable<SummaryJob['operationUsage']> | null>(response.data);
   },
-  unwrapPayload<T>(result: unknown): T {
-    if (
-      result &&
-      typeof result === 'object' &&
-      'data' in result &&
-      (result as { data?: unknown }).data !== undefined
-    ) {
-      return (result as { data: T }).data;
-    }
-    return result as T;
-  },
+  unwrapPayload,
 
   // Compatibility methods
   async getProjects() {
@@ -674,8 +556,8 @@ export const apiClient = {
     return this.unwrapPayload<{ id: string }>(response.data);
   },
 
-  async getKnowledge(projectId: string) {
-    const response = await http.get(`/api/projects/${projectId}/knowledge`);
+  async getKnowledge(projectId: string, signal?: AbortSignal) {
+    const response = await http.get(`/api/projects/${projectId}/knowledge`, { signal });
     return this.unwrapPayload<KnowledgeItem>(response.data);
   },
 
@@ -705,7 +587,7 @@ export const apiClient = {
     projectId: string,
     chapterNo: number,
     versionId: string,
-    expectedEditBasis: { title: string; contentHash: string }
+    expectedEditBasis: ChapterEditBasis
   ) {
     const response = await http.post(
       `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/versions/${encodeURIComponent(versionId)}/restore`,
@@ -741,7 +623,11 @@ export const apiClient = {
       onDone?: (result: { completed: boolean }) => void;
       onError?: (message: string) => void;
     },
-    options?: SseStreamOptions & { expectedContentHash?: string; operationId?: string }
+    options?: SseStreamOptions & {
+      expectedContentHash?: string;
+      expectedChapterId?: string;
+      operationId?: string;
+    }
   ): Promise<void> {
     await requestAuthorizedSse(
       `/api/projects/${projectId}/knowledge/chapters/${chapterNo}/after-save`,
@@ -750,6 +636,7 @@ export const apiClient = {
         body: JSON.stringify({
           actions,
           expectedContentHash: options?.expectedContentHash,
+          expectedChapterId: options?.expectedChapterId,
           operationId: options?.operationId,
         }),
         signal: options?.signal,
@@ -788,35 +675,16 @@ export const apiClient = {
       prompt?: string;
       chapterNo?: number;
       useStructuredKb?: boolean;
-      projectCtx: {
-        outlineSummary: string;
-        personaProfile: string;
-        chapters: Array<{
+      retrievalMode?: 'auto' | 'structured_only' | 'vector_only';
+      extraContext?: {
+        task: {
           chapterNo: number;
-          title: string;
-          summary: string;
-          content?: string;
-          contentTail?: string;
-          contentHash?: string;
-          structuredMatchingText?: string;
-        }>;
-        knowledgeDocuments?: Array<{
-          id: string;
-          title: string;
-          content: string;
-          docType?: string;
-          personaId?: string | null;
-        }>;
-        chapterSummaryPromptCount?: number;
-        chapterSummaryMemoryCount?: number;
-        priorChapterTailChars?: number;
-        contextExcerptMaxChars?: number;
-        outlineMaxChars?: number;
-        personaProfileMaxChars?: number;
-        relationMemoMaxChars?: number;
-        personas?: ReturnType<typeof buildPersonasContextPayload>;
+          goal: string;
+          pov: string;
+          mustInclude: string[];
+          avoid: string[];
+        };
       };
-      extraContext?: Record<string, unknown>;
     }
   ): Promise<PreviewRetrievalResult> {
     const response = await http.post('/api/preview-retrieval', { projectId, ...body });
@@ -825,7 +693,12 @@ export const apiClient = {
 
   async insertChapter(
     projectId: string,
-    payload: { chapterNo: number; title: string; content: string }
+    payload: {
+      chapterNo: number;
+      title: string;
+      content: string;
+      expectedDirectoryVersion?: string;
+    }
   ) {
     const response = await http.post(
       `/api/projects/${projectId}/knowledge/chapters/insert`,
@@ -834,15 +707,18 @@ export const apiClient = {
     return this.unwrapPayload<ChapterUpsertResult>(response.data);
   },
 
-  async deleteChapter(projectId: string, chapterNo: number) {
+  async deleteChapter(projectId: string, chapterNo: number, basis?: ChapterDeleteBasis) {
     const response = await http.delete(
-      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}`
+      `/api/projects/${projectId}/knowledge/chapters/${chapterNo}`,
+      { params: basis }
     );
     return this.unwrapPayload<{ id: number }>(response.data);
   },
 
-  async renumberChapters(projectId: string) {
-    const response = await http.post(`/api/projects/${projectId}/knowledge/chapters/renumber`);
+  async renumberChapters(projectId: string, expectedDirectoryVersion?: string) {
+    const response = await http.post(`/api/projects/${projectId}/knowledge/chapters/renumber`, {
+      expectedDirectoryVersion,
+    });
     return this.unwrapPayload<{ renumberedCount: number }>(response.data);
   },
 
@@ -1197,162 +1073,6 @@ export const apiClient = {
     return response.data;
   },
 
-  async syncProjectContext(
-    projectId: string,
-    options: {
-      chapterNo?: number;
-      selectedEventIds?: string[];
-    } = {}
-  ) {
-    const workspace = await this.getWorkspace(projectId);
-    const promptConfigRes = await http.get(`/api/projects/${projectId}/prompt-config`);
-    const promptConfig = this.unwrapPayload<{ systemPromptText?: string }>(promptConfigRes.data);
-    const resolvedSystemPromptText =
-      (typeof promptConfig?.systemPromptText === 'string' &&
-        promptConfig.systemPromptText.trim()) ||
-      workspace.settings.systemPromptText;
-    const activePersona =
-      workspace.personas.find((persona) => persona.id === workspace.settings.activePersonaId) ||
-      workspace.personas.find((persona) => persona.status === 'published') ||
-      null;
-
-    const selectedEvents = options.selectedEventIds?.length
-      ? await this.resolveSelectedRelationEvents(projectId, options.selectedEventIds)
-      : [];
-
-    const docRes = await http.get(`/api/projects/${projectId}/documents`);
-    const docList = this.unwrapPayload<DocumentItem[]>(docRes.data);
-
-    const ragBaseURL = getRagOrchestratorBaseURL();
-    const contextUrl = ragBaseURL
-      ? `${ragBaseURL}/api/projects/${projectId}/context`
-      : `/api/projects/${projectId}/context`;
-    const priorChapterNo = (options.chapterNo ?? 1) - 1;
-    const tailChars = workspace.settings.priorChapterTailChars ?? 800;
-
-    const response = await fetch(contextUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        systemPromptText: resolvedSystemPromptText,
-        personaProfile: activePersona
-          ? buildGenerationPersonaProfile(activePersona)
-          : '未配置人物设定',
-        outlineSummary: workspace.knowledge.outlineSummary,
-        chapters: (() => {
-          const byNo = new Map<
-            number,
-            {
-              chapterNo: number;
-              title: string;
-              summary: string;
-              contentTail?: string;
-              structuredMatchingText?: string;
-              contentHash?: string;
-              updatedAt?: string;
-            }
-          >();
-          for (const chapter of workspace.knowledge.chapters) {
-            const structured = resolveWorkbenchStructuredInfo(
-              chapter.chapterNo,
-              workspace.knowledge.chapters,
-              workspace.knowledge.workbenchStructuredByChapter
-            );
-            byNo.set(chapter.chapterNo, {
-              chapterNo: chapter.chapterNo,
-              title: chapter.title,
-              summary: chapter.summary || chapter.content.slice(0, 160),
-              ...(chapter.chapterNo === priorChapterNo && tailChars > 0
-                ? { contentTail: chapter.content.trim().slice(-tailChars) }
-                : {}),
-              structuredMatchingText: resolveEffectiveStructuredMatchingText(structured),
-              ...(chapter.contentHash ? { contentHash: chapter.contentHash } : {}),
-              ...(chapter.updatedAt ? { updatedAt: chapter.updatedAt } : {}),
-            });
-          }
-          for (const [key, draft] of Object.entries(
-            workspace.knowledge.workbenchStructuredByChapter ?? {}
-          )) {
-            const chapterNo = Number(key);
-            if (!Number.isFinite(chapterNo) || chapterNo <= 0 || byNo.has(chapterNo)) {
-              continue;
-            }
-            byNo.set(chapterNo, {
-              chapterNo,
-              title: `第${chapterNo}章`,
-              summary: '',
-              structuredMatchingText: resolveEffectiveStructuredMatchingText(draft),
-            });
-          }
-          return [...byNo.values()].sort((a, b) => a.chapterNo - b.chapterNo);
-        })(),
-        knowledgeDocuments: docList.map((doc) => ({
-          docType: doc.docType ?? 'other',
-          id: doc.id,
-          title: doc.title,
-          content: doc.content,
-          personaId: doc.personaId ?? null,
-        })),
-        chapterSummaryPromptCount: workspace.settings.chapterSummaryPromptCount,
-        chapterSummaryMemoryCount:
-          (workspace.settings as { chapterSummaryMemoryCount?: number })
-            .chapterSummaryMemoryCount ?? 3,
-        priorChapterTailChars: tailChars,
-        contextExcerptMaxChars:
-          (workspace.settings as { contextExcerptMaxChars?: number }).contextExcerptMaxChars ?? 400,
-        outlineMaxChars:
-          (workspace.settings as { outlineMaxChars?: number }).outlineMaxChars ?? 4000,
-        personaProfileMaxChars:
-          (workspace.settings as { personaProfileMaxChars?: number }).personaProfileMaxChars ??
-          2000,
-        relationMemoMaxChars:
-          (workspace.settings as { relationMemoMaxChars?: number }).relationMemoMaxChars ?? 2000,
-        generationTemperature: workspace.settings.generationTemperature,
-        generationWritingModel: workspace.settings.generationWritingModel ?? null,
-        generationUtilityModel: workspace.settings.generationUtilityModel ?? null,
-        writingGenerationTemperature: workspace.settings.writingGenerationTemperature ?? null,
-        contentSafetyScanEnabled: workspace.settings.contentSafetyScanEnabled !== false,
-        contentSafetyCustomRules: Array.isArray(workspace.settings.contentSafetyCustomRules)
-          ? workspace.settings.contentSafetyCustomRules
-          : [],
-        selectedRelationMemory: buildRelationMemoryBlock(selectedEvents),
-        usedRelationEvents: selectedEvents,
-        personas: buildPersonasContextPayload(workspace.personas),
-        writingStyleGuide: workspace.settings.writingStyleGuide,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorBody = await response.text().catch(() => '');
-      throw new Error(errorBody || '同步项目上下文失败');
-    }
-  },
-
-  async resolveSelectedRelationEvents(projectId: string, selectedEventIds: string[]) {
-    const events = await this.getRelationEvents(projectId);
-    const eventMap = new Map(events.map((event) => [event.id, event]));
-    const resolved: UsedRelationEventItem[] = [];
-
-    for (const eventId of [...new Set(selectedEventIds)]) {
-      const event = eventMap.get(eventId);
-      if (!event) {
-        throw new Error(`未找到可用关系事件: ${eventId}`);
-      }
-      resolved.push({
-        id: event.id,
-        protagonist: event.protagonist,
-        counterparty: event.counterparty,
-        summary: event.summary,
-        evidenceSnippet: event.evidenceSnippet,
-        chapterNo: event.chapterNo,
-      });
-    }
-
-    return resolved;
-  },
-
   // SSE streaming generation for writing workbench
   async generateWriteOutlineSSE(
     projectId: string,
@@ -1670,6 +1390,7 @@ export const apiClient = {
       targetWords?: number;
       appearingCharacters?: string[];
       selectedEventIds?: string[];
+      selectedEvidenceIds?: string[];
     },
     outline: {
       confirmedOutlineText: string;
@@ -1683,20 +1404,9 @@ export const apiClient = {
     discussionSources?: DiscussionEvidenceRef[],
     fromDiscussion = false
   ): Promise<void> {
-    const useProjectApi = fromDiscussion;
-    if (!useProjectApi) {
-      await this.syncProjectContext(projectId, {
-        chapterNo: task.chapterNo,
-        selectedEventIds: task.selectedEventIds,
-      });
-    }
-
-    const ragBaseURL = getRagOrchestratorBaseURL();
-    const draftUrl = useProjectApi
+    const draftUrl = fromDiscussion
       ? `/api/projects/${projectId}/discussion/generate-draft/stream`
-      : ragBaseURL
-        ? `${ragBaseURL}/api/generate/draft`
-        : '/api/generate/draft';
+      : `${getApiBaseURL()}/api/generate/draft`;
 
     await requestAuthorizedSse(
       draftUrl,
@@ -2612,22 +2322,18 @@ export const apiClient = {
       `/api/projects/${projectId}/knowledge/chapters/import/preview`,
       { content }
     );
-    return this.unwrapPayload<{
-      totalChars: number;
-      detectedCount: number;
-      chapters: Array<{
-        chapterNo: number;
-        title: string;
-        contentLength: number;
-        contentPreview: string;
-      }>;
-    }>(response.data);
+    return this.unwrapPayload<ChapterImportPreview>(response.data);
   },
 
   async importChapterConfirm(
     projectId: string,
     content: string,
-    options?: { chapterNos?: number[]; autoExtractRelationEvents?: boolean }
+    options?: {
+      chapterNos?: number[];
+      autoExtractRelationEvents?: boolean;
+      expectedDirectoryVersion?: string;
+      expectedChapterVersions?: ChapterDirectoryEntryVersion[];
+    }
   ) {
     const response = await http.post(
       `/api/projects/${projectId}/knowledge/chapters/import/confirm`,
@@ -2635,6 +2341,8 @@ export const apiClient = {
         content,
         chapterNos: options?.chapterNos,
         autoExtractRelationEvents: options?.autoExtractRelationEvents,
+        expectedDirectoryVersion: options?.expectedDirectoryVersion,
+        expectedChapterVersions: options?.expectedChapterVersions,
       }
     );
     return this.unwrapPayload<{
@@ -2716,6 +2424,31 @@ export interface ChapterUpsertResult extends ChapterItem {
   pendingActions?: ChapterPendingAction[];
 }
 
+export interface ChapterDeleteBasis {
+  expectedDirectoryVersion?: string;
+  chapterId?: string;
+  expectedChapterUpdatedAt?: string;
+}
+
+interface ChapterDirectoryEntryVersion {
+  chapterNo: number;
+  chapterId: string;
+  updatedAt: string;
+}
+
+export interface ChapterImportPreview {
+  totalChars: number;
+  detectedCount: number;
+  chapterDirectoryVersion?: string;
+  existingChapterVersions?: ChapterDirectoryEntryVersion[];
+  chapters: Array<{
+    chapterNo: number;
+    title: string;
+    contentLength: number;
+    contentPreview: string;
+  }>;
+}
+
 export interface WriteContextReadiness {
   chapterNo: number;
   priorChapterExists: boolean;
@@ -2741,6 +2474,7 @@ export interface PreviewRetrievalItem {
 }
 
 export interface PreviewRetrievalResult {
+  retrievalStatus: 'matched' | 'no_match' | 'degraded';
   items: PreviewRetrievalItem[];
   tokenBudget: number;
   tokenUsed: number;
@@ -2796,25 +2530,10 @@ export interface PersonaItem {
   updatedAt: string;
 }
 
-export function buildPersonasContextPayload(personas: PersonaItem[]) {
-  return personas.map((persona) => ({
-    id: persona.id,
-    name: persona.name,
-    profile: persona.profile,
-    state: persona.state,
-    status: persona.status,
-    chapterStates: persona.chapterStates,
-  }));
-}
-
-export function buildGenerationPersonaProfile(persona: PersonaItem): string {
-  const profile = `${persona.name}\n人物设定：${persona.profile}`;
-  return persona.chapterStates?.length ? profile : `${profile}\n当前状态：${persona.state}`;
-}
-
 export type ChapterSummarySource = 'llm' | 'fallback' | 'manual';
 
 export interface ChapterItem {
+  chapterId?: string;
   chapterNo: number;
   title: string;
   content: string;
@@ -3407,6 +3126,7 @@ export interface WriteChapterOutlineStartEvent {
 export interface KnowledgeItem {
   outlineSummary: string;
   chapters: ChapterItem[];
+  chapterDirectoryVersion?: string;
   workbenchStructuredByChapter?: Record<string, ChapterStructuredInfo>;
   indexVersion: number;
   lastIndexedAt: string | null;
@@ -3609,32 +3329,4 @@ export interface UsedRelationEventItem {
   summary: string;
   evidenceSnippet?: string;
   chapterNo?: number | null;
-}
-
-function buildRelationMemoryBlock(events: UsedRelationEventItem[]): string {
-  if (events.length === 0) {
-    return '';
-  }
-
-  const lines = events.map((event, index) => {
-    const chapterLabel =
-      typeof event.chapterNo === 'number' && event.chapterNo > 0
-        ? `第${event.chapterNo}章`
-        : '章节未标注';
-    const pair = `${event.protagonist}-${event.counterparty}`;
-    let line = `${index + 1}. [${chapterLabel}][${pair}] ${event.summary}`;
-    if (event.evidenceSnippet?.trim()) {
-      line += `\n   证据：${event.evidenceSnippet.trim()}`;
-    }
-    return line;
-  });
-
-  return [
-    '【用户选择的关系事件（既定事实）】',
-    lines.join('\n'),
-    '',
-    '【执行约束】',
-    '- 上述事件视为已发生事实，不得无因否定',
-    '- 如需关系反转，必须写出过渡情节',
-  ].join('\n');
 }

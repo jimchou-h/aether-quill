@@ -1,7 +1,8 @@
 # chapter-lock-marker Specification
 
 ## Purpose
-TBD - created by archiving change add-chapter-lock-marker. Update Purpose after archive.
+支持项目所有者和编辑者在章节列表保存锁定标记，查看者可读取状态。标记作为独立的章节元数据持久化，刷新或重启后仍可显示，正文权限与版本按原有规则处理。
+
 ## Requirements
 ### Requirement: 作者可切换章节锁定标记
 

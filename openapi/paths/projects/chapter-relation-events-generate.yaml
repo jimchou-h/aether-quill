@@ -3,7 +3,8 @@ post:
     - Projects
   summary: Generate relation events from a chapter
   description: |
-    从章节正文抽取关系事件并写入。重新生成时会先软删除该章已有关系事件，再写入本次抽取结果。
+    从已保存的章节正文提取关系事件。提交时软删除该章需要替换的旧事件，再保存本次结果。
+    提取期间正文或目标章的关系事件发生变更时，返回 409，已提交的关系事件保持可读。
   security:
     - BearerAuth: []
   parameters:
@@ -19,13 +20,13 @@ post:
         type: integer
         minimum: 1
   responses:
-    '200':
+    '201':
       description: Relation events generated
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -35,22 +36,30 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or chapter not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '409':
+      description: The source chapter body or its active relation events changed during extraction.
+    '500':
+      description: The project change failed to commit. Previously committed data remains readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '502':
       description: Extraction service failed
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

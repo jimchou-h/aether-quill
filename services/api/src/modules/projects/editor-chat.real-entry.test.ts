@@ -26,6 +26,16 @@ import {
   assembleEditorChatPrompt,
 } from './editor-chat-prompt.util';
 
+const GATEWAY_TOKEN = 'synthetic-editor-chat-gateway-token';
+const previousGatewayToken = process.env.RAG_GATEWAY_TOKEN;
+before(() => {
+  process.env.RAG_GATEWAY_TOKEN = GATEWAY_TOKEN;
+});
+after(() => {
+  if (previousGatewayToken === undefined) delete process.env.RAG_GATEWAY_TOKEN;
+  else process.env.RAG_GATEWAY_TOKEN = previousGatewayToken;
+});
+
 /** 落在 orchestrator 项目上下文里的旧主 Prompt：被覆盖后不得再出现在最终消息中。 */
 const CTX_PROJECT_GUIDE = 'CTX_PROJECT_GUIDE_WRITE_ONLY_BODY';
 /** 服务端本轮解析出的生效主 Prompt（含「只输出正文」这类成稿要求）。 */
@@ -158,6 +168,7 @@ describe('AQ-389 编辑对话分层：真实网关 → 真实 orchestrator → �
     Object.assign(env, {
       NODE_ENV: 'test',
       RAG_ORCHESTRATOR_PORT: String(orchestratorPort),
+      RAG_GATEWAY_TOKEN: GATEWAY_TOKEN,
       DEEPSEEK_API_URL: `http://127.0.0.1:${providerPort}/v1`,
       SILICONFLOW_API_URL: `http://127.0.0.1:${providerPort}/v1`,
       PROVIDER_API_KEY: 'editor-chat-entry-only',
@@ -194,7 +205,7 @@ describe('AQ-389 编辑对话分层：真实网关 → 真实 orchestrator → �
       try {
         const response = await fetch(`${orchestratorUrl}/api/projects/${PROJECT_ID}/context`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-aq-rag-gateway-token': GATEWAY_TOKEN },
           body: JSON.stringify({ systemPromptText: CTX_PROJECT_GUIDE, chapters: [] }),
           signal: AbortSignal.timeout(1500),
         });

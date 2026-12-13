@@ -2,7 +2,7 @@ post:
   tags:
     - Projects
   summary: Publish persona
-  description: Publish a persona draft and set it as the active persona for the project
+  description: Commits the selected character as the active published character in the project.
   security:
     - BearerAuth: []
   parameters:
@@ -17,13 +17,13 @@ post:
       schema:
         type: string
   responses:
-    '200':
+    '201':
       description: Persona published
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -33,10 +33,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or persona not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The project change failed to commit. Previously committed data remains readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

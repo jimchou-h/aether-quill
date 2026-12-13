@@ -81,6 +81,7 @@ async function mockWritingSession(page: Page) {
           ],
           tokenUsed: 0,
           tokenBudget: 1000,
+          retrievalStatus: 'degraded',
         },
       },
     })
@@ -108,6 +109,39 @@ async function mockWritingSession(page: Page) {
   return { id, drafts, outlines, saved, afterSave };
 }
 
+test('大纲缺少完成回执时保留片段，重新生成后才可确认', async ({ page }) => {
+  const { id } = await mockWritingSession(page);
+  let requestCount = 0;
+  await page.route(`**/api/projects/${id}/write/outline`, (route) => {
+    requestCount++;
+    const event =
+      requestCount === 1
+        ? { event: 'content', data: '仍需重试的大纲片段' }
+        : { event: 'end', outlineText: '重试返回的完整大纲', outlineId: 'recovered-outline' };
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify(event)}\n\n`,
+    });
+  });
+  await page.goto(`/projects/${id}/workbench`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('spinbutton', { name: /章节号/ }).fill('7');
+  await page.getByRole('textbox', { name: '本章目标' }).fill('寻找失落的信');
+  const preview = page.getByRole('dialog', { name: '检索预览' });
+  await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await preview.getByRole('button', { name: '确认并生成' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: '缺少完成回执' }).first()).toBeVisible();
+  const outline = page.getByRole('textbox', { name: '大纲内容（可直接编辑）' });
+  await expect(outline).toHaveValue('仍需重试的大纲片段');
+  const confirm = page.getByRole('button', { name: '确认大纲', exact: true });
+  await expect(confirm).toBeDisabled();
+  await page.getByRole('button', { name: '重新生成', exact: true }).click();
+  await expect(outline).toHaveValue('重试返回的完整大纲');
+  expect(requestCount).toBe(2);
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(page.getByRole('button', { name: '生成正文', exact: true })).toBeEnabled();
+});
+
 test('retains the form and the submitted outline task across project pages', async ({ page }) => {
   const { id, drafts, outlines, saved, afterSave } = await mockWritingSession(page);
   await page.goto(`/projects/${id}/workbench`, { waitUntil: 'domcontentloaded' });
@@ -127,6 +161,7 @@ test('retains the form and the submitted outline task across project pages', asy
   await expect(page.getByRole('textbox', { name: /叙事视角/ })).toHaveValue('林策第一人称');
 
   await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await expect(page.getByText('向量检索暂不可用', { exact: true })).toBeVisible();
   await page.getByRole('checkbox', { name: /证据乙/ }).uncheck();
   await page
     .getByRole('dialog', { name: '检索预览' })
@@ -202,13 +237,62 @@ test('retains the form and the submitted outline task across project pages', asy
   await page.getByRole('button', { name: '接受草稿并保存' }).click();
   await expect
     .poll(() => saved.at(-1))
-    .toMatchObject({ chapterNo: 7, content: '作者修改后的正文\n第二段' });
+    .toMatchObject({ chapterNo: 7, content: '作者修改后的正文\n第二段', createOnly: true });
   await expect.poll(() => afterSave.length).toBe(1);
   expect(outlines[0]?.operationId).toMatch(/^[0-9a-f-]{36}$/);
   expect((drafts[0] as unknown as { operationId: string }).operationId).toBe(
     outlines[0]?.operationId
   );
   expect(afterSave[0]?.operationId).toBe(outlines[0]?.operationId);
+});
+
+test('工作台生成已有章时记录原基准，保存冲突后保留编辑稿', async ({ page }) => {
+  const { id, afterSave } = await mockWritingSession(page);
+  const base = `**/api/projects/${id}`;
+  const original = {
+    chapterNo: 7,
+    title: '生成前的标题',
+    content: '旧正文',
+    contentHash: 'a'.repeat(64),
+  };
+  const saved: Array<Record<string, unknown>> = [];
+  await page.route(`${base}/knowledge`, (route) =>
+    route.fulfill({ json: { code: 0, data: { chapters: [original] } } })
+  );
+  await page.route(`${base}/knowledge/chapters`, (route) => {
+    saved.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 409,
+      json: { code: 1307, msg: '当前章节已更新，请保留草稿并重新核对' },
+    });
+  });
+
+  await page.goto(`/projects/${id}/workbench`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('spinbutton', { name: /章节号/ }).fill('7');
+  await page.getByRole('textbox', { name: '本章目标' }).fill('寻找失落的信');
+  await page.getByRole('button', { name: /生成章节大纲/ }).click();
+  await page.getByRole('button', { name: '确认并生成' }).click();
+  await page.getByRole('button', { name: '确认大纲', exact: true }).click();
+  await page.getByRole('button', { name: '生成正文', exact: true }).click();
+  await page.getByRole('button', { name: '确认并生成' }).click();
+
+  const editor = page.getByRole('textbox', { name: '编辑正文草稿' });
+  await expect(editor).toHaveValue('最终正文');
+  await editor.fill('作者编辑的工作稿');
+  await page.getByRole('button', { name: '接受草稿并保存' }).click();
+
+  await expect(page.getByText(/当前章节已更新，请保留草稿并重新核对/).first()).toBeVisible();
+  await expect(editor).toBeEditable();
+  await expect(editor).toHaveValue('作者编辑的工作稿');
+  expect(saved).toMatchObject([
+    {
+      chapterNo: 7,
+      content: '作者编辑的工作稿',
+      writeSource: 'accepted-draft',
+      expectedEditBasis: { title: original.title, contentHash: original.contentHash },
+    },
+  ]);
+  expect(afterSave).toHaveLength(0);
 });
 
 test('长正文流在窄屏滚动和切换标签后仍只有一个键盘可达的中断入口', async ({ page }) => {

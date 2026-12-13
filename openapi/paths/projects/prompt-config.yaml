@@ -2,7 +2,7 @@ get:
   tags:
     - PromptConfig
   summary: Get prompt config
-  description: Get prompt configuration for a project
+  description: Available to project owners, editors, and viewers.
   security:
     - BearerAuth: []
   parameters:
@@ -19,7 +19,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -29,22 +29,22 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
 
 put:
   tags:
     - PromptConfig
   summary: Update prompt config
   description: >
-    Save the project system prompt. Identical text (ignoring CRLF vs LF) is a no-op and
-    keeps isPublished unchanged; only a real content change creates a new unpublished draft.
-    Empty or whitespace-only systemPromptText is rejected and MUST NOT clear the stored prompt.
+    Save the project system prompt as an owner or editor. Identical text after CRLF and LF
+    normalization preserves the publication state. A content change creates an unpublished draft.
+    Blank systemPromptText is rejected and the stored prompt remains available.
   security:
     - BearerAuth: []
   parameters:
@@ -73,7 +73,7 @@ put:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -83,16 +83,28 @@ put:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '409':
+      description: The project prompt changed while the draft was being saved.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The requested change failed to commit.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

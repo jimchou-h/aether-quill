@@ -13,6 +13,7 @@ import type { ChapterStructuredInfo } from '../services/api';
  * @property {string} updatedAt - 更新时间
  */
 export interface ChapterEntry {
+  chapterId?: string;
   chapterNo: number;
   title: string;
   content: string;

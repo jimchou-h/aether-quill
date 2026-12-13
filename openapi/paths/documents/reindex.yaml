@@ -2,7 +2,10 @@ post:
   tags:
     - Documents
   summary: Reindex document
-  description: Trigger reindexing of a document
+  description: >
+    Request a durable indexing attempt as the document project's owner or editor.
+    Dispatch may continue after restarting the API or worker. The previous
+    publication remains available until a new attempt completes successfully.
   security:
     - BearerAuth: []
   parameters:
@@ -11,15 +14,14 @@ post:
       required: true
       schema:
         type: string
-        format: uuid
   responses:
-    '200':
-      description: Reindexing started
+    '201':
+      description: Reindexing accepted
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -27,7 +29,6 @@ post:
                     properties:
                       documentId:
                         type: string
-                        format: uuid
                       indexStatus:
                         type: string
                         enum: [pending, indexing, completed, failed]
@@ -36,10 +37,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Document not found
+      description: Document not found or not visible to this project role
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '409':
+      description: Document changed concurrently (1206). Reload and retry the request.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

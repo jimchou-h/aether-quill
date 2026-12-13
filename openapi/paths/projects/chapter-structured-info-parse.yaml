@@ -4,7 +4,8 @@ post:
   summary: Parse structured knowledge-matching info for a chapter
   description: |
     调用编排服务对「本章目标字段（workbench）」或「章节正文（chapter）」做结构化抽取，
-    将结果写入章节 `structuredInfo`，供后续生成时做知识库标题匹配与整文注入。
+    有正文时只更新该章结构化结果。无正文的工作台解析把结果写入目标章草稿。
+    任务状态可从现有工作区读取，失败后可用同一入口显式重试。
   security:
     - BearerAuth: []
   parameters:
@@ -26,13 +27,13 @@ post:
         schema:
           $ref: '../../openapi.yaml#/components/schemas/StructuredInfoParseRequest'
   responses:
-    '200':
+    '201':
       description: Parsed and persisted on chapter
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -42,22 +43,30 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or chapter not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '409':
+      description: The saved chapter or target draft changed, or a new parse replaced this attempt.
     '502':
       description: Upstream parse failed
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The change failed to commit. Previously committed body, history and derived content remain readable.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

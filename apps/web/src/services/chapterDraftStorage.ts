@@ -3,6 +3,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 export interface ChapterLocalDraft {
   id: string;
   scope: string;
+  chapterId?: string;
   chapterNo: number;
   title: string;
   content: string;
@@ -57,12 +58,10 @@ function database() {
   return connection;
 }
 
-export async function listChapterDrafts(
-  scope: string,
-  chapterNo: number
-): Promise<ChapterLocalDraft[]> {
+export async function listProjectChapterDrafts(scope: string): Promise<ChapterLocalDraft[]> {
   const db = await database();
-  const drafts = await db.getAllFromIndex('drafts', 'by-chapter', [scope, chapterNo]);
+  const chapterNumbersInScope = IDBKeyRange.bound([scope, 0], [scope, Number.MAX_VALUE]);
+  const drafts = await db.getAllFromIndex('drafts', 'by-chapter', chapterNumbersInScope);
   return drafts.sort((a, b) => b.changedAt - a.changedAt);
 }
 

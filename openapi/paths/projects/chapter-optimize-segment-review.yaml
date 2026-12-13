@@ -8,96 +8,77 @@ parameters:
     required: true
     schema: { type: integer, minimum: 1 }
 get:
+  operationId: restoreSegmentReview
   tags: [Projects]
   summary: Restore the current author's latest segment review
   security: [{ BearerAuth: [] }]
   responses:
     '200':
-      description: Latest session or null; canRetry is true only when the previous attempt is known to have ended. timelineOptions lists the exact allowed timeline IDs and anchored before/after labels when the current segment crosses a boundary.
+      description: Latest session or null.
       content:
         application/json:
           schema:
             allOf:
               - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
+                required: [data]
                 properties:
                   data:
-                    type: object
-                    nullable: true
-                    properties:
-                      pendingOriginal:
-                        type: string
-                        description: Exact original text from the saved split at the current pending index. Omitted when there is no pending segment.
-                      chapterOriginal: { type: string, description: Original chapter snapshot for a complete review. }
-                      completedDraft: { type: string, description: Merged confirmed segments for a complete review. }
-                      timelineOptions:
-                        type: array
-                        items:
-                          type: object
-                          required: [id, label]
-                          properties:
-                            id: { type: string }
-                            label: { type: string }
+                    oneOf:
+                      - $ref: '../../schemas/segment-review.yaml#/Session'
+                      - type: object
+                        nullable: true
+                        enum: [null]
+    '401':
+      description: Authentication required.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
+    '404':
+      description: Authorized project, chapter or session not found.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
 post:
+  operationId: actOnSegmentReview
   tags: [Projects]
   summary: Start or advance a segmented direct rewrite
-  description: Each generation request generates at most one segment. Use cancel-start with the original start request ID while preparation or the first segment is pending. Established sessions use cancel with their session ID and revision.
+  description: Each generation request produces at most one segment. Use cancel-start with the original start request ID while preparation or the first segment is pending.
   security: [{ BearerAuth: [] }]
   requestBody:
     required: true
     content:
       application/json:
-        schema:
-          type: object
-          required: [action]
-          properties:
-            action: { type: string, enum: [start, continue, rewrite, cancel, cancel-start, apply, retry] }
-            revision: { type: integer, minimum: 0 }
-            clientRequestId: { type: string, minLength: 1 }
-            startRequestId:
-              type: string
-              minLength: 1
-              description: Required for cancel-start. The clientRequestId of the exact start request to cancel, scoped to the authenticated author and chapter. No session ID or revision is required.
-            instruction: { type: string }
-            sessionId: { type: string }
-            text:
-              type: string
-              description: Current segment text for continue. Optional final edited chapter text for apply after all segments are confirmed.
-            expectedIndex: { type: integer, minimum: 0 }
-            stateUnknown: { type: boolean }
-            appearingCharacters: { type: array, items: { type: string } }
-            selectedEventIds: { type: array, items: { type: string } }
-            changes:
-              type: array
-              items:
-                type: object
-                required: [subject, field, value, evidence]
-                properties:
-                  subject: { type: string }
-                  field: { type: string }
-                  value: { type: string }
-                  evidence: { type: string }
-                  timeline: { type: string }
+        schema: { $ref: '../../schemas/segment-review.yaml#/Request' }
   responses:
-    '200':
-      description: Current segment, evidenced changes, stateKnown and confirmed preceding segments. Cancel-start returns the cancelled state and invalidates any late start result. Single is true when the original single-segment flow applies. An applied result may include postprocessWarning when chapter persistence succeeded but a later operation failed.
+    '201':
+      description: Current session or single-segment fallback.
       content:
         application/json:
           schema:
             allOf:
               - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
+                required: [data]
                 properties:
-                  data:
-                    type: object
-                    properties:
-                      pendingOriginal:
-                        type: string
-                        description: Exact original text from the saved split at the current pending index. Omitted when there is no pending segment.
-                      chapterOriginal: { type: string, description: Original chapter snapshot for a complete review. }
-                      completedDraft: { type: string, description: Merged confirmed segments for a complete review. }
-                      postprocessWarning: { type: string }
+                  data: { $ref: '../../schemas/segment-review.yaml#/Result' }
     '400':
-      description: Invalid request or chapter does not require segmentation
+      description: Invalid action or parameters.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
+    '401':
+      description: Authentication required.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
+    '404':
+      description: Authorized project, chapter or session not found.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }
     '409':
-      description: Revision or chapter version conflict
+      description: Session revision or chapter version conflict.
+      content:
+        application/json:
+          schema: { $ref: '../../openapi.yaml#/components/schemas/ErrorResponse' }

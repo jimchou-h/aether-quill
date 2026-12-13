@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, shallowRef, toRaw, watch } from 'vue';
 import {
   apiClient,
+  segmentReviewApi,
   formatChapterOptimizeStageLabel,
   type ChapterAiReviewFinding,
   type ChapterAiReviewFixApplied,
@@ -70,12 +71,12 @@ import ChapterOptimizeComparePane from './ChapterOptimizeComparePane.vue';
 import ChapterAiReviewPanel from './ChapterAiReviewPanel.vue';
 import ChapterRefinementPanel from './ChapterRefinementPanel.vue';
 import SseInterruptButton from '../common/SseInterruptButton.vue';
+import type { AutoLoopPromptLabCall } from '../../services/api';
 import type {
-  AutoLoopPromptLabCall,
   SegmentReviewPreview,
   SegmentReviewSession,
   SegmentReviewRequest,
-} from '../../services/api';
+} from '../../services/segmentReviewApi';
 import { isChapterRefinementEntryEnabled } from '../../utils/chapterRefinement';
 import { useAuthStore } from '../../stores/auth';
 
@@ -208,7 +209,11 @@ function clearSegmentPreview() {
   segmentStreamStage.value = null;
 }
 
-async function sendSegmentRequest(payload: SegmentReviewRequest) {
+type WithoutRequestId<T> = T extends { clientRequestId: string }
+  ? Omit<T, 'clientRequestId'>
+  : never;
+
+async function sendSegmentRequest(payload: WithoutRequestId<SegmentReviewRequest>) {
   const chapter = props.chapter;
   if (!chapter) throw new Error('章节不存在');
   const epoch = ++segmentRead;
@@ -230,7 +235,6 @@ async function sendSegmentRequest(payload: SegmentReviewRequest) {
     (payload.action === 'continue' &&
       session &&
       session.confirmed.length + 1 < session.segmentTotal);
-  const request = { ...payload, clientRequestId };
   const streamRequest =
     payload.action === 'start' || payload.action === 'continue' || payload.action === 'rewrite';
   const sink = generatingSegment ? createThrottledTextSink(segmentPreviewText) : null;
@@ -241,10 +245,10 @@ async function sendSegmentRequest(payload: SegmentReviewRequest) {
   }
   try {
     const response = streamRequest
-      ? apiClient.streamSegmentReview(
+      ? segmentReviewApi.streamSegmentReview(
           project,
           chapter.chapterNo,
-          request,
+          { ...payload, clientRequestId },
           {
             onSegmentStart: (preview) => {
               if (!sink || isStale()) return;
@@ -260,7 +264,7 @@ async function sendSegmentRequest(payload: SegmentReviewRequest) {
           },
           segmentStream.begin()
         )
-      : apiClient.segmentReview(project, chapter.chapterNo, request);
+      : segmentReviewApi.segmentReview(project, chapter.chapterNo, { ...payload, clientRequestId });
     const result = await response.finally(async () => {
       // 等取消回执后再消费先返回的首段，避免短暂打开已经取消的会话。
       if (start?.cancellation) await start.cancellation;
@@ -293,7 +297,7 @@ function cancelStartingSegmentReview() {
     props.chapter?.chapterNo === chapterNo;
   cancellingSegmentStart.value = true;
   errorMessage.value = '';
-  start.cancellation = apiClient
+  start.cancellation = segmentReviewApi
     .segmentReview(
       project,
       chapterNo,
@@ -356,7 +360,7 @@ async function restoreSegmentSession(polling = false) {
   const project = props.projectId;
   const chapterNo = chapter.chapterNo;
   try {
-    const session = await apiClient.getSegmentReview(project, chapterNo);
+    const session = await segmentReviewApi.getSegmentReview(project, chapterNo);
     if (
       read !== segmentRead ||
       !props.visible ||
@@ -2088,7 +2092,7 @@ async function applySegmentSession() {
     statusText.value = warning
       ? presentInfo(`逐段改写已应用；${warning}`)
       : presentSuccess('逐段改写已应用');
-    let updated = result.chapter;
+    let updated: ChapterItem | undefined = result.chapter;
     if (!updated) {
       try {
         updated = (await apiClient.getWorkspace(project)).knowledge.chapters.find(

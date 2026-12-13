@@ -13,6 +13,11 @@ export const config: AppConfig = {
 
 export { loadEnv } from './load-env';
 export {
+  assertProductionAuthCredential,
+  resolveApiJwtSecret,
+  resolveProjectUsageSigningSecret,
+} from './auth-env';
+export {
   assertRagInfrastructureEnv,
   getResolvedRagInfrastructureEnv,
   type RagServiceRole,

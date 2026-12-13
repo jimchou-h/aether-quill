@@ -181,6 +181,7 @@ export type MemoryChapterSummaryRetrieveOpts = {
   maxCount: number;
   /** 已在「近期章节摘要」池中的章号，语义记忆池不再重复注入 */
   excludeChapterNos?: Iterable<number>;
+  onUnavailable?: () => void;
 };
 
 /** 将向量检索原始行过滤为语义记忆章节列表（可单测，不依赖 Qdrant） */
@@ -254,6 +255,7 @@ export async function retrieveMemoryChapterSummaries(
     const { embeddings } = await provider.embed([embedText]);
     const vector = embeddings[0];
     if (!vector?.length) {
+      opts.onUnavailable?.();
       return [];
     }
 
@@ -264,7 +266,10 @@ export async function retrieveMemoryChapterSummaries(
       limit: maxCount + excludeSize + 5,
       with_payload: true,
       filter: {
-        must: [{ key: 'doc_type', match: { value: CHAPTER_SUMMARY_DOC_TYPE } }],
+        must: [
+          { key: 'project_id', match: { value: projectId } },
+          { key: 'doc_type', match: { value: CHAPTER_SUMMARY_DOC_TYPE } },
+        ],
       },
     });
 
@@ -276,7 +281,11 @@ export async function retrieveMemoryChapterSummaries(
 
     return pickMemoryChapterSummariesFromSearchRows(rows, opts);
   } catch (error) {
-    console.error(`Memory chapter summary retrieve failed for ${projectId}:`, error);
+    console.error(
+      'Memory chapter summary retrieve unavailable',
+      error instanceof Error ? error.name : 'unknown'
+    );
+    opts.onUnavailable?.();
     return [];
   }
 }

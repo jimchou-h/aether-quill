@@ -1,10 +1,10 @@
 post:
   tags:
     - Projects
-  summary: Confirm novel import - batch create chapters from parsed data
+  summary: Confirm selected chapters from a novel import
   description: |
-    接收用户确认后的章节列表（来自预览结果），批量创建/追加到项目章节中。
-    同名章节（相同 chapterNo）采用追加保留策略，不覆盖原有章节。
+    按用户确认的章号导入正文。替换现有章节时核对预览中的章节版本，并保留原有历史。
+    目录基准或覆盖目标变化时返回冲突。
   security:
     - BearerAuth: []
   parameters:
@@ -37,14 +37,21 @@ post:
               type: boolean
               description: 是否在导入后为每章自动抽取关系事件；默认 true。为 false 时跳过 AI 抽取，可稍后在章节页手动抽取。
               default: true
+            expectedDirectoryVersion:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+            expectedChapterVersions:
+              type: array
+              items:
+                $ref: '../../openapi.yaml#/components/schemas/ChapterDirectoryTargetVersion'
   responses:
-    '200':
+    '201':
       description: Chapters imported successfully
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -54,22 +61,24 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '409':
-      description: Chapter number conflict with existing
+      description: The directory or a selected overwrite target changed after preview.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The import failed to commit.

@@ -3,12 +3,10 @@
  *
  * 提供 plan / draft user prompt 拼装、章节版本乐观锁校验、instruction 校验等纯函数。
  *
- * 模板治理同步入口：`packages/prompt-templates/src/templates.ts`
- *  - chapterOptimizePlanTemplate / chapterOptimizeDraftTemplate（基础登记）
- *  - 本文件 `CHAPTER_OPTIMIZE_*_SYSTEM_PROMPT` 为**运行时仓库默认种子**（含衔接等扩展句）
- *  - `task-prompt-defaults.ts` 与 `rag-orchestrator/.../task-prompt-defaults.ts` 须与本文件保持一致
- * 任何一边变更，都必须同步另一边，避免运行时与治理副本漂移。
+ * 方案 Prompt 由 `@aether-quill/prompt-templates` 提供版本化仓库默认。
+ * 其他章节任务的运行时默认与对应编排器副本同步。
  */
+import { chapterOptimizePlanTemplate } from '@aether-quill/prompt-templates';
 import {
   CONTINUITY_STATE_CLOSE,
   CONTINUITY_STATE_FIELD_LABELS,
@@ -43,24 +41,14 @@ export interface ChapterOptimizeUsedRelationEvent {
   chapterNo: number | null;
 }
 
-export const CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY = 'chapter.optimize.plan';
+export const CHAPTER_OPTIMIZE_PLAN_TEMPLATE_KEY = chapterOptimizePlanTemplate.id;
 export const CHAPTER_OPTIMIZE_DRAFT_TEMPLATE_KEY = 'chapter.optimize.draft';
 export const CHAPTER_OPTIMIZE_DIRECT_DRAFT_TEMPLATE_KEY = 'chapter.optimize.direct-draft';
 export const CHAPTER_OPTIMIZE_PLOT_CONTEXT_TEMPLATE_KEY = 'chapter.optimize.plot-context';
 
 export type ChapterOptimizeRewriteMode = 'from-plan' | 'direct';
 
-export const CHAPTER_OPTIMIZE_PLAN_SYSTEM_PROMPT = [
-  '你是一位资深小说编辑，正在协助用户对一段已存在的章节正文进行定向优化。',
-  '本步骤只需要输出「优化方案」，不要直接输出新的正文。',
-  '方案应当结构化、按段落或要点列出，覆盖：',
-  '1) 用户要求与章节现状的差距诊断；',
-  '2) 计划改写的段落 / 情节 / 对白 / 人物动机；',
-  '3) 计划保留的关键事件与人物状态；',
-  '4) 风险与一致性提示（如与大纲、人物状态、关系事件的冲突点）。',
-  '请始终参考下文 <chapter-original> 标签中的原章节正文，不得凭空想象。',
-  '若【叙事上下文】含【前章衔接】/【下章衔接】，方案须兼顾章首承接与前章、章末过渡至下章开头，不得提出与下章锚点矛盾的情节。',
-].join('\n');
+export const CHAPTER_OPTIMIZE_PLAN_SYSTEM_PROMPT = chapterOptimizePlanTemplate.systemPromptText;
 
 export const CHAPTER_OPTIMIZE_DRAFT_SYSTEM_PROMPT = [
   '你是一位资深小说写作助手。本步骤按已确认的优化方案对给定正文做定向改写；只输出「优化后的章节正文」，不要方案、说明、Markdown 标题或代码块。',

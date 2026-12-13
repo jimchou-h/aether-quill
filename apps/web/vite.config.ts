@@ -14,18 +14,6 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     proxy: {
-      '^/api/projects/[^/]+/context': {
-        target: 'http://localhost:3001',
-        changeOrigin: true,
-      },
-      '/api/generate': {
-        target: 'http://localhost:3001',
-        changeOrigin: true,
-      },
-      '/api/preview-retrieval': {
-        target: 'http://localhost:3001',
-        changeOrigin: true,
-      },
       '/api': {
         target: 'http://localhost:3000',
         changeOrigin: true,

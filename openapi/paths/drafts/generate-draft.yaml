@@ -3,6 +3,7 @@ post:
     - Generation
   summary: Stream workbench chapter draft (SSE)
   description: |
+    项目所有者和编辑者可以发起生成。快照由 API 从项目已存资料构造。
     写作工作台两阶段生成之第二步：基于**已确认**的章节大纲流式生成正文。
     必须提供 `confirmedOutlineText`（或经服务端校验的 `outlineId` 与之一致）。
 
@@ -38,10 +39,28 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/WorkbenchGenerationRequestError'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: Project not found or the user cannot generate drafts in this project.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '502':
+      description: The orchestrator did not accept the prepared context.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '503':
+      description: Orchestrator unavailable before streaming.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

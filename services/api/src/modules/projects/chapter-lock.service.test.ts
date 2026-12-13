@@ -16,6 +16,7 @@ interface PersistScope {
   type: string;
   projectId?: string;
   chapterNo?: number;
+  onDurable?: () => void;
 }
 
 interface KnowledgeStub {
@@ -45,6 +46,8 @@ interface ServiceInternals {
   reservedProjectRouteNames: Set<string>;
   persistStateAndAwaitPgSync: (scope: PersistScope) => Promise<void>;
   persistState: () => void;
+  buildPersistedPayload: () => PersistedProjectState;
+  writeJsonMirror: (payload: PersistedProjectState) => void;
   indexChapterSummaryVector: (projectId: string, chapter: ChapterRecord) => Promise<void>;
   runContentSafetyForText: (
     projectId: string,
@@ -76,6 +79,7 @@ function createHarness() {
   const service = Object.create(ProjectsService.prototype) as ProjectsService;
   const internals = service as unknown as ServiceInternals;
   const persistCalls: PersistScope[] = [];
+  const jsonCommits: PersistedProjectState[] = [];
   const flags = { failPersist: false };
 
   internals.projects = [{ id: PROJECT_ID }, { id: OTHER_PROJECT_ID }];
@@ -113,15 +117,23 @@ function createHarness() {
     if (flags.failPersist) {
       throw new Error('persist failed');
     }
+    scope.onDurable?.();
   };
   internals.persistState = () => {};
+  internals.buildPersistedPayload = () =>
+    ({
+      knowledge: {},
+      personas: {},
+      relationEvents: {},
+    }) as PersistedProjectState;
+  internals.writeJsonMirror = (payload) => jsonCommits.push(payload);
   internals.indexChapterSummaryVector = async () => {};
   internals.runContentSafetyForText = async (_projectId, text) => ({ blocked: false, text });
   internals.syncPersonaGraphFromChapter = async () => {};
   internals.bootstrapPersonasAfterImport = async () => ({});
 
   const chaptersOf = (projectId: string) => internals.knowledgeStore.get(projectId)!.chapters;
-  return { service, internals, persistCalls, flags, chaptersOf };
+  return { service, internals, persistCalls, jsonCommits, flags, chaptersOf };
 }
 
 test('owner 可锁定/解锁且重复设置幂等，按单章 scope 持久化', async () => {
@@ -280,8 +292,8 @@ test('新建章节默认未锁定；插入章节不丢已有标记', async () =>
   assert.equal(shifted?.isLocked, true);
 });
 
-test('中插章节时人物出场与章节快照随之平移并落人物 scope', async () => {
-  const { service, internals, persistCalls } = createHarness();
+test('中插章节时人物出场与章节快照随之平移并与目录同时持久化', async () => {
+  const { service, internals, jsonCommits } = createHarness();
   internals.personasStore.set(PROJECT_ID, [
     {
       id: 'per-1',
@@ -319,7 +331,12 @@ test('中插章节时人物出场与章节快照随之平移并落人物 scope',
     persona.chapterStates?.map((state) => state.chapterNo),
     [2]
   );
-  assert.ok(persistCalls.some((scope) => scope.type === 'personas'));
+  assert.equal(jsonCommits.length, 1);
+  assert.deepEqual(jsonCommits[0].personas[PROJECT_ID][0].appearedChapterNos, [2, 3]);
+  assert.deepEqual(
+    jsonCommits[0].knowledge[PROJECT_ID].chapters.map(({ chapterNo }) => chapterNo),
+    [1, 2, 3]
+  );
 });
 
 test('导入覆盖保留已有标记，导入新章默认未锁定', async () => {

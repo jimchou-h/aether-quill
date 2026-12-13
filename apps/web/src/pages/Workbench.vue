@@ -4,8 +4,6 @@ import { useRoute } from 'vue-router';
 import { MessageOutlined } from '@ant-design/icons-vue';
 import {
   apiClient,
-  buildGenerationPersonaProfile,
-  buildPersonasContextPayload,
   type PersonaItem,
   type PreviewRetrievalResult,
   type WriteContextReadiness,
@@ -23,10 +21,6 @@ import WorkbenchOutputPanel from '../components/workbench/WorkbenchOutputPanel.v
 import { presentErrorFromCaught, presentInfo, presentSuccess } from '../utils/pageFeedback';
 import { confirmChapterAfterSaveActions } from '../utils/chapterAfterSave';
 import { runChapterPostSaveFlow } from '../utils/chapterPostSaveFlow';
-import {
-  resolveEffectiveStructuredMatchingText,
-  resolveWorkbenchStructuredInfo,
-} from '../utils/structured-matching';
 import type {
   ChapterStructuredInfo,
   DiscussionEvidenceRef,
@@ -89,13 +83,13 @@ type WriteTaskPayload = {
 };
 
 const pendingGenerateTask = ref<WriteTaskPayload | null>(null);
-let pendingPreviewProjectId = '';
+let pendingPreviewScope = '';
 let previewRequestVersion = 0;
 const confirmedEvidence = new Map<string, string[]>();
-function evidenceKey(project: string, intent: 'outline' | 'draft', task: WriteTaskPayload) {
+function evidenceKey(scope: string, intent: 'outline' | 'draft', task: WriteTaskPayload) {
   const fields = { ...task };
   delete fields.selectedEvidenceIds;
-  return JSON.stringify([project, intent, fields]);
+  return JSON.stringify([scope, intent, fields]);
 }
 const lastWriteTask = ref<WriteTaskPayload | null>(null);
 const taskScope = computed(() => JSON.stringify([auth.user?.userId ?? '', projectId.value]));
@@ -108,6 +102,8 @@ watch(
     lastWriteTask.value = workbenchTasks.get(key) ?? null;
     pendingGenerateTask.value = null;
     previewVisible.value = false;
+    previewLoading.value = false;
+    previewRequestVersion++;
     restoringTask = false;
   },
   { immediate: true, flush: 'sync' }
@@ -324,6 +320,7 @@ const readinessSnapshot = ref<WriteContextReadiness | null>(null);
 type GenerationIntent = 'outline' | 'draft' | 'regenerate' | 'regenerate-outline';
 const readinessRequest = ref<{
   projectId: string;
+  scope: string;
   task: WriteTaskPayload;
   intent: GenerationIntent;
 } | null>(null);
@@ -338,8 +335,9 @@ const readinessNeedsSummary = computed(
     isOutlineIntent(readinessRequest.value?.intent) &&
     Boolean(readinessSnapshot.value?.priorChaptersMissingSummary.length)
 );
-watch(projectId, () => {
+watch(taskScope, () => {
   readinessVisible.value = false;
+  readinessLoading.value = false;
   readinessRequest.value = null;
 });
 
@@ -449,25 +447,29 @@ function applyWorkspaceSnapshot(workspace: Awaited<ReturnType<typeof apiClient.g
 }
 
 async function loadWorkspace() {
+  const scope = taskScope.value;
   loading.value = true;
   errorMessage.value = '';
   try {
     const workspace = await apiClient.getWorkspace(projectId.value);
-    applyWorkspaceSnapshot(workspace);
+    if (scope === taskScope.value) applyWorkspaceSnapshot(workspace);
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '加载工作台失败');
+    if (scope === taskScope.value)
+      errorMessage.value = presentErrorFromCaught(error, '加载工作台失败');
   } finally {
     loading.value = false;
   }
 }
 
 async function refreshWorkspaceData() {
+  const scope = taskScope.value;
   errorMessage.value = '';
   try {
     const workspace = await apiClient.getWorkspace(projectId.value);
-    applyWorkspaceSnapshot(workspace);
+    if (scope === taskScope.value) applyWorkspaceSnapshot(workspace);
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '刷新工作台数据失败');
+    if (scope === taskScope.value)
+      errorMessage.value = presentErrorFromCaught(error, '刷新工作台数据失败');
   }
 }
 
@@ -491,96 +493,10 @@ function onStructuredParsed(result: StructuredInfoParseResult) {
   void refreshWorkspaceData();
 }
 
-function buildPreviewProjectCtx(
-  workspace: Awaited<ReturnType<typeof apiClient.getWorkspace>>,
-  docList: Array<{ id: string; title: string; content: string; docType?: string }>
-) {
-  const activePersona =
-    workspace.personas.find((item) => item.id === workspace.settings.activePersonaId) ||
-    workspace.personas.find((item) => item.status === 'published') ||
-    null;
-
-  const tailK = Math.max(
-    workspace.settings.priorChapterTailChars ?? 800,
-    workspace.settings.contextExcerptMaxChars ?? 400
-  );
-
-  const chapterCtxByNo = new Map<
-    number,
-    {
-      chapterNo: number;
-      title: string;
-      summary: string;
-      content: string;
-      contentTail: string;
-      contentHash?: string;
-      structuredMatchingText?: string;
-    }
-  >();
-
-  for (const ch of workspace.knowledge.chapters) {
-    const structured = resolveWorkbenchStructuredInfo(
-      ch.chapterNo,
-      workspace.knowledge.chapters,
-      workspace.knowledge.workbenchStructuredByChapter
-    );
-    chapterCtxByNo.set(ch.chapterNo, {
-      chapterNo: ch.chapterNo,
-      title: ch.title,
-      summary: ch.summary || '',
-      content: ch.content,
-      contentTail:
-        ch.content.trim().length <= tailK ? ch.content.trim() : ch.content.trim().slice(-tailK),
-      contentHash: ch.contentHash,
-      structuredMatchingText: resolveEffectiveStructuredMatchingText(structured),
-    });
-  }
-
-  for (const [key, draft] of Object.entries(
-    workspace.knowledge.workbenchStructuredByChapter ?? {}
-  )) {
-    const chapterNo = Number(key);
-    if (!Number.isFinite(chapterNo) || chapterNo <= 0 || chapterCtxByNo.has(chapterNo)) {
-      continue;
-    }
-    chapterCtxByNo.set(chapterNo, {
-      chapterNo,
-      title: `第${chapterNo}章`,
-      summary: '',
-      content: '',
-      contentTail: '',
-      structuredMatchingText: resolveEffectiveStructuredMatchingText(draft),
-    });
-  }
-
-  return {
-    outlineSummary: workspace.knowledge.outlineSummary,
-    personaProfile: activePersona ? buildGenerationPersonaProfile(activePersona) : '未配置人物设定',
-    chapters: [...chapterCtxByNo.values()].sort((a, b) => a.chapterNo - b.chapterNo),
-    knowledgeDocuments: docList.map((doc) => ({
-      id: doc.id,
-      title: doc.title,
-      content: doc.content,
-      docType: doc.docType ?? 'other',
-      personaId: (doc as { personaId?: string | null }).personaId ?? null,
-    })),
-    chapterSummaryPromptCount: workspace.settings.chapterSummaryPromptCount,
-    chapterSummaryMemoryCount: workspace.settings.chapterSummaryMemoryCount ?? 3,
-    priorChapterTailChars: workspace.settings.priorChapterTailChars ?? 800,
-    contextExcerptMaxChars: workspace.settings.contextExcerptMaxChars ?? 400,
-    outlineMaxChars: (workspace.settings as { outlineMaxChars?: number }).outlineMaxChars ?? 4000,
-    personaProfileMaxChars:
-      (workspace.settings as { personaProfileMaxChars?: number }).personaProfileMaxChars ?? 2000,
-    relationMemoMaxChars:
-      (workspace.settings as { relationMemoMaxChars?: number }).relationMemoMaxChars ?? 2000,
-    personas: buildPersonasContextPayload(workspace.personas),
-  };
-}
-
 async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 'draft') {
   const requestedProjectId = projectId.value;
   const version = ++previewRequestVersion;
-  pendingPreviewProjectId = requestedProjectId;
+  pendingPreviewScope = taskScope.value;
   errorMessage.value = '';
   pendingGenerateTask.value = task;
   previewIntent.value = intent;
@@ -590,20 +506,10 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
   previewError.value = '';
 
   try {
-    const workspace = await apiClient.getWorkspace(requestedProjectId);
-    const docRes = await apiClient.documents.list(requestedProjectId);
-    const docList = apiClient.unwrapPayload(docRes) as Array<{
-      id: string;
-      title: string;
-      content: string;
-      docType?: string;
-    }>;
-
     const result = await apiClient.previewRetrieval(requestedProjectId, {
       prompt: task.goal,
       chapterNo: task.chapterNo,
       useStructuredKb: true,
-      projectCtx: buildPreviewProjectCtx(workspace, docList),
       extraContext: {
         task: {
           chapterNo: task.chapterNo,
@@ -614,14 +520,12 @@ async function openRetrievalPreview(task: WriteTaskPayload, intent: 'outline' | 
         },
       },
     });
-    if (projectId.value === requestedProjectId && version === previewRequestVersion)
-      previewResult.value = result;
+    if (version === previewRequestVersion) previewResult.value = result;
   } catch (error) {
-    if (projectId.value === requestedProjectId && version === previewRequestVersion)
+    if (version === previewRequestVersion)
       previewError.value = presentErrorFromCaught(error, '检索预览失败');
   } finally {
-    if (projectId.value === requestedProjectId && version === previewRequestVersion)
-      previewLoading.value = false;
+    if (version === previewRequestVersion) previewLoading.value = false;
   }
 }
 
@@ -631,7 +535,7 @@ async function proceedAfterReadiness(task: WriteTaskPayload, intent: GenerationI
   readinessRequest.value = null;
   const actualIntent =
     intent === 'regenerate-outline' ? 'outline' : intent === 'regenerate' ? 'draft' : intent;
-  const cached = confirmedEvidence.get(evidenceKey(projectId.value, actualIntent, task));
+  const cached = confirmedEvidence.get(evidenceKey(taskScope.value, actualIntent, task));
   if ((intent === 'regenerate-outline' || intent === 'regenerate') && cached === undefined) {
     await openRetrievalPreview(task, actualIntent);
     return;
@@ -644,7 +548,6 @@ async function proceedAfterReadiness(task: WriteTaskPayload, intent: GenerationI
     return;
   }
   if (intent === 'regenerate') {
-    generationStore.resetDraft();
     outputTab.value = 'draft';
     await generationStore.generate(projectId.value, task);
     return;
@@ -662,10 +565,11 @@ async function checkGenerationReadiness(task: WriteTaskPayload, intent: Generati
   }
 
   const requestedProjectId = projectId.value;
+  const scope = taskScope.value;
   readinessLoading.value = true;
   try {
     const readiness = await apiClient.getWriteContextReadiness(requestedProjectId, task.chapterNo);
-    if (projectId.value !== requestedProjectId) {
+    if (scope !== taskScope.value) {
       return;
     }
     if (
@@ -673,19 +577,19 @@ async function checkGenerationReadiness(task: WriteTaskPayload, intent: Generati
       (isOutlineIntent(intent) && readiness.priorChaptersMissingSummary.length)
     ) {
       readinessSnapshot.value = readiness;
-      readinessRequest.value = { projectId: requestedProjectId, task, intent };
+      readinessRequest.value = { projectId: requestedProjectId, scope, task, intent };
       readinessVisible.value = true;
       return;
     }
   } catch (error) {
-    if (projectId.value === requestedProjectId) {
+    if (scope === taskScope.value) {
       presentInfo(presentErrorFromCaught(error, '上下文就绪检查失败，将直接继续生成'));
     }
   } finally {
-    readinessLoading.value = false;
+    if (scope === taskScope.value) readinessLoading.value = false;
   }
 
-  if (projectId.value === requestedProjectId) {
+  if (scope === taskScope.value) {
     await proceedAfterReadiness(task, intent);
   }
 }
@@ -697,7 +601,7 @@ async function handleGenerateOutline(task: WriteTaskPayload) {
 
 async function handleReadinessContinue() {
   const request = readinessRequest.value;
-  if (!request || request.projectId !== projectId.value) {
+  if (!request || request.scope !== taskScope.value) {
     return;
   }
   await proceedAfterReadiness(request.task, request.intent);
@@ -706,7 +610,7 @@ async function handleReadinessContinue() {
 async function handleReadinessBatchSummarize() {
   const request = readinessRequest.value;
   const snapshot = readinessSnapshot.value;
-  if (!request || request.projectId !== projectId.value || !snapshot) {
+  if (!request || request.scope !== taskScope.value || !snapshot) {
     return;
   }
 
@@ -716,9 +620,10 @@ async function handleReadinessBatchSummarize() {
     await apiClient.createBatchSummaryJob(request.projectId, {
       chapterNos: snapshot.priorChaptersMissingSummary,
     });
+    if (request.scope !== taskScope.value) return;
     presentSuccess(`已提交第 ${snapshot.priorChaptersMissingSummary.join('、')} 章摘要任务`);
     await refreshWorkspaceData();
-    if (request.projectId !== projectId.value) {
+    if (request.scope !== taskScope.value) {
       return;
     }
     if (snapshot.priorChapterMissingPersonaStates?.length) {
@@ -727,7 +632,8 @@ async function handleReadinessBatchSummarize() {
     }
     await proceedAfterReadiness(request.task, request.intent);
   } catch (error) {
-    errorMessage.value = presentErrorFromCaught(error, '批量补摘要失败');
+    if (request.scope === taskScope.value)
+      errorMessage.value = presentErrorFromCaught(error, '批量补摘要失败');
   } finally {
     readinessBatchSummarizing.value = false;
   }
@@ -735,7 +641,7 @@ async function handleReadinessBatchSummarize() {
 
 async function handleReadinessUpdatePersonas() {
   const request = readinessRequest.value;
-  if (!request || request.projectId !== projectId.value) {
+  if (!request || request.scope !== taskScope.value) {
     return;
   }
   const chapterNo = request.task.chapterNo - 1;
@@ -751,14 +657,14 @@ async function handleReadinessUpdatePersonas() {
         failure = message;
       },
     });
-    if (request.projectId !== projectId.value) {
+    if (request.scope !== taskScope.value) {
       return;
     }
     const readiness = await apiClient.getWriteContextReadiness(
       request.projectId,
       request.task.chapterNo
     );
-    if (request.projectId !== projectId.value) {
+    if (request.scope !== taskScope.value) {
       return;
     }
     readinessSnapshot.value = {
@@ -775,7 +681,7 @@ async function handleReadinessUpdatePersonas() {
       await proceedAfterReadiness(request.task, request.intent);
     }
   } catch (error) {
-    if (request.projectId === projectId.value) {
+    if (request.scope === taskScope.value) {
       presentErrorFromCaught(error, '更新上一章人物状态失败');
     }
   } finally {
@@ -786,17 +692,18 @@ async function handleReadinessUpdatePersonas() {
 async function confirmPreviewAndContinue(selectedIds: string[]) {
   previewVisible.value = false;
   const task = pendingGenerateTask.value;
-  if (!task || pendingPreviewProjectId !== projectId.value || previewLoading.value) {
+  const scope = taskScope.value;
+  if (!task || pendingPreviewScope !== scope || previewLoading.value) {
     return;
   }
-  confirmedEvidence.set(evidenceKey(projectId.value, previewIntent.value, task), [...selectedIds]);
+  confirmedEvidence.set(evidenceKey(scope, previewIntent.value, task), [...selectedIds]);
 
   const selectedTask: WriteTaskPayload = { ...task, selectedEvidenceIds: selectedIds };
   if (previewIntent.value === 'outline') {
     lastWriteTask.value = task;
     outputTab.value = 'outline';
     await generationStore.generateOutline(projectId.value, selectedTask);
-    if (generationStore.hasOutline) {
+    if (scope === taskScope.value && generationStore.hasOutline) {
       presentSuccess(`第${task.chapterNo}章大纲已生成，请确认后继续`);
     }
     return;
@@ -809,8 +716,7 @@ async function confirmPreviewAndContinue(selectedIds: string[]) {
   }
 
   outputTab.value = 'draft';
-  await generationStore.generate(projectId.value, selectedTask);
-  if (generationStore.isDone) {
+  if (await generationStore.generate(projectId.value, selectedTask)) {
     presentSuccess(`第${task.chapterNo}章草稿生成完成`);
   }
 }
@@ -851,40 +757,50 @@ function handleOutlineTextUpdate(value: string) {
 
 async function handleAcceptDraft() {
   const scopeAtSave = taskScope.value;
+  const isCurrent = () => scopeAtSave === taskScope.value;
   const projectAtSave = projectId.value;
-  const chNo = generationStore.chapterNo;
+  const requestedChapterNo = generationStore.chapterNo;
   const operationId = generationStore.authorOperationId;
   const content = generationStore.draftText;
-  const saved = await generationStore.acceptDraft(projectAtSave, chNo);
-  if (scopeAtSave !== taskScope.value) return;
+  const saved = await generationStore.acceptDraft(projectAtSave, requestedChapterNo);
+  if (!isCurrent()) return;
   if (!saved) {
     // 冲突时刷新章节列表，保留本地草稿供作者处理
     void loadWorkspace();
     return;
   }
-  editorStore.addOrUpdateChapter({
-    chapterNo: chNo,
-    title: `第${chNo}章`,
-    content,
-    summary: '',
-    updatedAt: new Date().toISOString(),
-  });
-  presentSuccess(`第${chNo}章草稿已落库`);
+  const savedChapterNo = saved.chapterNo ?? requestedChapterNo;
+  if (savedChapterNo === requestedChapterNo) {
+    editorStore.addOrUpdateChapter({
+      chapterNo: savedChapterNo,
+      chapterId: saved.chapterId,
+      title: saved.title ?? `第${savedChapterNo}章`,
+      content: saved.content ?? content,
+      summary: saved.summary ?? '',
+      updatedAt: saved.updatedAt ?? new Date().toISOString(),
+    });
+  }
+  presentSuccess(`第${savedChapterNo}章草稿已落库`);
   promptConsoleRef.value?.resetForm();
   generationStore.reset();
   lastWriteTask.value = null;
   pendingGenerateTask.value = null;
   outputTab.value = 'outline';
   await loadWorkspace();
+  if (!isCurrent()) return;
 
-  const outcome = await runChapterPostSaveFlow(chNo, saved.pendingActions ?? [], {
+  const currentChapterNo = saved.chapterId
+    ? editorStore.chapters.find((chapter) => chapter.chapterId === saved.chapterId)?.chapterNo
+    : savedChapterNo;
+  if (currentChapterNo === undefined) return;
+  const outcome = await runChapterPostSaveFlow(currentChapterNo, saved.pendingActions ?? [], {
     confirm: confirmChapterAfterSaveActions,
     run: async ({ actions, onProgress }) => {
       let lastError: string | null = null;
       let doneCompleted = true;
       await apiClient.chapterAfterSaveSSE(
-        projectId.value,
-        chNo,
+        projectAtSave,
+        currentChapterNo,
         actions,
         {
           onProgress: (event) => {
@@ -900,18 +816,28 @@ async function handleAcceptDraft() {
             lastError = message;
           },
         },
-        { operationId }
+        {
+          operationId,
+          expectedContentHash: saved.contentHash,
+          expectedChapterId: saved.chapterId,
+        }
       );
       if (lastError) {
         throw new Error(lastError);
       }
       return { completed: doneCompleted };
     },
-    onProgress: (message) => presentInfo(message),
-    onComplete: (message) => presentSuccess(message),
-    onError: (message) => presentErrorFromCaught(new Error(message), message),
+    onProgress: (message) => {
+      if (isCurrent()) presentInfo(message);
+    },
+    onComplete: (message) => {
+      if (isCurrent()) presentSuccess(message);
+    },
+    onError: (message) => {
+      if (isCurrent()) presentErrorFromCaught(new Error(message), message);
+    },
   });
-  if (outcome === 'ran' || outcome === 'failed') {
+  if (isCurrent() && (outcome === 'ran' || outcome === 'failed')) {
     await loadWorkspace();
   }
 }

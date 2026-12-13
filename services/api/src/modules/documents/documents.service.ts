@@ -1,4 +1,12 @@
-import { BadRequestException, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import {
   existsSync,
   mkdirSync,
@@ -19,14 +27,16 @@ import {
   ReindexResult,
   IndexStatus,
   CommitIndexResultInput,
+  DocumentIndexAssignment,
 } from './documents.entity';
 import { PrismaService } from '../../prisma/prisma.service';
 import { usePostgresPersistence } from '../../persistence/use-postgres';
 import {
   deleteDocumentFromPostgres,
+  documentFromPostgres,
   loadDocumentsFromPostgres,
-  syncDocumentsToPostgres,
   syncSingleDocumentToPostgres,
+  type DocumentWriteBasis,
   type PersistedDocumentsPayload,
   type RestoredDocumentsState,
 } from '../../persistence/documents-pg-sync';
@@ -37,6 +47,12 @@ import {
   normalizeDocType,
 } from './documents-type.util';
 import { nextIndexStatusAfterContentChange } from './documents-index-status.util';
+
+const ACTIVE_INDEX_STATUSES: string[] = ['pending', 'stale', 'indexing'];
+type IndexRetentionDocument = Pick<
+  DocumentRecord,
+  'id' | 'publishedIndexAttemptId' | 'indexAttemptId'
+> & { indexStatus: string };
 
 interface PersistedDocumentState {
   documents: Array<{
@@ -77,8 +93,9 @@ interface PersistedDocumentState {
 }
 
 @Injectable()
-export class DocumentsService implements OnModuleInit {
+export class DocumentsService implements OnModuleInit, OnModuleDestroy {
   private readonly storagePath = join(resolve(process.cwd()), 'data', 'documents.json');
+  private readonly jsonDocumentSnapshotReadable: boolean = true;
 
   private readonly documents: DocumentRecord[] = [];
   private readonly versions = new Map<string, DocumentVersion[]>();
@@ -105,7 +122,12 @@ export class DocumentsService implements OnModuleInit {
 
   /** 同文档保存后自动索引防抖 */
   private readonly reindexTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly dispatching = new Set<string>();
+  private recoveryTimer?: ReturnType<typeof setInterval>;
+  private recovering = false;
+  private stopping = false;
   private static readonly REINDEX_DEBOUNCE_MS = 800;
+  private static readonly DISPATCH_RETRY_MS = 12_000;
 
   constructor(
     private readonly projectsService: ProjectsService,
@@ -115,6 +137,7 @@ export class DocumentsService implements OnModuleInit {
       return;
     }
     const restored = this.restoreStateFromDisk();
+    this.jsonDocumentSnapshotReadable = restored !== undefined;
     if (restored) {
       this.applyRestored(restored);
     }
@@ -123,16 +146,27 @@ export class DocumentsService implements OnModuleInit {
   async onModuleInit() {
     await this.projectsService.persistenceReady;
     if (!usePostgresPersistence()) {
-      return;
-    }
-    try {
-      const fromPg = await loadDocumentsFromPostgres(this.prisma);
-      if (fromPg) {
-        this.applyRestored(fromPg);
+      await this.recoverJsonProjectDocumentCleanup();
+    } else {
+      try {
+        const fromPg = await loadDocumentsFromPostgres(this.prisma);
+        if (fromPg) this.applyRestored(fromPg);
+      } catch (err) {
+        console.error('[persistence] documents PG 初始化失败', err);
       }
-    } catch (err) {
-      console.error('[persistence] documents PG 初始化失败', err);
     }
+    this.recoveryTimer = setInterval(
+      () => void this.recoverIndexDispatch(),
+      DocumentsService.DISPATCH_RETRY_MS
+    );
+    this.recoveryTimer.unref();
+    void this.recoverIndexDispatch();
+  }
+
+  onModuleDestroy(): void {
+    this.stopping = true;
+    clearInterval(this.recoveryTimer);
+    for (const id of this.reindexTimers.keys()) this.clearAutoReindex(id);
   }
 
   private applyRestored(restored: RestoredDocumentsState) {
@@ -146,6 +180,97 @@ export class DocumentsService implements OnModuleInit {
   findAll(projectId: string): DocumentRecord[] {
     this.projectsService.findOne(projectId);
     return this.documents.filter((doc) => doc.projectId === projectId);
+  }
+
+  async readProjectDocuments(projectId: string, ids?: string[]): Promise<DocumentRecord[]> {
+    if (!usePostgresPersistence()) {
+      return this.findAll(projectId).filter((doc) => !ids || ids.includes(doc.id));
+    }
+    await this.assertCommittedProject(projectId);
+    const rows = await this.prisma.document.findMany({
+      where: { projectId, ...(ids && { id: { in: ids } }) },
+      orderBy: { createdAt: 'asc' },
+    });
+    return rows.map(documentFromPostgres);
+  }
+
+  async readPublishedIndex(projectId: string) {
+    if (!usePostgresPersistence()) {
+      return this.findAll(projectId)
+        .filter(
+          ({ id, publishedIndexAttemptId }) =>
+            publishedIndexAttemptId || this.chunks.get(id)?.length
+        )
+        .map(({ id, publishedIndexAttemptId }) => ({
+          id,
+          publishedIndexAttemptId: publishedIndexAttemptId ?? null,
+        }));
+    }
+    await this.assertCommittedProject(projectId);
+    return this.prisma.document.findMany({
+      where: {
+        projectId,
+        OR: [{ publishedIndexAttemptId: { not: null } }, { chunks: { some: {} } }],
+      },
+      select: { id: true, publishedIndexAttemptId: true },
+    });
+  }
+
+  async readRetainedIndexAttempts(projectId: string, documentIds: string[]) {
+    const ids = [...new Set(documentIds)];
+    let documents: IndexRetentionDocument[];
+    if (usePostgresPersistence()) {
+      documents = await this.prisma.$queryRaw<IndexRetentionDocument[]>`
+        SELECT d.id, d.index_status AS "indexStatus",
+          d.index_attempt_id AS "indexAttemptId",
+          d.published_index_attempt_id AS "publishedIndexAttemptId"
+        FROM documents d
+        JOIN projects p ON p.id = d.project_id
+        WHERE p.id = ${projectId} AND d.id IN (${Prisma.join(ids)})
+      `;
+    } else {
+      try {
+        documents = this.findAll(projectId).filter(({ id }) => ids.includes(id));
+      } catch (error) {
+        if (!(error instanceof NotFoundException)) throw error;
+        return [];
+      }
+    }
+    return documents.map(({ id, indexStatus, indexAttemptId, publishedIndexAttemptId }) => ({
+      id,
+      publishedIndexAttemptId: publishedIndexAttemptId ?? null,
+      activeIndexAttemptId: ACTIVE_INDEX_STATUSES.includes(indexStatus)
+        ? (indexAttemptId ?? null)
+        : null,
+    }));
+  }
+
+  private async assertCommittedProject(projectId: string): Promise<void> {
+    const project = await this.prisma.project.findUnique({
+      where: { id: projectId },
+      select: { id: true },
+    });
+    if (!project) throw new NotFoundException(`未找到项目: ${projectId}`);
+  }
+
+  async readDocument(documentId: string): Promise<DocumentRecord> {
+    if (!usePostgresPersistence()) return this.findById(documentId);
+    const row = await this.prisma.document.findUnique({ where: { id: documentId } });
+    if (!row) throw new NotFoundException(`未找到文档: ${documentId}`);
+    return documentFromPostgres(row);
+  }
+
+  private async loadCommittedDocument(documentId: string): Promise<DocumentRecord> {
+    if (!usePostgresPersistence()) return this.findById(documentId);
+    const restored = await loadDocumentsFromPostgres(this.prisma, { id: documentId });
+    const current = restored?.documents[0];
+    if (!restored || !current) throw new NotFoundException(`未找到文档: ${documentId}`);
+    const cached = this.documents.find(({ id }) => id === documentId);
+    if (cached) Object.assign(cached, current);
+    else this.documents.push(current);
+    this.versions.set(documentId, restored.versions[documentId]);
+    this.chunks.set(documentId, restored.chunks[documentId]);
+    return cached ?? current;
   }
 
   findByProject(projectId: string, documentId: string): DocumentRecord {
@@ -164,6 +289,50 @@ export class DocumentsService implements OnModuleInit {
     }
     this.projectsService.findOne(doc.projectId);
     return doc;
+  }
+
+  checkProjectUserAccess(projectId: string, userId: string, write = false): void {
+    this.projectsService.checkAccess(
+      projectId,
+      userId,
+      write ? ['owner', 'editor'] : ['owner', 'editor', 'viewer']
+    );
+  }
+
+  async withProjectUserAccess<T>(
+    projectId: string,
+    userId: string,
+    write: boolean,
+    action: () => T
+  ): Promise<T> {
+    const authorized = () => {
+      this.checkProjectUserAccess(projectId, userId, write);
+      return action();
+    };
+    if (!usePostgresPersistence()) return authorized();
+    const run = await this.projectsService.prepareCommittedProjectAccess(projectId, userId);
+    return run(authorized);
+  }
+
+  async withDocumentUserAccess<T>(
+    documentId: string,
+    userId: string,
+    write: boolean,
+    action: () => T
+  ): Promise<T> {
+    try {
+      const doc = usePostgresPersistence()
+        ? await this.prisma.document.findUnique({
+            where: { id: documentId },
+            select: { projectId: true },
+          })
+        : this.findById(documentId);
+      if (!doc) throw new NotFoundException();
+      return await this.withProjectUserAccess(doc.projectId, userId, write, action);
+    } catch (error) {
+      if (!(error instanceof NotFoundException)) throw error;
+      throw new NotFoundException(`未找到文档: ${documentId}`);
+    }
   }
 
   async create(
@@ -196,18 +365,14 @@ export class DocumentsService implements OnModuleInit {
       version: 1,
       createdAt: now,
       updatedAt: now,
+      ...this.newIndexAttempt(1),
     };
 
-    this.documents.push(doc);
-    this.versions.set(doc.id, [
-      {
-        version: 1,
-        title,
-        content,
-        createdAt: now,
-      },
-    ]);
-    await this.persistStateAndAwaitPgSync({ documentIds: [doc.id] });
+    const history = [{ version: 1, title, content, createdAt: now }];
+    await this.persistDocument(doc, history, undefined, () => {
+      this.documents.push(doc);
+      this.versions.set(doc.id, history);
+    });
     this.scheduleAutoReindex(doc.id);
     return doc;
   }
@@ -223,7 +388,8 @@ export class DocumentsService implements OnModuleInit {
     documentId: string,
     payload: { title?: string; content?: string; docType?: string; personaId?: string | null }
   ): Promise<DocumentRecord> {
-    const doc = this.findById(documentId);
+    const doc = await this.loadCommittedDocument(documentId);
+    const next = { ...doc };
 
     const now = new Date();
     let contentChanged = false;
@@ -232,75 +398,89 @@ export class DocumentsService implements OnModuleInit {
       if (nextTitle !== doc.title) {
         contentChanged = true;
       }
-      doc.title = nextTitle;
+      next.title = nextTitle;
     }
     if (payload.content !== undefined) {
       if (payload.content !== doc.content) {
         contentChanged = true;
       }
-      doc.content = payload.content;
+      next.content = payload.content;
     }
     if (payload.docType !== undefined) {
       const nextType = normalizeDocType(payload.docType);
       if (nextType !== doc.docType) {
         contentChanged = true;
       }
-      doc.docType = nextType;
+      next.docType = nextType;
     }
     if (payload.personaId !== undefined) {
-      doc.personaId = this.resolvePersonaIdForDocument(
+      next.personaId = this.resolvePersonaIdForDocument(
         doc.projectId,
-        doc.docType,
+        next.docType,
         payload.personaId
       );
     }
 
-    doc.version += 1;
-    doc.updatedAt = now;
+    next.version += 1;
+    next.updatedAt = now;
 
     if (contentChanged) {
-      doc.indexAttemptId = null;
-      doc.indexAttemptVersion = null;
-      doc.indexStatus = nextIndexStatusAfterContentChange(doc.indexStatus);
+      Object.assign(next, this.newIndexAttempt(next.version));
+      next.indexStatus = doc.publishedIndexAttemptId
+        ? 'stale'
+        : nextIndexStatusAfterContentChange(doc.indexStatus);
     }
 
-    const docVersions = this.versions.get(documentId) || [];
+    const docVersions = [...(this.versions.get(documentId) || [])];
     docVersions.push({
-      version: doc.version,
-      title: doc.title,
-      content: doc.content,
+      version: next.version,
+      title: next.title,
+      content: next.content,
       createdAt: now,
     });
-    this.versions.set(documentId, docVersions);
-
-    await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
+    await this.persistDocument(next, docVersions, doc, () => {
+      Object.assign(doc, next);
+      this.versions.set(documentId, docVersions);
+    });
     if (contentChanged) {
       this.scheduleAutoReindex(documentId);
     }
     return doc;
   }
 
-  async removeByProjectId(projectId: string): Promise<number> {
+  commitPostgresProjectRemoval(projectId: string, commit: () => Promise<void>): Promise<void> {
+    return this.pgSyncQueue.enqueue(async () => {
+      await commit();
+      this.forgetProjectDocuments(projectId);
+    });
+  }
+
+  async recoverJsonProjectDocumentCleanup(): Promise<void> {
+    // An unreadable snapshot cannot safely be compacted from the empty cache.
+    if (!this.jsonDocumentSnapshotReadable) return;
+    const projectIds = this.projectsService.getPendingJsonProjectDocumentCleanup();
+    if (!projectIds.length) return;
+
+    for (const projectId of projectIds) this.forgetProjectDocuments(projectId);
+    try {
+      await this.persistStateAndAwaitPgSync();
+      this.projectsService.completeJsonProjectDocumentCleanup(projectIds);
+    } catch (error) {
+      // The workspace deletion is committed and the documents are no longer
+      // visible. Keep its durable cleanup intent so restart can retry.
+      console.error('[persistence] 已删除项目的文档文件清理待重试', error);
+    }
+  }
+
+  private forgetProjectDocuments(projectId: string): void {
     const documentIds = listDocumentIdsForProject(this.documents, projectId);
-    const removeAll = async (position: number): Promise<void> => {
-      if (position < documentIds.length) {
-        await this.serializeDocument(documentIds[position], () => removeAll(position + 1));
-        return;
-      }
-      for (const documentId of documentIds) {
-        this.clearAutoReindex(documentId);
-        this.findById(documentId);
-        const index = this.documents.findIndex((doc) => doc.id === documentId);
-        if (index !== -1) this.documents.splice(index, 1);
-        this.versions.delete(documentId);
-        this.chunks.delete(documentId);
-      }
-      if (documentIds.length > 0) {
-        await this.persistStateAndAwaitPgSync({ deletedDocumentIds: documentIds });
-      }
-    };
-    await removeAll(0);
-    return documentIds.length;
+    for (const documentId of documentIds) {
+      this.clearAutoReindex(documentId);
+      const index = this.documents.findIndex((doc) => doc.id === documentId);
+      if (index !== -1) this.documents.splice(index, 1);
+      this.versions.delete(documentId);
+      this.chunks.delete(documentId);
+    }
   }
 
   async remove(documentId: string): Promise<void> {
@@ -308,17 +488,22 @@ export class DocumentsService implements OnModuleInit {
   }
 
   private async removeSerial(documentId: string): Promise<void> {
-    this.clearAutoReindex(documentId);
-    this.findById(documentId);
-    const index = this.documents.findIndex((d) => d.id === documentId);
-    if (index === -1) {
-      throw new NotFoundException(`未找到文档: ${documentId}`);
-    }
-
-    this.documents.splice(index, 1);
-    this.versions.delete(documentId);
-    this.chunks.delete(documentId);
-    await this.persistStateAndAwaitPgSync({ deletedDocumentIds: [documentId] });
+    await this.readDocument(documentId);
+    const payload = this.buildPersistedPayload();
+    payload.documents = payload.documents.filter(({ id }) => id !== documentId);
+    delete payload.versions[documentId];
+    delete payload.chunks[documentId];
+    await this.persistStateAndAwaitPgSync({
+      deletedDocumentIds: [documentId],
+      payload,
+      onPersisted: () => {
+        this.clearAutoReindex(documentId);
+        const index = this.documents.findIndex(({ id }) => id === documentId);
+        if (index !== -1) this.documents.splice(index, 1);
+        this.versions.delete(documentId);
+        this.chunks.delete(documentId);
+      },
+    });
   }
 
   /** 保存后排队自动索引；同文档短时间多次保存合并为一次 */
@@ -326,10 +511,9 @@ export class DocumentsService implements OnModuleInit {
     this.clearAutoReindex(documentId);
     const timer = setTimeout(() => {
       this.reindexTimers.delete(documentId);
-      void this.reindex(documentId).catch((err) => {
-        console.error(`[documents] 自动索引失败 document=${documentId}`, err);
-      });
+      void this.dispatchIndex(documentId);
     }, DocumentsService.REINDEX_DEBOUNCE_MS);
+    timer.unref();
     this.reindexTimers.set(documentId, timer);
   }
 
@@ -342,44 +526,99 @@ export class DocumentsService implements OnModuleInit {
   }
 
   async reindex(documentId: string): Promise<ReindexResult> {
-    return this.serializeDocument(documentId, () => this.reindexSerial(documentId));
+    await this.serializeDocument(documentId, async () => {
+      const doc = await this.loadCommittedDocument(documentId);
+      const next: DocumentRecord = {
+        ...doc,
+        ...this.newIndexAttempt(doc.version),
+        indexStatus: 'indexing',
+        updatedAt: new Date(),
+      };
+      await this.persistDocument(next, undefined, doc, () => Object.assign(doc, next));
+      this.clearAutoReindex(documentId);
+    });
+    void this.dispatchIndex(documentId);
+    return { documentId, indexStatus: 'indexing' };
   }
 
-  private async reindexSerial(documentId: string): Promise<ReindexResult> {
-    const doc = this.findById(documentId);
-    const attempt = { version: doc.version, attemptId: randomUUID() };
-    doc.indexAttemptId = attempt.attemptId;
-    doc.indexAttemptVersion = attempt.version;
-    doc.versionedIndexing = true;
+  private newIndexAttempt(version: number) {
+    return { indexAttemptId: randomUUID(), indexAttemptVersion: version, versionedIndexing: true };
+  }
 
-    doc.indexStatus = 'indexing';
-    doc.updatedAt = new Date();
-    await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
+  private async recoverIndexDispatch(): Promise<void> {
+    if (this.recovering || this.stopping) return;
+    this.recovering = true;
+    try {
+      const documents = usePostgresPersistence()
+        ? await this.prisma.document.findMany({
+            where: { indexStatus: { in: ACTIVE_INDEX_STATUSES } },
+            select: { id: true },
+          })
+        : this.documents.filter(({ indexStatus }) => ACTIVE_INDEX_STATUSES.includes(indexStatus));
+      for (let start = 0; start < documents.length && !this.stopping; start += 8) {
+        await Promise.all(
+          documents.slice(start, start + 8).map(({ id }) => this.dispatchIndex(id))
+        );
+      }
+    } catch {
+      console.warn('[documents] 无法读取待派发索引，将重试');
+    } finally {
+      this.recovering = false;
+    }
+  }
 
-    const workerUrl = process.env.WORKER_URL || 'http://localhost:3002';
-
-    axios
-      .post(`${workerUrl}/api/jobs`, {
-        type: 'ingestion',
-        targetType: 'document',
-        targetId: documentId,
-        projectId: doc.projectId,
-        mode: 'full',
-        ...attempt,
-      })
-      .catch((error) => {
-        void this.serializeDocument(documentId, async () => {
-          if (doc.indexAttemptId !== attempt.attemptId || !this.documents.includes(doc)) return;
-          console.error(
-            `Failed to dispatch ingestion job for document ${documentId}:`,
-            error.message
-          );
-          doc.indexStatus = 'failed';
-          await this.persistStateAndAwaitPgSync({ documentIds: [documentId] });
-        }).catch((err) => console.error('[persistence] documents PG 同步失败', err));
+  private async dispatchIndex(documentId: string): Promise<void> {
+    if (this.stopping || this.dispatching.has(documentId) || this.reindexTimers.has(documentId))
+      return;
+    this.dispatching.add(documentId);
+    try {
+      const assignment = await this.serializeDocument(documentId, async () => {
+        const doc = await this.loadCommittedDocument(documentId);
+        if (!ACTIVE_INDEX_STATUSES.includes(doc.indexStatus)) return;
+        if (
+          doc.indexStatus !== 'indexing' ||
+          !doc.indexAttemptId ||
+          doc.indexAttemptVersion == null
+        ) {
+          const attempt =
+            doc.indexAttemptId && doc.indexAttemptVersion != null
+              ? {}
+              : this.newIndexAttempt(doc.version);
+          const next: DocumentRecord = { ...doc, ...attempt, indexStatus: 'indexing' };
+          await this.persistDocument(next, undefined, doc, () => Object.assign(doc, next));
+        }
+        return {
+          projectId: doc.projectId,
+          version: doc.indexAttemptVersion!,
+          attemptId: doc.indexAttemptId!,
+        };
       });
-
-    return { documentId, indexStatus: 'indexing' };
+      if (!assignment || this.stopping) return;
+      const workerUrl = process.env.WORKER_URL || 'http://localhost:3002';
+      const workerToken = process.env.DOCS_WORKER_TOKEN?.trim();
+      const response = await axios.post<{ job?: { status?: string } }>(
+        `${workerUrl}/api/jobs`,
+        {
+          type: 'ingestion',
+          targetType: 'document',
+          targetId: documentId,
+          mode: 'full',
+          ...assignment,
+        },
+        { headers: { 'x-aq-worker-token': workerToken }, maxRedirects: 0, timeout: 5000 }
+      );
+      // BullMQ can finish its retries while the API is unavailable for the failure callback.
+      if (response.data?.job?.status === 'failed') {
+        await this.commitAssignedIndexResult(documentId, { ...assignment, status: 'failed' });
+      }
+    } catch (error) {
+      // A timeout can follow a successful queue write. Retry the same identity.
+      if (!(error instanceof NotFoundException) && !(error instanceof ConflictException)) {
+        console.warn(`[documents] 索引派发待重试 document=${documentId}`);
+      }
+    } finally {
+      this.dispatching.delete(documentId);
+    }
   }
 
   getChunks(documentId: string): ChunkRecord[] {
@@ -392,16 +631,26 @@ export class DocumentsService implements OnModuleInit {
     return this.versions.get(documentId) || [];
   }
 
-  batchGet(
+  async readDocumentGraph(documentId: string) {
+    if (!usePostgresPersistence()) {
+      return { versions: this.getVersions(documentId), chunks: this.getChunks(documentId) };
+    }
+    const graph = await loadDocumentsFromPostgres(this.prisma, { id: documentId });
+    if (!graph) throw new NotFoundException(`未找到文档: ${documentId}`);
+    return { versions: graph.versions[documentId], chunks: graph.chunks[documentId] };
+  }
+
+  async batchGet(
     projectId: string,
     documentIds: string[]
-  ): Array<{ id: string; title: string; content: string; type: string; docType: string }> {
-    this.projectsService.findOne(projectId);
+  ): Promise<Array<{ id: string; title: string; content: string; type: string; docType: string }>> {
     const uniqueIds = [...new Set(documentIds.map((id) => id.trim()).filter(Boolean))].slice(0, 50);
     if (uniqueIds.length === 0) {
       throw new BadRequestException('documentIds 不能为空');
     }
 
+    const docs = await this.readProjectDocuments(projectId, uniqueIds);
+    const byId = new Map(docs.map((doc) => [doc.id, doc]));
     const out: Array<{
       id: string;
       title: string;
@@ -410,7 +659,7 @@ export class DocumentsService implements OnModuleInit {
       docType: string;
     }> = [];
     for (const id of uniqueIds) {
-      const doc = this.documents.find((d) => d.id === id && d.projectId === projectId);
+      const doc = byId.get(id);
       if (!doc) {
         continue;
       }
@@ -435,11 +684,55 @@ export class DocumentsService implements OnModuleInit {
     );
   }
 
+  readIndexSource(documentId: string, assignment: DocumentIndexAssignment) {
+    return this.serializeDocument(documentId, async () => {
+      const doc = await this.readDocument(documentId);
+      this.checkIndexAssignment(doc, assignment);
+      if (usePostgresPersistence()) await this.assertCommittedProject(doc.projectId);
+      const { id, projectId, title, content, docType } = doc;
+      return {
+        id,
+        projectId,
+        title,
+        content,
+        docType,
+        version: assignment.version,
+        indexAttemptId: assignment.attemptId,
+        indexAttemptVersion: assignment.version,
+      };
+    });
+  }
+
+  commitAssignedIndexResult(
+    documentId: string,
+    payload: CommitIndexResultInput & DocumentIndexAssignment
+  ): Promise<DocumentRecord> {
+    return this.serializeDocument(documentId, async () => {
+      const doc = await this.loadCommittedDocument(documentId);
+      this.checkIndexAssignment(doc, payload);
+      if (usePostgresPersistence()) await this.assertCommittedProject(doc.projectId);
+      return this.commitIndexResultSerial(documentId, payload, doc);
+    });
+  }
+
+  private checkIndexAssignment(doc: DocumentRecord, assignment: DocumentIndexAssignment): void {
+    if (
+      doc.projectId !== assignment.projectId ||
+      doc.indexStatus !== 'indexing' ||
+      !doc.indexAttemptId ||
+      doc.indexAttemptId !== assignment.attemptId ||
+      doc.indexAttemptVersion !== assignment.version
+    ) {
+      throw new NotFoundException('未找到当前索引任务');
+    }
+  }
+
   private async commitIndexResultSerial(
     documentId: string,
-    payload: CommitIndexResultInput
+    payload: CommitIndexResultInput,
+    committed?: DocumentRecord
   ): Promise<DocumentRecord> {
-    const doc = this.findById(documentId);
+    const doc = committed ?? (await this.loadCommittedDocument(documentId));
     if (
       (doc.versionedIndexing || payload.attemptId !== undefined || payload.version !== undefined) &&
       (!doc.indexAttemptId ||
@@ -483,13 +776,7 @@ export class DocumentsService implements OnModuleInit {
               createdAt: now,
             };
           });
-    const snapshot = this.buildPersistedPayload();
-    const index = snapshot.documents.findIndex((item) => item.id === documentId);
-    snapshot.documents[index] = {
-      ...nextDoc,
-      createdAt: nextDoc.createdAt.toISOString(),
-      updatedAt: nextDoc.updatedAt.toISOString(),
-    };
+    const snapshot = this.buildPersistedPayload(nextDoc);
     if (nextChunks)
       snapshot.chunks[documentId] = nextChunks.map((chunk) => ({
         ...chunk,
@@ -497,6 +784,8 @@ export class DocumentsService implements OnModuleInit {
       }));
     await this.persistStateAndAwaitPgSync({
       documentIds: [documentId],
+      basis: doc,
+      writeChunks: nextChunks !== undefined,
       payload: snapshot,
       onPersisted: () => {
         Object.assign(doc, nextDoc);
@@ -565,10 +854,35 @@ export class DocumentsService implements OnModuleInit {
     return normalized;
   }
 
-  /** 写路径默认增量同步；未指定 documentIds/deletedDocumentIds 时走全量（兼容启动对账） */
+  /** JSON 恢复提交档案，PostgreSQL 只处理显式文档范围。 */
+  private async persistDocument(
+    next: DocumentRecord,
+    history: DocumentVersion[] | undefined,
+    basis: DocumentWriteBasis | undefined,
+    onPersisted: () => void
+  ): Promise<void> {
+    const payload = this.buildPersistedPayload(next);
+    if (history) {
+      payload.versions[next.id] = history.map((version) => ({
+        ...version,
+        createdAt: version.createdAt.toISOString(),
+      }));
+    }
+    await this.persistStateAndAwaitPgSync({
+      documentIds: [next.id],
+      basis,
+      writeVersions: history !== undefined,
+      payload,
+      onPersisted,
+    });
+  }
+
   private async persistStateAndAwaitPgSync(options?: {
     documentIds?: string[];
     deletedDocumentIds?: string[];
+    basis?: DocumentWriteBasis;
+    writeVersions?: boolean;
+    writeChunks?: boolean;
     payload?: PersistedDocumentsPayload;
     onPersisted?: () => void;
   }): Promise<void> {
@@ -615,34 +929,59 @@ export class DocumentsService implements OnModuleInit {
         const documentIds = options?.documentIds;
         if (documentIds && documentIds.length > 0) {
           for (const documentId of documentIds) {
-            await syncSingleDocumentToPostgres(this.prisma, payload, documentId);
+            const document = payload.documents.find(({ id }) => id === documentId);
+            if (document && !options?.basis) this.projectsService.findOne(document.projectId);
+            const written = await syncSingleDocumentToPostgres(this.prisma, payload, documentId, {
+              basis: options?.basis,
+              requireProject: !options?.basis,
+              versions: options?.writeVersions ?? false,
+              chunks: options?.writeChunks ?? false,
+            });
+            if (!written) {
+              if (!options?.basis) throw new NotFoundException('未找到项目');
+              throw new ConflictException({
+                code: 1206,
+                msg: '文档已经更新，请刷新后重试',
+              });
+            }
           }
           return;
         }
-        if (deletedIds.length > 0 && (!documentIds || documentIds.length === 0)) {
-          return;
+        if (deletedIds.length === 0) {
+          throw new Error('[persistence] PostgreSQL 文档写入需要明确记录范围');
         }
-        await syncDocumentsToPostgres(this.prisma, payload);
       });
       options?.onPersisted?.();
     } catch (err) {
-      console.error('[persistence] documents PG 同步失败', err);
+      if (!(err instanceof NotFoundException) && !(err instanceof ConflictException)) {
+        console.error('[persistence] documents PG 同步失败', err);
+      }
       throw err;
     }
   }
 
-  private buildPersistedPayload(): PersistedDocumentsPayload {
+  private buildPersistedPayload(replacement?: DocumentRecord): PersistedDocumentsPayload {
+    const postgresScoped = replacement && usePostgresPersistence();
+    const documents = postgresScoped
+      ? [replacement]
+      : replacement && !this.documents.some(({ id }) => id === replacement.id)
+        ? [...this.documents, replacement]
+        : this.documents;
     const payload: PersistedDocumentsPayload = {
-      documents: this.documents.map((doc) => ({
-        ...doc,
-        createdAt: doc.createdAt.toISOString(),
-        updatedAt: doc.updatedAt.toISOString(),
-      })),
+      documents: documents.map((current) => {
+        const doc = replacement?.id === current.id ? replacement : current;
+        return {
+          ...doc,
+          createdAt: doc.createdAt.toISOString(),
+          updatedAt: doc.updatedAt.toISOString(),
+        };
+      }),
       versions: {},
       chunks: {},
     };
 
     for (const [docId, docVersions] of this.versions.entries()) {
+      if (postgresScoped && docId !== replacement.id) continue;
       payload.versions[docId] = docVersions.map((v) => ({
         ...v,
         createdAt: v.createdAt.toISOString(),
@@ -650,6 +989,7 @@ export class DocumentsService implements OnModuleInit {
     }
 
     for (const [docId, docChunks] of this.chunks.entries()) {
+      if (postgresScoped && docId !== replacement.id) continue;
       payload.chunks[docId] = docChunks.map((c) => ({
         ...c,
         createdAt: c.createdAt.toISOString(),
@@ -659,14 +999,11 @@ export class DocumentsService implements OnModuleInit {
     return payload;
   }
 
-  private restoreStateFromDisk(): RestoredDocumentsState | null {
-    if (!existsSync(this.storagePath)) {
-      return null;
-    }
-
+  private restoreStateFromDisk(): RestoredDocumentsState | null | undefined {
     try {
       const raw = readFileSync(this.storagePath, 'utf8');
       const parsed = JSON.parse(raw) as PersistedDocumentState;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
       return {
         documents: (parsed.documents || []).map((doc) => ({
           ...doc,
@@ -693,8 +1030,8 @@ export class DocumentsService implements OnModuleInit {
           ])
         ),
       };
-    } catch {
-      return null;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? null : undefined;
     }
   }
 

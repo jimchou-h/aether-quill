@@ -4,7 +4,6 @@ import {
   Delete,
   Get,
   Header,
-  Inject,
   Param,
   Patch,
   Post,
@@ -12,19 +11,17 @@ import {
   Query,
   Res,
   UseGuards,
+  UseInterceptors,
   Request,
   BadRequestException,
   HttpException,
-  forwardRef,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { Request as ExpressRequest, Response as ExpressResponse } from 'express';
-import { DocumentsService } from '../documents/documents.service';
-import {
-  ProjectsService,
-  type ChapterUpsertPayload,
-  type SegmentReviewCallbacks,
-} from './projects.service';
+import { ProjectsService, type ChapterUpsertPayload } from './projects.service';
+import type { SegmentReviewCallbacks } from './chapter-segment-review.repository';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
+import { ProjectAccessInterceptor } from './project-access.interceptor';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import type { ProjectChapterReviewRule, ProjectContentSafetyRule } from '@aether-quill/config';
 import { createSseStreamContext } from '../../common/sse-stream.util';
@@ -60,19 +57,17 @@ function resolveAutoLoopProgressMessage(
 }
 
 @Controller('api/projects')
+@UseInterceptors(ProjectAccessInterceptor)
 export class ProjectsController {
   constructor(
     private readonly projectsService: ProjectsService,
-    private readonly chapterAutoLoopService: ChapterAutoLoopService,
-    @Inject(forwardRef(() => DocumentsService))
-    private readonly documentsService: DocumentsService
+    private readonly chapterAutoLoopService: ChapterAutoLoopService
   ) {}
 
   @UseGuards(JwtAuthGuard)
   @Get()
   findAll(@Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.findAll(userId);
+    return this.projectsService.listAccessibleProjects(this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -102,8 +97,7 @@ export class ProjectsController {
   @UseGuards(JwtAuthGuard)
   @Get(':id')
   findOne(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.findOne(id, userId);
+    return this.projectsService.findOne(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -111,17 +105,15 @@ export class ProjectsController {
   async remove(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
     const userId = req.user?.userId;
     if (!userId) {
-      throw new Error('User not authenticated');
+      throw new UnauthorizedException();
     }
-    await this.documentsService.removeByProjectId(id);
     return this.projectsService.remove(id, userId);
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/workspace')
   getWorkspace(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.getWorkspace(id, userId);
+    return this.projectsService.getWorkspaceWithStructuredTasks(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -152,8 +144,7 @@ export class ProjectsController {
   @UseGuards(JwtAuthGuard)
   @Get(':id/settings')
   getSettings(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.getSettings(id, userId);
+    return this.projectsService.getCommittedSettings(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -186,15 +177,13 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.updateSettings(id, data, userId);
+    return this.projectsService.updateSettings(id, data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/personas')
   getPersonas(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.getPersonas(id, userId);
+    return this.projectsService.getCommittedPersonas(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -209,8 +198,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.createPersona(id, data, userId);
+    return this.projectsService.createPersona(id, data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -226,8 +214,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.updatePersona(id, personaId, data, userId);
+    return this.projectsService.updatePersona(id, personaId, data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -237,8 +224,7 @@ export class ProjectsController {
     @Param('personaId') personaId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.deletePersona(id, personaId, userId);
+    return this.projectsService.deletePersona(id, personaId, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -248,15 +234,14 @@ export class ProjectsController {
     @Param('personaId') personaId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.publishPersona(id, personaId, userId);
+    return this.projectsService.publishPersona(id, personaId, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'no-store')
   @Get(':id/knowledge')
   getKnowledge(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.getKnowledge(id, userId);
+    return this.projectsService.getKnowledgeWithStructuredTasks(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -291,7 +276,7 @@ export class ProjectsController {
     @Param('id') id: string,
     @Param('chapterNo') chapterNo: string,
     @Param('versionId') versionId: string,
-    @Body() data: { expectedEditBasis: { title: string; contentHash: string } },
+    @Body() data: { expectedEditBasis: { title: string; contentHash: string; chapterId?: string } },
     @Request() req: AuthenticatedRequest
   ) {
     return this.projectsService.restoreChapterVersion(
@@ -299,7 +284,7 @@ export class ProjectsController {
       Number(chapterNo),
       versionId,
       data?.expectedEditBasis,
-      req.user?.userId
+      this.requireProjectActor(req)
     );
   }
 
@@ -310,7 +295,7 @@ export class ProjectsController {
     @Body() data: { outlineSummary: string },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.updateOutline(id, data, userId);
   }
 
@@ -321,7 +306,7 @@ export class ProjectsController {
     @Body() data: { chapterNos?: number[] } = {},
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.createBatchChapterSummaryJob(id, data, userId);
   }
 
@@ -332,7 +317,7 @@ export class ProjectsController {
     @Body() data: { chapterNos?: number[]; source?: 'existing' | 'content_fallback' } = {},
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.rebuildChapterSummaryMemory(id, data, userId);
   }
 
@@ -349,7 +334,7 @@ export class ProjectsController {
     } = {},
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.createSingleChapterSummaryJob(id, Number(chapterNo), userId, {
       confirmReplace: data?.confirmReplace === true,
       expectedVersion: data?.expectedVersion,
@@ -364,7 +349,7 @@ export class ProjectsController {
     @Param('jobId') jobId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.getSummaryJob(id, jobId, userId);
   }
 
@@ -383,7 +368,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.parseChapterStructuredInfo(id, Number(chapterNo), data, userId);
   }
 
@@ -394,7 +379,7 @@ export class ProjectsController {
     @Param('chapterNo') chapterNo: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.generateChapterRelationEvents(id, Number(chapterNo), userId);
   }
 
@@ -1155,7 +1140,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.applyChapterOptimization(id, Number(chapterNo), data, userId);
   }
 
@@ -1401,9 +1386,9 @@ export class ProjectsController {
     @Query('appearingCharacters') appearingCharacters: string | undefined,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     const parsedChapterNo = Number(chapterNo);
-    return this.projectsService.getRelationEvents(
+    return this.projectsService.getCommittedRelationEvents(
       id,
       {
         counterparty,
@@ -1436,8 +1421,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.createRelationEvent(id, data, userId);
+    return this.projectsService.createRelationEvent(id, data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1456,8 +1440,12 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.updateRelationEvent(id, eventId, data, userId);
+    return this.projectsService.updateRelationEvent(
+      id,
+      eventId,
+      data,
+      this.requireProjectActor(req)
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1467,14 +1455,13 @@ export class ProjectsController {
     @Param('eventId') eventId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.deleteRelationEvent(id, eventId, userId);
+    return this.projectsService.deleteRelationEvent(id, eventId, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/writing-style-samples')
   listWritingStyleSamples(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    return this.projectsService.listWritingStyleSamples(id, req.user?.userId);
+    return this.projectsService.listWritingStyleSamples(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1490,7 +1477,7 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    return this.projectsService.createWritingStyleSample(id, data, req.user?.userId);
+    return this.projectsService.createWritingStyleSample(id, data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1507,7 +1494,12 @@ export class ProjectsController {
     },
     @Request() req: AuthenticatedRequest
   ) {
-    return this.projectsService.updateWritingStyleSample(id, sampleId, data, req.user?.userId);
+    return this.projectsService.updateWritingStyleSample(
+      id,
+      sampleId,
+      data,
+      this.requireProjectActor(req)
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1517,13 +1509,17 @@ export class ProjectsController {
     @Param('sampleId') sampleId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    return this.projectsService.deleteWritingStyleSample(id, sampleId, req.user?.userId);
+    return this.projectsService.deleteWritingStyleSample(
+      id,
+      sampleId,
+      this.requireProjectActor(req)
+    );
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/writing-style-guide')
   getWritingStyleGuide(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    return this.projectsService.getWritingStyleGuide(id, req.user?.userId);
+    return this.projectsService.getWritingStyleGuide(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1533,7 +1529,7 @@ export class ProjectsController {
     @Body() body: unknown,
     @Request() req: AuthenticatedRequest
   ) {
-    return this.projectsService.saveWritingStyleGuide(id, body, req.user?.userId);
+    return this.projectsService.saveWritingStyleGuide(id, body, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1543,7 +1539,7 @@ export class ProjectsController {
     @Body() body: unknown,
     @Request() req: AuthenticatedRequest
   ) {
-    return this.projectsService.extractWritingStyleGuide(id, body, req.user?.userId);
+    return this.projectsService.extractWritingStyleGuide(id, body, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1553,7 +1549,7 @@ export class ProjectsController {
     @Body() data: ChapterUpsertPayload & { createOnly?: boolean; writeSource?: 'accepted-draft' },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.upsertChapter(id, data, userId, {
       createOnly: data?.createOnly === true,
       ...(data?.writeSource === 'accepted-draft' ? { historySource: 'accepted-draft' } : {}),
@@ -1581,12 +1577,14 @@ export class ProjectsController {
     body: {
       actions: Array<'persona' | 'relationEvents' | 'structuredInfo'>;
       expectedContentHash?: string;
+      expectedChapterId?: string;
       operationId?: string;
     },
     @Request() req: AuthenticatedRequest,
     @Res() res: ExpressResponse
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
+    this.projectsService.checkAccess(id, userId, ['owner', 'editor']);
     const sse = createSseStreamContext(req, res);
 
     try {
@@ -1624,10 +1622,16 @@ export class ProjectsController {
   @Post(':id/knowledge/chapters/insert')
   async insertChapter(
     @Param('id') id: string,
-    @Body() data: { chapterNo: number; title: string; content: string },
+    @Body()
+    data: {
+      chapterNo: number;
+      title: string;
+      content: string;
+      expectedDirectoryVersion?: string;
+    },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.insertChapter(id, data, userId);
   }
 
@@ -1636,17 +1640,28 @@ export class ProjectsController {
   async deleteChapter(
     @Param('id') id: string,
     @Param('chapterNo') chapterNo: string,
+    @Query('expectedDirectoryVersion') expectedDirectoryVersion: string | undefined,
+    @Query('chapterId') chapterId: string | undefined,
+    @Query('expectedChapterUpdatedAt') expectedChapterUpdatedAt: string | undefined,
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.deleteChapter(id, Number(chapterNo), userId);
+    const userId = this.requireProjectActor(req);
+    return this.projectsService.deleteChapter(id, Number(chapterNo), userId, {
+      expectedDirectoryVersion,
+      chapterId,
+      expectedChapterUpdatedAt,
+    });
   }
 
   @UseGuards(JwtAuthGuard)
   @Post(':id/knowledge/chapters/renumber')
-  renumberChapters(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.renumberChapters(id, userId);
+  renumberChapters(
+    @Param('id') id: string,
+    @Body() data: { expectedDirectoryVersion?: string } | undefined,
+    @Request() req: AuthenticatedRequest
+  ) {
+    const userId = this.requireProjectActor(req);
+    return this.projectsService.renumberChapters(id, userId, data?.expectedDirectoryVersion);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1656,7 +1671,7 @@ export class ProjectsController {
     @Body() data: { content: string },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.importChapterPreview(id, data.content, userId);
   }
 
@@ -1669,13 +1684,17 @@ export class ProjectsController {
       content: string;
       chapterNos?: number[];
       autoExtractRelationEvents?: boolean;
+      expectedDirectoryVersion?: string;
+      expectedChapterVersions?: Array<{ chapterNo: number; chapterId: string; updatedAt: string }>;
     },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
+    const userId = this.requireProjectActor(req);
     return this.projectsService.importChapterConfirm(id, data.content, userId, {
       chapterNos: data.chapterNos,
       autoExtractRelationEvents: data.autoExtractRelationEvents,
+      expectedDirectoryVersion: data.expectedDirectoryVersion,
+      expectedChapterVersions: data.expectedChapterVersions,
     });
   }
 
@@ -1700,6 +1719,8 @@ export class ProjectsController {
     @Res() res: ExpressResponse
   ) {
     const userId = req.user?.userId;
+    if (!userId) throw new UnauthorizedException();
+    this.projectsService.checkAccess(id, userId, ['owner', 'editor']);
 
     const sse = createSseStreamContext(req, res);
     const writeEvent = (payload: Record<string, unknown>) => {
@@ -1710,25 +1731,31 @@ export class ProjectsController {
     };
 
     try {
-      await this.projectsService.writeChapterOutlineStream(id, data, userId, {
-        onStart: ({ traceId, chapterNo, outlineId, basis }) => {
-          writeEvent({ event: 'start', traceId, chapterNo, outlineId, basis });
+      await this.projectsService.writeChapterOutlineStream(
+        id,
+        data,
+        userId,
+        {
+          onStart: ({ traceId, chapterNo, outlineId, basis }) => {
+            writeEvent({ event: 'start', traceId, chapterNo, outlineId, basis });
+          },
+          onContent: (text) => {
+            writeEvent({ event: 'content', data: text.replace(/\n/g, '\\n') });
+          },
+          onEnd: ({ traceId, outlineText, outlineId, basis, evidenceSelection }) => {
+            writeEvent({ event: 'end', traceId, outlineText, outlineId, basis, evidenceSelection });
+          },
+          onError: (message) => {
+            writeEvent({ event: 'error', data: message });
+          },
         },
-        onContent: (text) => {
-          writeEvent({ event: 'content', data: text.replace(/\n/g, '\\n') });
-        },
-        onEnd: ({ traceId, outlineText, outlineId, basis, evidenceSelection }) => {
-          writeEvent({ event: 'end', traceId, outlineText, outlineId, basis, evidenceSelection });
-        },
-        onError: (message) => {
-          writeEvent({ event: 'error', data: message });
-        },
-      });
+        sse.abortSignal
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : '生成章节大纲失败';
       writeEvent({ event: 'error', data: message });
     } finally {
-      res.end();
+      sse.end();
     }
   }
 
@@ -1738,29 +1765,28 @@ export class ProjectsController {
     @Body() data: { name: string; description: string },
     @Request() req: AuthenticatedRequest
   ) {
-    const userId = req.user?.userId;
-    return this.projectsService.create(data, userId);
+    return this.projectsService.create(data, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(':id/members')
   getMembers(@Param('id') id: string, @Request() req: AuthenticatedRequest) {
-    const userId = req.user?.userId;
-    return this.projectsService.getMembers(id, userId);
+    return this.projectsService.getMembers(id, this.requireProjectActor(req));
   }
 
   @UseGuards(JwtAuthGuard)
   @Post(':id/members')
   addMember(
     @Param('id') id: string,
-    @Body() data: { userId: string; role: 'editor' | 'viewer' },
+    @Body() data: { userId?: unknown; role?: unknown } | undefined,
     @Request() req: AuthenticatedRequest
   ) {
-    const currentUserId = req.user?.userId;
-    if (!currentUserId) {
-      throw new Error('User not authenticated');
-    }
-    return this.projectsService.addMember(id, currentUserId, data.role);
+    return this.projectsService.addMember(
+      id,
+      this.requireProjectActor(req),
+      data?.userId,
+      data?.role
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -1770,10 +1796,14 @@ export class ProjectsController {
     @Param('memberId') memberId: string,
     @Request() req: AuthenticatedRequest
   ) {
-    const currentUserId = req.user?.userId;
-    if (!currentUserId) {
-      throw new Error('User not authenticated');
+    return this.projectsService.removeMember(id, this.requireProjectActor(req), memberId);
+  }
+
+  private requireProjectActor(req: AuthenticatedRequest): string {
+    const userId = req.user?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) {
+      throw new UnauthorizedException();
     }
-    return this.projectsService.removeMember(id, memberId, currentUserId);
+    return userId;
   }
 }

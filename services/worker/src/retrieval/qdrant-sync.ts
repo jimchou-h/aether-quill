@@ -3,7 +3,30 @@ import { QdrantClient } from '@qdrant/js-client-rest';
 import { getResolvedRagInfrastructureEnv } from '@aether-quill/config';
 import type { ChunkResult } from '../jobs/ingestion.processor';
 
-function projectChunksCollectionName(projectId: string): string {
+export function createQdrantClient(url: string, timeout?: number): QdrantClient {
+  return new QdrantClient({
+    url,
+    apiKey: (process.env.QDRANT_API_KEY || '').trim() || undefined,
+    checkCompatibility: false,
+    timeout,
+  });
+}
+
+export function createQdrantReadinessCheck(): () => Promise<boolean> {
+  const { qdrantUrl } = getResolvedRagInfrastructureEnv();
+  const client = qdrantUrl ? createQdrantClient(qdrantUrl, 1200) : undefined;
+  return async () => {
+    if (!client) return false;
+    try {
+      const { collections } = await client.getCollections();
+      return Array.isArray(collections);
+    } catch {
+      return false;
+    }
+  };
+}
+
+export function projectChunksCollectionName(projectId: string): string {
   const safe = projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
   return `aq_${safe}_chunks`;
 }
@@ -40,12 +63,7 @@ export async function replaceDocumentVectorsInQdrant(input: {
   chunks: ChunkResult['chunks'];
 }): Promise<void> {
   const env = getResolvedRagInfrastructureEnv();
-  const apiKey = (process.env.QDRANT_API_KEY || '').trim() || undefined;
-  const client = new QdrantClient({
-    url: env.qdrantUrl,
-    apiKey,
-    checkCompatibility: false,
-  });
+  const client = createQdrantClient(env.qdrantUrl);
   const collection = projectChunksCollectionName(input.projectId);
 
   if (input.chunks.length === 0) {

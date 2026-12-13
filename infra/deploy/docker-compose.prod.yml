@@ -88,7 +88,7 @@ services:
         condition: service_completed_successfully
     healthcheck:
       <<: *healthcheck-node
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
   rag-orchestrator:
     build: *app-build
@@ -100,6 +100,9 @@ services:
     env_file: ../../.env
     environment:
       NODE_ENV: production
+      JWT_SECRET: ""
+      DOCS_WORKER_TOKEN: ""
+      DOCS_SCOPE_SIGNING_SECRET: ""
       REDIS_URL: redis://redis:6379
       API_BASE_URL: http://api:3000
       QDRANT_URL: http://qdrant:6333
@@ -110,7 +113,7 @@ services:
         condition: service_started
     healthcheck:
       <<: *healthcheck-node
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
   worker:
     build: *app-build
@@ -120,6 +123,10 @@ services:
     env_file: ../../.env
     environment:
       NODE_ENV: production
+      JWT_SECRET: ""
+      DOCS_RAG_TOKEN: ""
+      DOCS_SCOPE_SIGNING_SECRET: ""
+      RAG_GATEWAY_TOKEN: ""
       REDIS_URL: redis://redis:6379
       API_BASE_URL: http://api:3000
       QDRANT_URL: http://qdrant:6333
@@ -130,7 +137,7 @@ services:
         condition: service_started
     healthcheck:
       <<: *healthcheck-node
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
   nginx:
     build:

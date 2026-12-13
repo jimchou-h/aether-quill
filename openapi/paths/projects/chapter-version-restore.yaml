@@ -1,5 +1,6 @@
 post:
   summary: 按当前编辑基准恢复章节版本
+  description: 正文和本次恢复记录一并提交，原有章节版本仍可读取。
   security:
     - BearerAuth: []
   parameters:
@@ -18,8 +19,13 @@ post:
               type: object
               required: [title, contentHash]
               properties:
+                chapterId: { type: string }
                 title: { type: string }
                 contentHash: { type: string, pattern: '^[0-9a-f]{64}$' }
   responses:
-    '200': { description: 恢复后的章节 }
+    '201': { description: 恢复后的章节 }
+    '400': { description: 编辑基准缺失或无效 }
+    '401': { description: 需要已登录账号 }
+    '404': { description: 项目或版本不可用，或调用者无写入权限 }
     '409': { description: 当前章节与编辑基准冲突 }
+    '500': { description: 恢复未提交，原正文和历史仍可读取 }

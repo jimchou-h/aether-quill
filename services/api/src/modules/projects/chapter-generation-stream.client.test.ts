@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import http from 'node:http';
+import { verifyDocumentScope } from '../auth/document-scope';
 import { isUpstreamAbortError, streamPipelineGeneration } from './chapter-generation-stream.client';
 
 test('isUpstreamAbortError 识别 axios 取消与 AbortError', () => {
@@ -36,14 +37,14 @@ const sse = (payload: Record<string, unknown>) => `data: ${JSON.stringify(payloa
 
 /** 起一个只发 SSE 的本地上游，避免测试依赖真实 orchestrator。 */
 async function withSseServer(
-  write: (res: http.ServerResponse) => void,
+  write: (res: http.ServerResponse, req: http.IncomingMessage) => void,
   run: (url: string) => Promise<void>
 ): Promise<void> {
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
     // 每次测试都监听随机端口；告知客户端不要复用连接，避免 Node 全局 agent 把
     // 上一个已关闭测试服务器的 keep-alive socket 复用给下一次请求（socket hang up）。
     res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' });
-    write(res);
+    write(res, req);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -65,6 +66,30 @@ function callClient(url: string) {
     callbacks: {},
   });
 }
+
+test('章稿生成向编排器传递当前项目的资料读取授权', async (t) => {
+  const previousSecret = process.env.DOCS_SCOPE_SIGNING_SECRET;
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.DOCS_SCOPE_SIGNING_SECRET;
+    else process.env.DOCS_SCOPE_SIGNING_SECRET = previousSecret;
+  });
+  process.env.DOCS_SCOPE_SIGNING_SECRET = 'chapter-generation-mock-scope-secret';
+
+  let received: string | string[] | undefined;
+  await withSseServer(
+    (res, req) => {
+      received = req.headers['x-aq-docs-scope'];
+      res.write(sse({ event: 'content', data: '合成正文。' }));
+      res.end(sse({ event: 'end', traceId: 'scope-test', completed: true, finishReason: 'stop' }));
+    },
+    async (url) => {
+      assert.equal((await callClient(url)).ok, true);
+    }
+  );
+  assert.ok(typeof received === 'string', '缺少项目资料读取授权');
+  assert.equal(verifyDocumentScope(received, 'p1'), true);
+  assert.equal(verifyDocumentScope(received, 'p2'), false);
+});
 
 test('严格完成元数据：end 带 finishReason=stop 时透传完整完成状态', async () => {
   await withSseServer(

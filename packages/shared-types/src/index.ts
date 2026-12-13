@@ -3472,6 +3472,7 @@ export * from './error-codes';
 export interface ChapterEditBasis {
   title: string;
   contentHash: string;
+  chapterId?: string;
 }
 
 export interface ChapterUpsertRequest {

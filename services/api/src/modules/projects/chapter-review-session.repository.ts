@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { usePostgresPersistence } from '../../persistence/use-postgres';
 
@@ -72,7 +73,22 @@ export class FileReviewSessionRepository<S, C> implements ReviewSessionRepositor
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {
       await writeFile(temp, JSON.stringify(records), { encoding: 'utf8', flag: 'wx' });
-      await rename(temp, this.file);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(temp, this.file);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            process.platform !== 'win32' ||
+            (code !== 'EPERM' && code !== 'EBUSY') ||
+            attempt >= 4
+          ) {
+            throw error;
+          }
+          await delay(20);
+        }
+      }
     } finally {
       await unlink(temp).catch(() => undefined);
     }

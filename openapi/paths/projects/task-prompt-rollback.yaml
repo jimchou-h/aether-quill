@@ -2,6 +2,7 @@ post:
   tags:
     - PromptConfig
   summary: Rollback project task prompt
+  description: Requires owner or editor access to the project.
   security:
     - BearerAuth: []
   parameters:
@@ -10,7 +11,6 @@ post:
       required: true
       schema:
         type: string
-        format: uuid
     - name: templateKey
       in: path
       required: true
@@ -27,13 +27,13 @@ post:
               type: integer
               description: Target version to rollback to; omit for previous version
   responses:
-    '200':
+    '201':
       description: Task prompt rolled back
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -43,16 +43,16 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
-      description: Project or version not found
+      description: The project is missing, the caller lacks owner or editor access, or the version is missing.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

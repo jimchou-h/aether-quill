@@ -5,7 +5,7 @@
  * 模型只负责回答；绝不修改章节/角色卡/Prompt。
  */
 
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   streamPipelineGeneration,
   type PipelineOrchestratorStreamCallbacks,
@@ -21,11 +21,7 @@ import type { SseStreamContext } from '../../common/sse-stream.util';
 
 export const EDITOR_CHAT_TEMPLATE_KEY = 'editor_chat';
 
-export class EditorChatAccessDeniedError extends ForbiddenException {
-  constructor() {
-    super({ code: 1003, message: '无权访问该项目', error: 'FORBIDDEN' });
-  }
-}
+const MAX_QUESTION_LENGTH = 20_000;
 
 export interface EditorChatChapterInput {
   chapterNo: number;
@@ -91,25 +87,33 @@ export class EditorChatService {
   ) {}
 
   /**
-   * SSE 头写出后无法再改 HTTP 状态码：鉴权与缺章异常必须在建流前抛出。
-   * 空问题与无锚点指导语不属于 HTTP 错误，留给 streamChat 在流内处理。
+   * 先核对项目访问，再验证问题和已指定章节，完成后才可以建立 SSE。
    */
   validate(input: {
     projectId: string;
     userId: string;
-    question: string;
+    question: unknown;
     currentChapterNo?: number;
-  }): void {
-    const question = (input.question ?? '').trim();
+  }): string {
+    this.projects.checkAccess(input.projectId, input.userId);
+    if (typeof input.question !== 'string') {
+      throw new BadRequestException('问题必须是字符串');
+    }
+    const question = input.question.trim();
     if (!question) {
-      return;
+      throw new BadRequestException('问题不能为空');
+    }
+    if (
+      input.question.length > MAX_QUESTION_LENGTH &&
+      [...input.question].length > MAX_QUESTION_LENGTH
+    ) {
+      throw new BadRequestException('问题不能超过 20,000 个字符');
     }
     const chapterNo =
       extractChapterNoFromQuestion(question) ?? normalizeAnchor(input.currentChapterNo);
     if (chapterNo === null) {
-      return;
+      return question;
     }
-    this.projects.checkAccess(input.projectId, input.userId);
     if (!this.projects.getChapter(input.projectId, chapterNo)) {
       throw new NotFoundException({
         code: 1101,
@@ -117,6 +121,7 @@ export class EditorChatService {
         error: 'CHAPTER_NOT_FOUND',
       });
     }
+    return question;
   }
 
   async streamChat(input: {
@@ -127,11 +132,7 @@ export class EditorChatService {
     currentChapterNo?: number;
     sse: Pick<SseStreamContext, 'writeEvent' | 'isAborted' | 'abortSignal'>;
   }): Promise<void> {
-    const question = (input.question ?? '').trim();
-    if (!question) {
-      throw new Error('问题不能为空');
-    }
-    this.validate(input);
+    const question = this.validate(input);
 
     const chapterNo =
       extractChapterNoFromQuestion(question) ?? normalizeAnchor(input.currentChapterNo);
@@ -143,8 +144,6 @@ export class EditorChatService {
       return;
     }
 
-    // 流开始前完成鉴权与材料读取：缺章/越权走标准 HTTP 错误语义，不向模型发送任何材料。
-    this.projects.checkAccess(input.projectId, input.userId);
     const chapter = this.projects.getChapter(input.projectId, chapterNo);
     if (!chapter) {
       throw new NotFoundException({

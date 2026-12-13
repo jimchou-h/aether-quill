@@ -1096,7 +1096,11 @@ test('正式正文已落盘后人物同步失败，应用仍可按安全处理�
     runContentSafetyForText: async () => ({ blocked: false, text: '安全处理后的正文' }),
     bindLegacyPersonaSnapshots: () => false,
     relinkRelationEventsForProject: () => undefined,
-    persistStateAndAwaitPgSync: async (scope: { type: string; stagedChapter?: typeof chapter }) => {
+    persistStateAndAwaitPgSync: async (scope: {
+      type: string;
+      stagedChapter?: typeof chapter;
+      onDurable?: () => void;
+    }) => {
       if (scope.type === 'chapter')
         await writeFile(
           file,
@@ -1113,6 +1117,7 @@ test('正式正文已落盘后人物同步失败，应用仍可按安全处理�
             },
           })
         );
+      scope.onDurable?.();
     },
     syncPersonaGraphFromChapter: async () => {
       throw new Error('人物同步失败');

@@ -55,3 +55,9 @@ export interface CommitIndexResultInput {
   chunks?: IndexedChunkInput[];
   errorMessage?: string;
 }
+
+export interface DocumentIndexAssignment {
+  projectId: string;
+  version: number;
+  attemptId: string;
+}

@@ -88,6 +88,7 @@ function handleGenerateDraft() {
       <template v-if="statusTone === 'ok'">大纲已确认，可以进入正文生成。</template>
       <template v-else-if="statusTone === 'warn'">请检查大纲内容并点击「确认大纲」。</template>
       <template v-else-if="statusTone === 'busy'">正在流式生成大纲，请稍候…</template>
+      <template v-else-if="localOutline">已保留当前大纲片段，可以重新生成。</template>
       <template v-else>在左侧填写要求后，点击「生成章节大纲」。</template>
     </div>
 
@@ -121,7 +122,7 @@ function handleGenerateDraft() {
       <button
         type="button"
         class="wb-btn wb-btn--ghost"
-        :disabled="isOutlineStreaming || isDraftStreaming || !hasOutline"
+        :disabled="isOutlineStreaming || isDraftStreaming || (!hasOutline && !localOutline.trim())"
         @click="emit('regenerate')"
       >
         重新生成

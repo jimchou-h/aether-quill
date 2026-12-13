@@ -6,6 +6,7 @@ post:
     写作工作台两阶段生成之第一步：根据本章写作要求流式生成「章节大纲」。
     用户确认大纲后方可调用正文生成（`/api/generate/draft`）。
     请求可选字段 `selectedEvidenceIds` 为所选证据 ID 的字符串数组。
+    含非空 `outlineText` 的完成事件允许用户确认大纲。连接提早结束时，已收到的片段保留供查看和重试。
 
     SSE event sequence:
       - `data: {"event":"start","traceId":"...","chapterNo":N,"outlineId":"...","basis":{...}}`

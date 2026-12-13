@@ -1,11 +1,17 @@
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { assertProductionAuthCredential } from '@aether-quill/config';
 import { AppModule } from './app.module';
 import { LoggerService } from './observability/logger.service';
 import { ResponseInterceptor } from './interceptors/response.interceptor';
 import { HttpExceptionFilter } from './filters/http-exception.filter';
+import { assertDocumentAuthConfig } from './modules/auth/document-scope';
+import { assertRagGatewayAuthConfig } from './modules/auth/rag-gateway-auth';
 
 async function bootstrap() {
+  assertProductionAuthCredential('JWT_SECRET');
+  assertDocumentAuthConfig();
+  assertRagGatewayAuthConfig();
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   // Worker 回写 /api/documents/:id/index-result 时携带每块 embedding（如 1024 维），默认 ~100kb 易超限导致索引失败
   app.useBodyParser('json', { limit: '25mb' });

@@ -185,6 +185,9 @@ importers:
       '@aether-quill/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@aether-quill/prompt-templates':
+        specifier: workspace:*
+        version: link:../../packages/prompt-templates
       '@nestjs/common':
         specifier: ^10.0.0
         version: 10.4.22(reflect-metadata@0.2.2)(rxjs@7.8.2)
@@ -240,6 +243,9 @@ importers:
       '@aether-quill/model-providers':
         specifier: workspace:^
         version: link:../../packages/model-providers
+      '@aether-quill/prompt-templates':
+        specifier: workspace:*
+        version: link:../../packages/prompt-templates
       '@qdrant/js-client-rest':
         specifier: ^1.14.0
         version: 1.18.0(typescript@5.9.3)

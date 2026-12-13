@@ -1,0 +1,52 @@
+get:
+  tags: [Documents]
+  summary: Read the source for the Worker's current assignment
+  description: The Worker can read source text for the matching project, document, version and active attempt.
+  security:
+    - DocumentWorkerToken: []
+  parameters:
+    - name: id
+      in: path
+      required: true
+      schema: { type: string }
+    - name: projectId
+      in: query
+      required: true
+      schema: { type: string, minLength: 1 }
+    - name: version
+      in: query
+      required: true
+      schema: { type: integer, minimum: 1 }
+    - name: attemptId
+      in: query
+      required: true
+      schema: { type: string, minLength: 1 }
+  responses:
+    '200':
+      description: Source for the current assignment
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    required: [id, projectId, title, content, docType, version, indexAttemptId, indexAttemptVersion]
+                    properties:
+                      id: { type: string }
+                      projectId: { type: string }
+                      title: { type: string }
+                      content: { type: string }
+                      docType:
+                        $ref: '../../openapi.yaml#/components/schemas/DocType'
+                      version: { type: integer }
+                      indexAttemptId: { type: string }
+                      indexAttemptVersion: { type: integer }
+    '400':
+      $ref: '../../openapi.yaml#/components/responses/DocumentInvalidRequest'
+    '401':
+      $ref: '../../openapi.yaml#/components/responses/DocumentIdentityRequired'
+    '404':
+      $ref: '../../openapi.yaml#/components/responses/DocumentScopeNotFound'

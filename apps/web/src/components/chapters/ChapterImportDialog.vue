@@ -2,10 +2,12 @@
 import { computed, ref } from 'vue';
 import {
   apiClient,
+  type ChapterImportPreview,
   type ChapterImportPersonaBootstrap,
   type ChapterItem,
 } from '../../services/api';
 import { presentErrorFromCaught, presentSuccess } from '../../utils/pageFeedback';
+import { isChapterConflict } from '../../utils/chapterConflict';
 import { readTextFile } from '../../utils/read-text-file';
 
 const props = defineProps<{
@@ -26,16 +28,8 @@ enum ImportStep {
 const step = ref(ImportStep.Upload);
 const rawContent = ref('');
 const localError = ref('');
-const previewData = ref<{
-  totalChars: number;
-  detectedCount: number;
-  chapters: Array<{
-    chapterNo: number;
-    title: string;
-    contentLength: number;
-    contentPreview: string;
-  }>;
-} | null>(null);
+const previewData = ref<ChapterImportPreview | null>(null);
+const previewConflict = ref(false);
 const importing = ref(false);
 const readingFile = ref(false);
 const importedChapters = ref<ChapterItem[]>([]);
@@ -84,7 +78,7 @@ async function handleFileSelected(event: Event) {
   readingFile.value = false;
 }
 
-async function doPreview() {
+async function doPreview(previousSelection?: Set<number>) {
   if (!rawContent.value.trim()) {
     localError.value = '内容不能为空';
     return;
@@ -94,16 +88,31 @@ async function doPreview() {
 
   try {
     const result = await apiClient.importChapterPreview(props.projectId, rawContent.value);
-    previewData.value = result;
-
     if (result.detectedCount === 0) {
       localError.value = '未能从内容中识别到有效章节，请检查文本格式';
       return;
     }
 
+    previewData.value = {
+      ...result,
+      chapters: previousSelection
+        ? result.chapters.filter((chapter) => previousSelection.has(chapter.chapterNo))
+        : result.chapters,
+    };
+    previewConflict.value = false;
     step.value = ImportStep.Preview;
   } catch (error) {
     localError.value = presentErrorFromCaught(error, '解析导入内容失败');
+  }
+}
+
+async function refreshPreview() {
+  const selected = new Set(previewData.value?.chapters.map((chapter) => chapter.chapterNo));
+  readingFile.value = true;
+  try {
+    await doPreview(selected);
+  } finally {
+    readingFile.value = false;
   }
 }
 
@@ -121,7 +130,9 @@ function removePreviewChapter(chapterNo: number) {
 }
 
 async function handleConfirmImport() {
-  if (!previewData.value || previewData.value.chapters.length === 0) {
+  if (previewConflict.value) return;
+  const basis = previewData.value;
+  if (!basis || basis.chapters.length === 0) {
     localError.value = '请至少保留一个章节后再导入';
     return;
   }
@@ -130,10 +141,14 @@ async function handleConfirmImport() {
   localError.value = '';
 
   try {
-    const chapterNos = previewData.value.chapters.map((chapter) => chapter.chapterNo);
+    const chapterNos = basis.chapters.map((chapter) => chapter.chapterNo);
     const fullChapters = await apiClient.importChapterConfirm(props.projectId, rawContent.value, {
       chapterNos,
       autoExtractRelationEvents: autoExtractRelationEvents.value,
+      expectedDirectoryVersion: basis.chapterDirectoryVersion,
+      expectedChapterVersions: basis.existingChapterVersions?.filter((chapter) =>
+        chapterNos.includes(chapter.chapterNo)
+      ),
     });
     importedChapters.value = fullChapters.chapters;
     importBootstrap.value = fullChapters.personaBootstrap;
@@ -149,6 +164,7 @@ async function handleConfirmImport() {
       );
     }
   } catch (error) {
+    previewConflict.value = isChapterConflict(error);
     localError.value = presentErrorFromCaught(error, '导入章节失败');
   } finally {
     importing.value = false;
@@ -174,6 +190,7 @@ function resetToUpload() {
   step.value = ImportStep.Upload;
   rawContent.value = '';
   previewData.value = null;
+  previewConflict.value = false;
   importedChapters.value = [];
   importBootstrap.value = null;
   localError.value = '';
@@ -281,9 +298,18 @@ function resetToUpload() {
       <div class="form-actions">
         <button class="secondary-button" type="button" @click="resetToUpload">重新选择</button>
         <button
+          v-if="previewConflict"
+          class="secondary-button"
+          type="button"
+          :disabled="isBusy"
+          @click="refreshPreview"
+        >
+          刷新预览并保留选择
+        </button>
+        <button
           class="primary-button"
           type="button"
-          :disabled="importing || selectedChapterCount === 0"
+          :disabled="isBusy || previewConflict || selectedChapterCount === 0"
           @click="handleConfirmImport"
         >
           {{ importing ? '导入中...' : `确认导入 ${selectedChapterCount} 个章节` }}

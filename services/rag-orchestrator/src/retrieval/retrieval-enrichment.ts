@@ -10,7 +10,12 @@ import {
   buildDocumentHitReason,
   type AggregatedDocumentHit,
 } from './doc-aggregator';
-import { fetchDocumentsBatch, type BatchDocumentRecord } from './document-batch-client';
+import {
+  documentRetrievalErrorDetails,
+  fetchDocumentsBatch,
+  type BatchDocumentRecord,
+  type DocumentReadCredentials,
+} from './document-batch-client';
 import {
   formatKnowledgeEvidenceBlock,
   formatPersonaCardEvidenceBlock,
@@ -102,7 +107,7 @@ export async function enrichVectorRetrieval(
   projectId: string,
   query: string,
   chunks: ChunkWithEmbedding[],
-  options?: { maxDocs?: number }
+  options?: { maxDocs?: number; documentCredentials?: DocumentReadCredentials }
 ): Promise<EnrichedKnowledgeRetrieval> {
   const aggregated = aggregateChunksByDocument(chunks, options);
   const personaHits = aggregated.filter((a) => a.docType === PERSONA_CARD_TYPE);
@@ -111,9 +116,14 @@ export async function enrichVectorRetrieval(
   let batchDocs: BatchDocumentRecord[] = [];
   if (personaIds.length > 0) {
     try {
-      batchDocs = await fetchDocumentsBatch(apiBaseUrl, projectId, personaIds);
+      batchDocs = await fetchDocumentsBatch(
+        apiBaseUrl,
+        projectId,
+        personaIds,
+        options?.documentCredentials
+      );
     } catch (error) {
-      console.error('fetchDocumentsBatch failed:', error);
+      console.error('fetchDocumentsBatch failed:', documentRetrievalErrorDetails(error));
     }
   }
 

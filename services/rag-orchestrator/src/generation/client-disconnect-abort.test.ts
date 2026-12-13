@@ -47,6 +47,18 @@ test('提前断开（未 end）时取消上游生成', () => {
   binding.dispose();
 });
 
+test('request close after the full body arrives does not abort the response stream', () => {
+  const req = Object.assign(new EventEmitter(), { complete: true });
+  const res = new MockResponse(false);
+  const controller = new AbortController();
+  const binding = bindClientDisconnectAbort(req, res, controller);
+  req.emit('close');
+  assert.equal(controller.signal.aborted, false);
+  res.emit('close');
+  assert.equal(controller.signal.aborted, true);
+  binding.dispose();
+});
+
 test('正常 end 后的 close 不取消生成', () => {
   const req = new EventEmitter();
   const res = new MockResponse(true);

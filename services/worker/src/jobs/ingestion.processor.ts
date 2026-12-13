@@ -1,8 +1,9 @@
-import axios from 'axios';
 import { getResolvedRagInfrastructureEnv } from '@aether-quill/config';
 import { getEmbeddingProvider } from '@aether-quill/model-providers';
 import { inferDocType, sectionsForIngestion } from './doc-section-parser';
+import type { DocumentIndexApi } from './document-index-api';
 import { countChunkTokens, segmentForIngestion } from './segmenter';
+import type { IngestionJobData } from './types';
 
 export interface ChunkResult {
   documentId: string;
@@ -15,10 +16,6 @@ export interface ChunkResult {
     embedding: number[];
     metadata: Record<string, unknown>;
   }>;
-}
-
-export interface IngestionProcessorOptions {
-  apiBaseUrl: string;
 }
 
 const EMBED_BATCH = 16;
@@ -38,33 +35,17 @@ async function embedTexts(texts: string[]): Promise<number[][]> {
 }
 
 export class IngestionProcessor {
-  private readonly apiBaseUrl: string;
-
-  constructor(options: IngestionProcessorOptions) {
-    this.apiBaseUrl = options.apiBaseUrl;
-  }
+  constructor(private readonly documents: DocumentIndexApi) {}
 
   async processDocument(
-    documentId: string,
-    onProgress?: (progress: number) => void,
-    expectedVersion?: number,
-    expectedAttemptId?: string
+    job: IngestionJobData,
+    onProgress?: (progress: number) => void
   ): Promise<ChunkResult> {
-    const docResponse = await axios.get(`${this.apiBaseUrl}/api/documents/${documentId}`);
-    const doc = docResponse.data?.data ?? docResponse.data;
+    const doc = await this.documents.readSource(job);
+    const documentId = job.targetId;
+    const documentTitle = doc.title;
 
-    const projectId: string = doc.projectId || '';
-    const documentVersion: number = expectedVersion ?? (Number(doc.version) || 1);
-    if (expectedAttemptId !== undefined) {
-      if (doc.indexAttemptId !== expectedAttemptId || doc.indexAttemptVersion !== expectedVersion) {
-        throw new Error('Document indexing attempt is obsolete');
-      }
-    } else if (doc.versionedIndexing) {
-      throw new Error('Legacy indexing job is obsolete');
-    }
-    const documentTitle: string = doc.title || '';
-
-    const content: string = doc.content || '';
+    const content = doc.content;
     const env = getResolvedRagInfrastructureEnv();
     const storedDocType =
       typeof doc.docType === 'string' && doc.docType.trim() ? doc.docType.trim() : '';
@@ -163,8 +144,8 @@ export class IngestionProcessor {
 
     return {
       documentId,
-      projectId,
-      documentVersion,
+      projectId: job.projectId,
+      documentVersion: job.version,
       documentTitle,
       chunks,
     };

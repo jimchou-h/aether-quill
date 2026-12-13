@@ -4,6 +4,20 @@
 
 import type { ProjectWritingStyleGuide } from '@aether-quill/config';
 
+export interface StructuredParseTaskRecord {
+  chapterNo: number;
+  target: 'chapter' | 'workbench';
+  mode: 'chapter' | 'workbench';
+  status: 'processing' | 'completed' | 'failed';
+  updatedAt: string;
+  errorMessage?: string;
+}
+
+export interface StructuredParseAttempt extends StructuredParseTaskRecord {
+  attemptId: string;
+  expiresAt: string;
+}
+
 /** 章节侧持久化的结构化匹配信息（与 Prisma `Chapter.structuredInfo` 对齐） */
 export interface ChapterStructuredInfoPersisted {
   matchingText: string;
@@ -30,6 +44,7 @@ export interface ChapterStructuredInfoPersisted {
 }
 
 export interface PersistedProjectState {
+  structuredParseTasks?: Record<string, StructuredParseAttempt[]>;
   projects: Array<{
     id: string;
     name: string;
@@ -125,6 +140,7 @@ export interface PersistedProjectState {
     {
       outlineSummary: string;
       chapters: Array<{
+        chapterId?: string;
         chapterHistoryId?: string;
         savedVersions?: Array<{
           id: string;
@@ -184,6 +200,8 @@ export interface PersistedProjectState {
         chapterNo: number;
         summary: string;
         summarySource: string;
+        skipped?: boolean;
+        reason?: string;
       }>;
       operationUsage?: {
         attempts: number;

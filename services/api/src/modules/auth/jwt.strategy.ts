@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
+import { resolveApiJwtSecret } from '@aether-quill/config';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 
 @Injectable()
@@ -8,7 +9,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: process.env.JWT_SECRET || 'aether-quill-secret-key',
+      secretOrKey: resolveApiJwtSecret(),
     });
   }
 

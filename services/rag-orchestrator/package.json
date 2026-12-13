@@ -3,11 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "tsx watch src/main.ts",
+    "dev": "pnpm --filter @aether-quill/prompt-templates run build && tsx watch src/main.ts",
     "build": "tsc",
     "start": "node dist/main.js",
     "lint": "eslint src --ext .ts,.tsx",
-    "typecheck": "pnpm --filter @aether-quill/config run build && pnpm --filter @aether-quill/model-providers run build && tsc --noEmit",
+    "typecheck": "pnpm --filter @aether-quill/config --filter @aether-quill/model-providers --filter @aether-quill/prompt-templates run build && tsc --noEmit",
     "test": "node ../../scripts/run-tests.mjs",
     "eval:gs-r": "tsx ../../scripts/eval/gs-r/run-gs-r.ts",
     "eval:gs-r:test": "tsx --test ../../scripts/eval/gs-r/metrics.test.ts",
@@ -16,6 +16,7 @@
   "dependencies": {
     "@aether-quill/config": "workspace:*",
     "@aether-quill/model-providers": "workspace:^",
+    "@aether-quill/prompt-templates": "workspace:*",
     "@qdrant/js-client-rest": "^1.14.0",
     "axios": "^1.7.0",
     "express": "^5.2.1",

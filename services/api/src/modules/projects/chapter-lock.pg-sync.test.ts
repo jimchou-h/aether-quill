@@ -91,6 +91,149 @@ test('PG 手动保存按已保存标题和正文条件更新，旧基准无法�
   assert.deepEqual(saved, { title: '新标题', content: '新正文' });
 });
 
+test('正式新章仅在章号空缺时创建，竞争写入不能覆盖已存在章节', async () => {
+  let saved: string | undefined;
+  const prisma = {
+    $transaction: async (run: (tx: unknown) => Promise<void>) =>
+      run({
+        $queryRaw: async (query: TemplateStringsArray) =>
+          query.join('').includes('FROM projects')
+            ? [{ id: 'p1' }]
+            : saved === undefined
+              ? []
+              : [{ id: 'saved' }],
+        project: { findUnique: async () => ({ id: 'p1', workbenchStructuredJson: null }) },
+        chapter: {
+          findUnique: async () => ({ id: 'saved', chapterNo: 1, content: saved }),
+          createMany: async ({
+            data,
+            skipDuplicates,
+          }: {
+            data: Array<{ content: string }>;
+            skipDuplicates: boolean;
+          }) => {
+            assert.equal(skipDuplicates, true);
+            if (saved !== undefined) return { count: 0 };
+            saved = data[0].content;
+            return { count: 1 };
+          },
+        },
+      }),
+  } as unknown as PrismaClient;
+  const basis = { type: 'absent' } as const;
+  await upsertChapterInPostgres(prisma, 'p1', makePersistedChapter(), undefined, basis);
+  await assert.rejects(
+    upsertChapterInPostgres(
+      prisma,
+      'p1',
+      makePersistedChapter({ content: '晚到正文' }),
+      undefined,
+      basis
+    ),
+    ChapterEditConflictError
+  );
+  assert.equal(saved, '正文');
+});
+
+test('首次正式保存仅就地提升同章历史工作台占位并保留其草稿材料', async () => {
+  const draft = { matchingText: '历史工作台依据', parseSource: 'workbench' as const };
+  const writes: unknown[] = [];
+  const prisma = {
+    $transaction: async (run: (tx: unknown) => Promise<unknown>) =>
+      run({
+        $queryRaw: async (query: TemplateStringsArray) => [
+          { id: query.join('').includes('FROM projects') ? 'p1' : 'legacy' },
+        ],
+        project: { findUnique: async () => ({ id: 'p1', workbenchStructuredJson: null }) },
+        chapter: {
+          findUnique: async () => ({
+            id: 'legacy',
+            chapterNo: 1,
+            title: '第1章',
+            content: '',
+            summary: '',
+            structuredInfo: draft,
+          }),
+          createMany: async () => assert.fail('promotion should update the existing legacy row'),
+          updateMany: async ({
+            where,
+            data,
+          }: {
+            where: unknown;
+            data: Record<string, unknown>;
+          }) => {
+            writes.push({
+              where,
+              content: data.content,
+              structuredInfo: data.structuredInfo,
+              chapterHistoryId: data.chapterHistoryId,
+            });
+            return { count: 1 };
+          },
+        },
+      }),
+  } as unknown as PrismaClient;
+
+  const saved = await upsertChapterInPostgres(
+    prisma,
+    'p1',
+    makePersistedChapter({ chapterHistoryId: 'formal' }),
+    undefined,
+    { type: 'absent' }
+  );
+  assert.deepEqual(saved, { chapterId: 'legacy', chapterNo: 1, structuredInfo: draft });
+  assert.deepEqual(writes, [
+    {
+      where: { id: 'legacy', projectId: 'p1', chapterNo: 1 },
+      content: '正文',
+      structuredInfo: draft,
+      chapterHistoryId: 'formal',
+    },
+  ]);
+});
+
+test('正式改稿核对章节身份与时间，且不写入旧的锁定标记', async () => {
+  const updatedAt = new Date('2026-11-15T08:00:00.000Z');
+  const prisma = {
+    $transaction: async (run: (tx: unknown) => Promise<void>) =>
+      run({
+        chapter: {
+          updateMany: async ({
+            where,
+            data,
+          }: {
+            where: Record<string, unknown>;
+            data: Record<string, unknown>;
+          }) => {
+            assert.deepEqual(where, {
+              projectId: 'p1',
+              chapterNo: 1,
+              title: '旧标题',
+              content: '旧正文',
+              chapterHistoryId: 'old-history',
+              updatedAt,
+            });
+            assert.equal('isLocked' in data, false);
+            return { count: 1 };
+          },
+        },
+      }),
+  } as unknown as PrismaClient;
+  await upsertChapterInPostgres(
+    prisma,
+    'p1',
+    makePersistedChapter({ isLocked: false }),
+    undefined,
+    {
+      type: 'existing',
+      title: '旧标题',
+      content: '旧正文',
+      chapterHistoryId: 'old-history',
+      updatedAt,
+    }
+  );
+});
+
 test('PG 加载章节时恢复 isLocked', async () => {
   const chapterRow = {
     chapterNo: 1,

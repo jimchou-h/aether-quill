@@ -3,11 +3,10 @@ post:
     - Projects
   summary: Adopt a discussion outline into the workbench
   description: |
-    Re-checks that the target is still the next unsaved chapter, then records the outline and its
-    verified evidence references as workbench pending state. It does not create the chapter,
-    confirm the outline, write the project outline summary, or overwrite existing unsaved content
-    without the client's explicit confirmation. A stale target returns the standard conflict code
-    (1307) and leaves the saved chapter and the draft untouched.
+    Verifies the target is the next unsaved chapter at commit time. Saves the outline and verified
+    evidence references in that chapter's workbench draft. Replacing an existing workbench draft
+    requires explicit confirmation. Draft conflicts use code 1307 and stale chapter targets use
+    code 1309.
   security:
     - BearerAuth: []
   parameters:
@@ -46,16 +45,22 @@ post:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
-    '403':
-      description: No access to the project
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: The project is missing or the caller lacks write access.
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The draft failed to commit.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

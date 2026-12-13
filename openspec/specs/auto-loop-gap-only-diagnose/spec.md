@@ -1,7 +1,8 @@
 # auto-loop-gap-only-diagnose Specification
 
 ## Purpose
-TBD - created by archiving change stop-auto-loop-open-polish. Update Purpose after archive.
+让自动循环复诊定位正文中有据可查的错误及作者指定问题，输出可执行的修复条目，并在实际问题解决后停止。
+
 ## Requirements
 ### Requirement: Diagnose concrete errors and user priorities
 

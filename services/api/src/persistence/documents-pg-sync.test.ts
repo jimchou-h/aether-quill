@@ -73,7 +73,7 @@ function samplePayload(): PersistedDocumentsPayload {
   };
 }
 
-function createRecordingPrisma() {
+function createRecordingPrisma(claimed = true) {
   const chunkDeletes: string[] = [];
   const versionDeletes: string[] = [];
   const upserted: string[] = [];
@@ -81,6 +81,9 @@ function createRecordingPrisma() {
 
   const tx = {
     document: {
+      async updateMany() {
+        return { count: claimed ? 1 : 0 };
+      },
       async upsert(args: {
         where: { id: string };
         create: { publishedIndexVersion: number | null };
@@ -123,8 +126,8 @@ function createRecordingPrisma() {
         return 2;
       },
     },
-    async $transaction(fn: (client: typeof tx) => Promise<void>) {
-      await fn(tx);
+    async $transaction<T>(fn: (client: typeof tx) => Promise<T>) {
+      return fn(tx);
     },
   };
 
@@ -141,6 +144,19 @@ test('syncSingleDocumentToPostgres only rewrites target document chunks', async 
   assert.deepEqual(versionDeletes, ['doc-a']);
   assert.deepEqual(chunkDeletes, ['doc-a']);
   assert.equal(chunkDeletes.includes('doc-b'), false);
+});
+
+test('an obsolete indexing result leaves the document graph untouched', async () => {
+  const { prisma, upserted, versionDeletes, chunkDeletes } = createRecordingPrisma(false);
+  const written = await syncSingleDocumentToPostgres(prisma as never, samplePayload(), 'doc-a', {
+    basis: { version: 1, indexStatus: 'indexing', indexAttemptId: 'superseded-attempt' },
+    versions: false,
+    chunks: true,
+  });
+  assert.equal(written, false);
+  assert.deepEqual(upserted, []);
+  assert.deepEqual(versionDeletes, []);
+  assert.deepEqual(chunkDeletes, []);
 });
 
 test('syncDocumentsToPostgres still rewrites every document in payload', async () => {

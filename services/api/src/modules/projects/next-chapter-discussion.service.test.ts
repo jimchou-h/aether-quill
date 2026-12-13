@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import {
   chapterOutlineFingerprint,
   chapterSummaryFingerprint,
@@ -409,6 +410,71 @@ describe('整理与采纳', () => {
         return response?.error === 'WORKBENCH_DRAFT_CONFLICT';
       }
     );
+  });
+
+  it('等持久化完成后才返回采纳结果，并保留迟到的目标冲突合同', async () => {
+    let finish!: (value: 'chapter_conflict') => void;
+    const pending = new Promise<'chapter_conflict'>((resolve) => {
+      finish = resolve;
+    });
+    const { port } = makePorts({ adoptDiscussionOutline: () => pending });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    let responded = false;
+    const adopting = service.adoptOutline({
+      projectId: 'p1',
+      userId: 'u1',
+      targetChapterNo: 4,
+      outlineText: '本章目标：回到河埠。',
+      goal: '用钥匙',
+      evidenceRefs: [],
+    });
+    void adopting.then(
+      () => {
+        responded = true;
+      },
+      () => {
+        responded = true;
+      }
+    );
+    await Promise.resolve();
+    const duringCommit = responded;
+    finish('chapter_conflict');
+    await assert.rejects(adopting, (error: unknown) => {
+      assert.ok(error instanceof BadRequestException);
+      assert.deepEqual(
+        typeof error.getResponse() === 'object' &&
+          (error.getResponse() as { error?: string }).error,
+        'WORKBENCH_TARGET_CONFLICT'
+      );
+      return true;
+    });
+    assert.equal(duringCommit, false);
+  });
+
+  it('viewer 采纳在读取章节材料和证据前被拒绝', async () => {
+    let chapterReads = 0;
+    const { port } = makePorts({
+      checkAccess: (_projectId, _userId, roles?: string[]) => {
+        if (roles?.includes('owner')) throw new NotFoundException();
+      },
+      getChapters: () => {
+        chapterReads += 1;
+        return [chapter(3, SUMMARY_119, '第三章正文')];
+      },
+    });
+    const service = new NextChapterDiscussionService(port, makeGateway().gateway);
+    await assert.rejects(
+      service.adoptOutline({
+        projectId: 'p1',
+        userId: 'viewer',
+        targetChapterNo: 4,
+        outlineText: '本章目标：回到河埠。',
+        goal: '用钥匙',
+        evidenceRefs: [],
+      }),
+      NotFoundException
+    );
+    assert.equal(chapterReads, 0);
   });
 
   it('采纳后写入工作台待确认状态，目标失效时保留草案', async () => {

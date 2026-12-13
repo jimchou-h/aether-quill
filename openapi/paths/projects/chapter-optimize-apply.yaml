@@ -3,8 +3,9 @@ post:
     - Projects
   summary: Apply writing optimization draft
   description: |
-    Overwrite the chapter content with the confirmed optimized draft. Returns 1307 if the chapter
-    has been updated by another action since the optimization session started.
+    Commits the confirmed optimized draft and its corresponding chapter history together.
+    Already stale optimization timestamps return 400 and code 1307. A competing change during
+    application returns 409 and code 1307.
   security:
     - BearerAuth: []
   parameters:
@@ -26,38 +27,40 @@ post:
         schema:
           $ref: '../../openapi.yaml#/components/schemas/ChapterOptimizationApplyRequest'
   responses:
-    '200':
+    '201':
       description: Chapter overwritten with optimized draft
       content:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
                     $ref: '../../openapi.yaml#/components/schemas/ChapterOptimizationApplyResult'
     '400':
-      description: Invalid request (empty draftText or expectedChapterUpdatedAt)
+      description: Invalid draft or timestamp, or an already stale optimization base (code 1307).
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '401':
       description: Unauthorized
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or chapter not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '409':
       description: Chapter has been updated by another action since the optimization started
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500':
+      description: The chapter commit failed. Previously saved body and history remain readable.

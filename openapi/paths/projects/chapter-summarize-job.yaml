@@ -2,7 +2,7 @@ get:
   tags:
     - Projects
   summary: Get chapter summary job
-  description: Query status of a chapter summary job
+  description: Read persisted progress and receipts. A failed interrupted job can be retried from a summarize endpoint.
   security:
     - BearerAuth: []
   parameters:
@@ -23,7 +23,7 @@ get:
         application/json:
           schema:
             allOf:
-              - $ref: '../../openapi.yaml#/components/schemas/Envelope'
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
               - type: object
                 properties:
                   data:
@@ -33,10 +33,10 @@ get:
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
     '404':
       description: Project or job not found
       content:
         application/json:
           schema:
-            $ref: '../../openapi.yaml#/components/schemas/Error'
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

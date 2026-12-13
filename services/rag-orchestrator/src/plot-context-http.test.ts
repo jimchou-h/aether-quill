@@ -46,8 +46,10 @@ test(
       };
     }) as typeof axios.post;
     process.chdir(temp);
+    const gatewayToken = 'synthetic-rag-gateway-token-for-tests';
     Object.assign(process.env, {
       RAG_ORCHESTRATOR_PORT: '0',
+      RAG_GATEWAY_TOKEN: gatewayToken,
       REDIS_URL: process.env.PLOT_CACHE_TEST_REDIS_URL,
       PROVIDER_API_KEY: 'test',
       QDRANT_URL: 'http://127.0.0.1:1',
@@ -68,7 +70,10 @@ test(
       const request = async (operationId: string) => {
         const response = await fetch(`${base}/api/generate`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            'x-aq-rag-gateway-token': gatewayToken,
+          },
           body: JSON.stringify({
             projectId,
             operationId,

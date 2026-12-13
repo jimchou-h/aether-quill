@@ -1,0 +1,33 @@
+get:
+  tags: [Observability]
+  summary: Check API readiness
+  description: Verifies that the workspace initialized and that the configured PostgreSQL is reachable.
+  security: []
+  responses:
+    '200':
+      description: The API is ready to serve the workspace.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    required: [status, service, checks]
+                    properties:
+                      status: { type: string, enum: [ready] }
+                      service: { type: string, enum: [api] }
+                      checks:
+                        type: object
+                        required: [workspace, postgresql]
+                        properties:
+                          workspace: { type: string, enum: [ok] }
+                          postgresql: { type: string, enum: [ok, disabled] }
+    '503':
+      description: Workspace initialization failed or PostgreSQL is unavailable (code 1502, API_NOT_READY).
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'

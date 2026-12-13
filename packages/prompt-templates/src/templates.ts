@@ -42,10 +42,10 @@ export const defaultPersonaTemplate: PromptTemplate = {
  * 章节优化-方案模板（AQ-112）
  * 用于「输入要求 → 生成方案」步骤；user prompt 必须同时携带原章节正文与用户优化要求。
  */
-export const chapterOptimizePlanTemplate: PromptTemplate = {
+export const chapterOptimizePlanTemplate = {
   id: 'chapter.optimize.plan',
   name: '章节优化-方案',
-  version: '1.0.0',
+  version: '1.1.0',
   category: 'task',
   status: 'published',
   systemPromptText: [
@@ -57,9 +57,10 @@ export const chapterOptimizePlanTemplate: PromptTemplate = {
     '3) 计划保留的关键事件与人物状态；',
     '4) 风险与一致性提示（如与大纲、人物状态、关系事件的冲突点）。',
     '请始终参考下文 <chapter-original> 标签中的原章节正文，不得凭空想象。',
+    '若【叙事上下文】含【前章衔接】/【下章衔接】，方案须兼顾章首承接与前章、章末过渡至下章开头，不得提出与下章锚点矛盾的情节。',
   ].join('\n'),
-  content: '章节优化-方案 system prompt（v1.0.0）',
-};
+  content: '章节优化-方案 system prompt（v1.1.0）',
+} as const satisfies PromptTemplate;
 
 /**
  * 章节优化-正文模板（AQ-112）

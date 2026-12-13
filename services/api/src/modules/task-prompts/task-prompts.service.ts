@@ -1,8 +1,8 @@
-import { BadRequestException, Inject, Injectable, forwardRef } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { ProjectsService } from '../projects/projects.service';
+import { ProjectCoreService } from '../project-core/project-core.service';
 import {
   getTaskPromptDefinition,
   getWarehouseDefaultTaskPromptText,
@@ -30,8 +30,8 @@ export class TaskPromptsService {
   private readonly versions = new Map<string, TaskPromptVersionSnapshot[]>();
 
   constructor(
-    @Inject(forwardRef(() => ProjectsService))
-    private readonly projectsService: ProjectsService
+    @Inject(ProjectCoreService)
+    private readonly projectCore: ProjectCoreService
   ) {
     const restored = this.restoreStateFromDisk();
     if (restored) {
@@ -139,16 +139,28 @@ export class TaskPromptsService {
     };
   }
 
-  listByProject(projectId: string): TaskPromptListItem[] {
-    this.projectsService.findOne(projectId);
+  private requireProject(projectId: string, userId?: string, write = false): void {
+    this.projectCore.findOne(
+      projectId,
+      userId,
+      write ? ['owner', 'editor'] : ['owner', 'editor', 'viewer']
+    );
+  }
+
+  runForProjectActor<T>(projectId: string, userId: string, action: () => T): Promise<T> {
+    return this.projectCore.runWithProjectAccess(projectId, userId, action);
+  }
+
+  listByProject(projectId: string, userId?: string): TaskPromptListItem[] {
+    this.requireProject(projectId, userId);
     return TASK_PROMPT_DEFINITIONS.map((def) => {
       const record = this.records.get(this.recordKey(projectId, def.templateKey)) ?? null;
       return this.toListItem(record, def);
     });
   }
 
-  getDetail(projectId: string, templateKey: string): TaskPromptDetail {
-    this.projectsService.findOne(projectId);
+  getDetail(projectId: string, templateKey: string, userId?: string): TaskPromptDetail {
+    this.requireProject(projectId, userId);
     this.assertAllowedKey(templateKey);
     const def = getTaskPromptDefinition(templateKey);
     if (!def) {
@@ -158,8 +170,13 @@ export class TaskPromptsService {
     return this.toListItem(record, def);
   }
 
-  saveDraft(projectId: string, templateKey: string, draftText: string): TaskPromptDetail {
-    this.projectsService.findOne(projectId);
+  saveDraft(
+    projectId: string,
+    templateKey: string,
+    draftText: string,
+    userId?: string
+  ): TaskPromptDetail {
+    this.requireProject(projectId, userId, true);
     this.assertAllowedKey(templateKey);
     const text = typeof draftText === 'string' ? draftText.trim() : '';
     if (!text) {
@@ -187,8 +204,8 @@ export class TaskPromptsService {
     return this.getDetail(projectId, templateKey);
   }
 
-  publish(projectId: string, templateKey: string): TaskPromptPublishResult {
-    this.projectsService.findOne(projectId);
+  publish(projectId: string, templateKey: string, userId?: string): TaskPromptPublishResult {
+    this.requireProject(projectId, userId, true);
     this.assertAllowedKey(templateKey);
     const record = this.getOrInitRecord(projectId, templateKey);
     const draft = record.draftText.trim();
@@ -213,9 +230,10 @@ export class TaskPromptsService {
   rollback(
     projectId: string,
     templateKey: string,
-    targetVersion?: number
+    targetVersion?: number,
+    userId?: string
   ): TaskPromptRollbackResult {
-    this.projectsService.findOne(projectId);
+    this.requireProject(projectId, userId, true);
     this.assertAllowedKey(templateKey);
     const versionKey = this.recordKey(projectId, templateKey);
     const history = this.versions.get(versionKey) ?? [];
@@ -273,7 +291,7 @@ export class TaskPromptsService {
   }
 
   getPublishedTaskPromptsMap(projectId: string): Record<string, string> {
-    this.projectsService.findOne(projectId);
+    this.projectCore.findOne(projectId);
     const map: Record<string, string> = {};
     for (const def of TASK_PROMPT_DEFINITIONS) {
       const record = this.records.get(this.recordKey(projectId, def.templateKey));
@@ -287,7 +305,7 @@ export class TaskPromptsService {
 
   /** 任意白名单 key 的已发布或默认全文（供同步兜底） */
   getEffectivePublishedTaskPromptsMap(projectId: string): Record<string, string> {
-    this.projectsService.findOne(projectId);
+    this.projectCore.findOne(projectId);
     const map: Record<string, string> = {};
     for (const def of TASK_PROMPT_DEFINITIONS) {
       map[def.templateKey] = this.resolveTaskSystemPrompt(projectId, def.templateKey);

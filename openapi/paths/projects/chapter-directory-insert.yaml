@@ -1,0 +1,55 @@
+post:
+  tags: [Projects]
+  summary: Insert a chapter into the directory
+  description: Inserts a chapter at the requested position and shifts later chapters to their new numbers.
+  security:
+    - BearerAuth: []
+  parameters:
+    - { name: id, in: path, required: true, schema: { type: string } }
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          type: object
+          required: [chapterNo, title, content]
+          properties:
+            chapterNo: { type: integer, minimum: 1 }
+            title: { type: string }
+            content: { type: string }
+            expectedDirectoryVersion: { type: string, pattern: '^[0-9a-f]{64}$' }
+  responses:
+    '201':
+      description: The inserted chapter and its current number were committed.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '../../openapi.yaml#/components/schemas/ApiResponse'
+              - type: object
+                properties:
+                  data:
+                    allOf:
+                      - $ref: '../../openapi.yaml#/components/schemas/ChapterItem'
+                      - type: object
+                        properties:
+                          contentChanged: { type: boolean }
+                          pendingActions:
+                            type: array
+                            items:
+                              type: object
+                              required: [type, label, estimatedTokens]
+                              properties:
+                                type: { type: string, enum: [persona, relationEvents, structuredInfo] }
+                                label: { type: string }
+                                estimatedTokens: { type: number, minimum: 0 }
+    '400': { description: The insertion position or contents are invalid. }
+    '401': { description: An authenticated account is required. }
+    '404': { description: The project is missing or the caller lacks write access. }
+    '409':
+      description: The chapter directory changed after the insertion basis was captured (code 1307).
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '500': { description: The insertion failed to commit. }

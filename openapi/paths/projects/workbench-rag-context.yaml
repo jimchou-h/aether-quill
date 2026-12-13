@@ -1,0 +1,89 @@
+get:
+  tags: [Generation]
+  summary: Read the stored workbench context as a project member
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: projectId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    '200':
+      description: Server-owned workbench context for the project.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+    '401':
+      description: Valid user credentials required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: Project not found or this operation is unavailable to the user.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+post:
+  tags: [Generation]
+  summary: Prepare stored workbench context as the project owner or editor
+  description: Accepts the author's target chapter and relation-event selection. The API assembles the snapshot from existing project data and sends it to the orchestrator.
+  security:
+    - BearerAuth: []
+  parameters:
+    - name: projectId
+      in: path
+      required: true
+      schema: { type: string }
+  requestBody:
+    required: true
+    content:
+      application/json:
+        schema:
+          $ref: '../../openapi.yaml#/components/schemas/WorkbenchContextPreparation'
+  responses:
+    '200':
+      description: Project context prepared.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, projectId, updatedAt]
+            properties:
+              ok: { type: boolean }
+              projectId: { type: string }
+              updatedAt: { type: string, format: date-time }
+    '400':
+      description: Invalid author input or replacement of a server-owned field.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '401':
+      description: Valid user credentials required.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '404':
+      description: Project not found or this operation is unavailable to the user.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '502':
+      description: The orchestrator did not accept the prepared context.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
+    '503':
+      description: Orchestrator unavailable before preparing the context.
+      content:
+        application/json:
+          schema:
+            $ref: '../../openapi.yaml#/components/schemas/ErrorResponse'
