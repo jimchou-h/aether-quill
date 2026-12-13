@@ -14,8 +14,10 @@ import { JwtService } from '@nestjs/jwt';
 import { PrismaClient } from '@prisma/client';
 import { HttpExceptionFilter } from '../../filters/http-exception.filter';
 import { ResponseInterceptor } from '../../interceptors/response.interceptor';
+import { usePostgresPersistence } from '../../persistence/use-postgres';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { JwtStrategy } from '../auth/jwt.strategy';
+import { DocumentsService } from '../documents/documents.service';
 import { ProjectCoreService } from '../project-core/project-core.service';
 import { PromptTemplatesController } from '../prompt-templates/prompt-templates.controller';
 import { PromptTemplatesService } from '../prompt-templates/prompt-templates.service';
@@ -86,9 +88,12 @@ interface PromptResponse {
 
 async function startApi(prisma = {} as PrismaService) {
   const core = new ProjectCoreService(prisma);
+  const documents = usePostgresPersistence()
+    ? new DocumentsService({} as ProjectsService, prisma)
+    : ({ findAll: () => [] } as never);
   const projects = new ProjectsService(
     prisma,
-    { findAll: () => [] } as never,
+    documents,
     {
       resolveProjectSystemPromptText: (id: string) => prompts.resolveProjectSystemPromptText(id),
     } as never,

@@ -15,8 +15,10 @@ import { JwtService } from '@nestjs/jwt';
 import { PrismaClient } from '@prisma/client';
 import { HttpExceptionFilter } from '../../filters/http-exception.filter';
 import { ResponseInterceptor } from '../../interceptors/response.interceptor';
+import { usePostgresPersistence } from '../../persistence/use-postgres';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { JwtStrategy } from '../auth/jwt.strategy';
+import { DocumentsService } from '../documents/documents.service';
 import { ChapterAutoLoopService } from './chapter-auto-loop.service';
 import { ProjectsController } from './projects.controller';
 import { ProjectsService } from './projects.service';
@@ -120,9 +122,12 @@ async function startFakeOrchestrator() {
 }
 
 async function startApi(prisma = {} as PrismaService) {
+  const documents = usePostgresPersistence()
+    ? new DocumentsService({} as ProjectsService, prisma)
+    : ({ findAll: () => [] } as never);
   const service = new ProjectsService(
     prisma,
-    { findAll: () => [] } as never,
+    documents,
     { resolveProjectSystemPromptText: () => 'Synthetic fixture' } as never,
     { getEffectivePublishedTaskPromptsMap: () => ({}) } as never,
     { hasUser: (id: string) => id === owner } as never
